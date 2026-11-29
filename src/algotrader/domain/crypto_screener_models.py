@@ -154,6 +154,7 @@ class CryptoOpportunity:
     adv_7d: Decimal | None = None
     adv_14d: Decimal | None = None
     volume_contraction_ratio: Decimal | None = None
+    oi_change_4h: Decimal | None = None
     oi_change_7d: Decimal | None = None
     pullback_entry: Decimal | None = None
     breakout_trigger: Decimal | None = None
@@ -239,6 +240,7 @@ class CryptoOpportunity:
             "residual_return_24h_pct": f"{float(self.residual_return_24h * 100):+.2f}%",
             "funding_rate_bps": f"{float((self.funding_rate or Decimal('0')) * 10000):+.2f} bps",
             "oi_change_1h_pct": f"{float((self.oi_change_1h or Decimal('0')) * 100):+.2f}%" if self.oi_change_1h is not None else "N/A",
+            "oi_change_4h_pct": f"{float((self.oi_change_4h or Decimal('0')) * 100):+.2f}%" if self.oi_change_4h is not None else "N/A",
             "oi_change_7d_pct": f"{float((self.oi_change_7d or Decimal('0')) * 100):+.2f}%" if self.oi_change_7d is not None else "N/A",
             "taker_buy_sell_ratio": f"{float(self.taker_ratio):.4f}" if self.taker_ratio is not None else "N/A",
             "taker_buy_sell_ratio_window_hours": self.taker_ratio_window_hours,

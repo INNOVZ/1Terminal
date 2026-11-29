@@ -157,21 +157,28 @@ def assess_kinetic_readiness(
             or (tkr_1h < Decimal("1.02") and va6 < Decimal("1.50"))
         )
     )
+    trig_dist = (
+        (opp.breakout_trigger - opp.current_price) / opp.current_price
+        if opp.breakout_trigger is not None and opp.current_price > Decimal("0")
+        else None
+    )
+    # ALFA v3.7.1: Block high-churn bloated coils (VCR > 1.40, e.g. KERNEL 1.94 / SENT 1.52)
+    # from leaking onto ON_RADAR unless price is pressing right at trigger (<= +2%) with
+    # confirmed 7d OI accumulation (>= +15%) and non-bleeding 4h OI (e.g. PROM).
     bloated_churn_without_breakout = (
         opp.volume_contraction_ratio is not None
         and opp.volume_contraction_ratio > Decimal("1.40")
-        and (
-            opp.breakout_trigger is not None
-            and opp.current_price > Decimal("0")
-            and (opp.breakout_trigger - opp.current_price) / opp.current_price > Decimal("0.05")
+        and not (
+            trig_dist is not None
+            and trig_dist <= Decimal("0.02")
+            and oi_7d is not None
+            and oi_7d >= Decimal("0.15")
+            and (oi_4h is None or oi_4h >= Decimal("0"))
         )
-        and va6 < Decimal("2.00")
     )
-    unreachable_submerged_trigger = (
-        opp.breakout_trigger is not None
-        and opp.current_price > Decimal("0")
-        and (opp.breakout_trigger - opp.current_price) / opp.current_price > Decimal("0.28")
-    )
+    # ALFA v3.7.1: Tighten submerged trigger guard from 28% -> 18% (blocks ANIME +27.5% stop-first;
+    # every empirical winner across Studies 1-5 launched with trig_dist <= +10.5%).
+    unreachable_submerged_trigger = trig_dist is not None and trig_dist > Decimal("0.18")
 
     deriv_surge = bool(
         (
@@ -214,7 +221,16 @@ def assess_kinetic_readiness(
     )
     ceiling_or_pivot_ready = (
         ceiling_active
-        and va6 >= Decimal("0.85")
+        and (
+            va6 >= Decimal("1.15")
+            or (
+                va6 >= Decimal("0.85")
+                and oi_7d is not None
+                and oi_7d >= Decimal("0.15")
+                and trig_dist is not None
+                and trig_dist <= Decimal("0.02")
+            )
+        )
         and not seller_distributing_1h
         and not bloated_churn_without_breakout
         and not unreachable_submerged_trigger
@@ -260,13 +276,16 @@ def assess_kinetic_readiness(
 
     if opp.setup_label is SetupLabel.RECOVERY_RECLAIM_LONG:
         if (
-            va6 >= Decimal("1.25")
+            va6 >= Decimal("1.50")
             and (
-                (oi_1h is not None and oi_1h >= Decimal("0.003"))
-                or (oi_4h is not None and oi_4h >= Decimal("0.006"))
+                (oi_1h is not None and oi_1h >= Decimal("0.005"))
+                or (oi_4h is not None and oi_4h >= Decimal("0.010"))
             )
-            and (tkr_4h is not None and tkr_4h >= Decimal("1.02"))
+            and (oi_7d is None or oi_7d >= Decimal("-0.05"))
+            and (tkr_4h is not None and tkr_4h >= Decimal("1.08"))
+            and (trig_dist is None or trig_dist <= Decimal("0.05"))
             and not seller_distributing_1h
+            and not bloated_churn_without_breakout
             and not unreachable_submerged_trigger
         ):
             return KineticAssessment(True, "ON_RADAR", va6, f"recovery_kinetic(va6={va6})")
@@ -582,8 +601,9 @@ def evaluate_v33_local_base_or_flag(
         )
         if (
             not flow_ok
-            or derivatives.bid_depth_notional < Decimal("40000")
-            or derivatives.ask_depth_notional < Decimal("40000")
+            or derivatives.bid_depth_notional < Decimal("750")
+            or derivatives.ask_depth_notional < Decimal("750")
+            or (derivatives.bid_depth_notional + derivatives.ask_depth_notional) < Decimal("2500")
         ):
             return None
     else:
@@ -625,8 +645,9 @@ def evaluate_v33_local_base_or_flag(
         if (
             not flow_ok
             or (oi_7d is not None and oi_7d < Decimal("-0.12"))
-            or derivatives.bid_depth_notional < Decimal("40000")
-            or derivatives.ask_depth_notional < Decimal("40000")
+            or derivatives.bid_depth_notional < Decimal("750")
+            or derivatives.ask_depth_notional < Decimal("750")
+            or (derivatives.bid_depth_notional + derivatives.ask_depth_notional) < Decimal("2500")
         ):
             return None
 
@@ -715,6 +736,7 @@ def evaluate_v33_local_base_or_flag(
         residual_return_24h=residual_24h.quantize(Decimal("0.0001")),
         funding_rate=funding,
         oi_change_1h=oi_1h,
+        oi_change_4h=oi_4h,
         oi_change_7d=oi_7d,
         taker_ratio=tkr_4h,
         taker_ratio_1h=derivatives.taker_buy_sell_ratio,

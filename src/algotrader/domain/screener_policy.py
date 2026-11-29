@@ -131,6 +131,20 @@ def publication_rejection_reasons(
             elif funding is not None and Decimal(str(funding)) >= Decimal("0.00015"):
                 reasons.append("bleeding_7d_oi_without_fresh_inflow")
         if taker_4h is not None:
+            oi_4h = getattr(opportunity, "oi_change_4h", None)
+            is_high_conviction_short_squeeze = (
+                opportunity.setup_label is SetupLabel.SHORT_SQUEEZE_ABSORPTION_LONG
+                and oi_7d is not None
+                and Decimal(str(oi_7d)) >= Decimal("0.10")
+                and (
+                    (oi_4h is not None and Decimal(str(oi_4h)) >= Decimal("0.030"))
+                    or (oi_1h is not None and Decimal(str(oi_1h)) >= Decimal("0.005"))
+                )
+                and funding is not None
+                and Decimal(str(funding)) <= Decimal("-0.00005")
+                and opportunity.poc_price is not None
+                and opportunity.current_price >= opportunity.poc_price
+            )
             is_verified_squeeze_absorption = (
                 opportunity.setup_label is SetupLabel.SHORT_SQUEEZE_ABSORPTION_LONG
                 and oi_7d is not None
@@ -143,7 +157,9 @@ def publication_rejection_reasons(
                 and opportunity.current_price >= opportunity.poc_price
             )
             min_taker = (
-                Decimal("1.00")
+                Decimal("0.80")
+                if is_high_conviction_short_squeeze
+                else Decimal("1.00")
                 if is_verified_squeeze_absorption
                 else Decimal("1.02")
                 if (

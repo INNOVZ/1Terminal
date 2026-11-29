@@ -919,9 +919,11 @@ async def test_p0_2_disjoint_on_radar_vs_watchlist_coil_lanes_prevent_starvation
 
 @pytest.mark.asyncio
 async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -> None:
-    """P1-1: Stage 2 rejects thin-book (< $25k depth) candidates on standard accumulation paths."""
+    """ALFA v3.7.1 (P1-1 calibrated): Stage 2 rejects hollow books (< $750/side or < $2,500 combined)
+    while allowing realistic mid-cap top-20 Binance books ($3,000/$2,700 like CROSS/KITE/VVV)."""
     btc = _inst("BTCUSDT")
     thin = _inst("THINUSDT")
+    btc_1h = _make_1h_series(count=360, start_px=D("100.0"), end_at=T0, step_pct=D("0.0"))
     c1h = _make_1h_series(count=360, start_px=D("1.0000"), end_at=T0, step_pct=D("0.0001"), last_jump_pct=D("0.055"), last_vol_mult=D("2.4"))
     c4h = _make_4h_series(count=200, start_px=D("0.9500"), end_at=T0, step_pct=D("0.0004"))
     px = c1h[-1].close
@@ -947,7 +949,7 @@ async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -
         price_change_pct_24h=D("5.5"),
         observed_at=T0,
     )
-    thin_deriv = DerivativesSnapshot(
+    hollow_deriv = DerivativesSnapshot(
         funding_rate=D("0.00005"),
         basis_rate=D("0.0002"),
         open_interest=D("1000000"),
@@ -956,8 +958,21 @@ async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -
         open_interest_change_7d=D("0.080"),
         taker_buy_sell_ratio=D("1.25"),
         taker_buy_sell_ratio_4h=D("1.25"),
-        bid_depth_notional=D("8000"),  # Thin $8k orderbook!
-        ask_depth_notional=D("8000"),
+        bid_depth_notional=D("400"),  # Hollow $400 orderbook!
+        ask_depth_notional=D("400"),
+        observed_at=T0,
+    )
+    midcap_deriv = DerivativesSnapshot(
+        funding_rate=D("0.00005"),
+        basis_rate=D("0.0002"),
+        open_interest=D("1000000"),
+        open_interest_change_1h=D("0.005"),
+        open_interest_change_4h=D("0.020"),
+        open_interest_change_7d=D("0.080"),
+        taker_buy_sell_ratio=D("1.25"),
+        taker_buy_sell_ratio_4h=D("1.25"),
+        bid_depth_notional=D("3000"),  # Realistic mid-cap top-20 depth (CROSS/KITE/VVV)
+        ask_depth_notional=D("2700"),
         observed_at=T0,
     )
     class _NoNetMacro:
@@ -966,8 +981,17 @@ async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -
 
             return MacroSentimentContext(observed_at=T0)
 
+    from algotrader.domain.scan_observations import ScanDecisionJournal
+
     settings = Settings(_env_file=None, kinetic_ignition_v33_enabled=True)
-    scr = CryptoOpportunityScreener(settings, macro_provider=_NoNetMacro(), evaluated_at=T0, feature_contract="discovery_v2")
+    journal_hollow = ScanDecisionJournal()
+    scr_hollow = CryptoOpportunityScreener(
+        settings, macro_provider=_NoNetMacro(), evaluated_at=T0, feature_contract="discovery_v2", journal=journal_hollow
+    )
+    journal_mid = ScanDecisionJournal()
+    scr_mid = CryptoOpportunityScreener(
+        settings, macro_provider=_NoNetMacro(), evaluated_at=T0, feature_contract="discovery_v2", journal=journal_mid
+    )
     from algotrader.adapters.external.models import MacroSentimentContext
 
     class DummyMkt:
@@ -982,12 +1006,12 @@ async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -
         async def candles(self, _i: Any, iv: str, lim: int) -> list[Candle]:
             return (c1h if iv == "1h" else c4h)[-lim:]
 
-    res = await scr._evaluate_single(
+    res_hollow = await scr_hollow._evaluate_single(
         inst=thin,
         quote=quote,
         market=DummyMkt(),
         derivatives_port=None,
-        btc_candles=c1h,
+        btc_candles=btc_1h,
         macro_context=MacroSentimentContext(observed_at=T0),
         mode=ScreenerMode.ALL,
         target_direction=Direction.LONG,
@@ -996,9 +1020,148 @@ async def test_p1_1_universal_stage2_orderbook_depth_floor_blocks_thin_books() -
         min_score=D("50"),
         is_discovery_tier=False,
         preloaded_candles=(c1h, c4h, ()),
-        explicit_derivatives=thin_deriv,
+        explicit_derivatives=hollow_deriv,
     )
-    assert res == []
+    assert res_hollow == []
+    assert any(e.get("reason") == "thin_orderbook_depth_rejected" for e in journal_hollow.events)
+
+    await scr_mid._evaluate_single(
+        inst=thin,
+        quote=quote,
+        market=DummyMkt(),
+        derivatives_port=None,
+        btc_candles=btc_1h,
+        macro_context=MacroSentimentContext(observed_at=T0),
+        mode=ScreenerMode.ALL,
+        target_direction=Direction.LONG,
+        is_btc_cascade=False,
+        btc_ret_1h=D("0"),
+        min_score=D("50"),
+        is_discovery_tier=False,
+        preloaded_candles=(c1h, c4h, ()),
+        explicit_derivatives=midcap_deriv,
+    )
+    assert not any(e.get("reason") == "thin_orderbook_depth_rejected" for e in journal_mid.events)
+    # Also confirm evaluate_v33_local_base_or_flag rejects $400 hollow books but accepts $3k/$2.7k mid-cap top-20 books!
+    snap_1h = compute_snapshot(c1h)
+    assert (
+        evaluate_v33_local_base_or_flag(
+            inst=thin, quote=quote, snap_1h=snap_1h, closed_1h=c1h, closed_4h=c4h,
+            derivatives=hollow_deriv, macro_multiplier=D("1.0"), macro_narrative="Neutral",
+            is_btc_cascade=False, beta=D("1.0"), residual_24h=D("0.05"),
+            is_discovery_tier=False, evaluated_at=T0, btc_relative_6h_pp=D("5.2"),
+        )
+        is None
+    )
+    mid_opp = evaluate_v33_local_base_or_flag(
+        inst=thin, quote=quote, snap_1h=snap_1h, closed_1h=c1h, closed_4h=c4h,
+        derivatives=midcap_deriv, macro_multiplier=D("1.0"), macro_narrative="Neutral",
+        is_btc_cascade=False, beta=D("1.0"), residual_24h=D("0.05"),
+        is_discovery_tier=False, evaluated_at=T0, btc_relative_6h_pp=D("5.2"),
+    )
+    assert mid_opp is not None and mid_opp.publication_lane == "ON_RADAR"
+
+
+def test_v371_short_squeeze_policy_parity_and_kinetic_churn_recovery_guards() -> None:
+    """ALFA v3.7.1 Fixes 2-4: short-squeeze MOVE policy parity, high-churn VCR & td>18% & low-VA6 ceiling guards,
+    and tightened RECOVERY_RECLAIM_LONG ON_RADAR bar."""
+    from algotrader.domain.screener_policy import publication_rejection_reasons
+
+    inst = _inst("MOVEUSDT")
+    c1h = _make_1h_series(count=60, start_px=D("1.0000"), last_jump_pct=D("0.02"), last_vol_mult=D("6.0"))
+    px = c1h[-1].close
+    base_chk = ChecklistVerification(True, True, True, True, True)
+    base_sb = CryptoScreenerScoreBreakdown(D("86"), D("86"), D("86"), D("86"), D("86"), D("86"), D("1.0"), D("86"))
+
+    # Fix 2: High-conviction negative-funding short squeeze (MOVEUSDT: fr=-3.1bp, oi4=+12.4%, oi7=+24.2%, tk4=0.87)
+    opp_squeeze = CryptoOpportunity(
+        evaluated_at=T0,
+        instrument=inst,
+        direction=Direction.LONG,
+        regime=CryptoMarketRegime.VOLATILITY_SQUEEZE,
+        setup_label=SetupLabel.SHORT_SQUEEZE_ABSORPTION_LONG,
+        score=D("88.0"),
+        conviction=D("86.0"),
+        score_breakdown=base_sb,
+        current_price=px,
+        atr14=D("0.02"),
+        suggested_entry=px,
+        breakout_trigger=px * D("1.03"),
+        suggested_stop=px * D("0.94"),
+        suggested_targets=(px * D("1.08"), px * D("1.16"), px * D("1.24")),
+        risk_reward_ratio=D("2.6"),
+        expected_value_r=D("0.85"),
+        btc_beta=D("1.0"),
+        residual_return_24h=D("0.04"),
+        funding_rate=D("-0.00031"),
+        oi_change_1h=D("0.025"),
+        oi_change_4h=D("0.124"),
+        oi_change_7d=D("0.242"),
+        taker_ratio=D("0.87"),
+        taker_ratio_1h=D("1.05"),
+        taker_ratio_4h=D("0.87"),
+        poc_price=px * D("0.98"),
+        volume_contraction_ratio=D("1.16"),
+        rationale=("RETEST_ONLY_WAIT_FOR_DIP",),
+        macro_narrative="Neutral",
+        checklist=(("G1", True, ""), ("G2", True, ""), ("G3", True, ""), ("G4", True, ""), ("G5", True, "")),
+        checklist_verification=base_chk,
+        grade="Grade A",
+        execution_mode="CEILING_BREAKOUT",
+        breakout_readiness_status="RETEST_ONLY_WAIT_FOR_DIP",
+    )
+    assert "insufficient_taker_buyer_absorption" not in publication_rejection_reasons(opp_squeeze)
+
+    # Fix 3a: High-churn VCR > 1.40 without trigger-press OI (KERNEL vcr=1.94, oi4=-3.3%) routed off ON_RADAR
+    deriv_kernel = DerivativesSnapshot(
+        funding_rate=D("-0.00017"),
+        basis_rate=D("0"),
+        open_interest=D("1000000"),
+        open_interest_change_1h=D("-0.002"),
+        open_interest_change_4h=D("-0.033"),
+        open_interest_change_7d=D("1.09"),
+        taker_buy_sell_ratio=D("1.09"),
+        taker_buy_sell_ratio_4h=D("1.08"),
+        bid_depth_notional=D("50000"),
+        ask_depth_notional=D("50000"),
+        observed_at=T0,
+    )
+    opp_kernel = replace(opp_squeeze, volume_contraction_ratio=D("1.94"), breakout_trigger=px * D("1.04"))
+    assert assess_kinetic_readiness(opp_kernel, c1h, deriv_kernel).target_lane == "WATCHLIST_COIL"
+
+    # Fix 3b: Submerged trigger > +18% (ANIME +27.5%) blocked from ON_RADAR
+    opp_anime = replace(opp_squeeze, volume_contraction_ratio=D("1.30"), breakout_trigger=px * D("1.275"))
+    deriv_strong = replace(deriv_kernel, open_interest_change_1h=D("0.04"), open_interest_change_4h=D("0.10"), taker_buy_sell_ratio=D("1.15"), taker_buy_sell_ratio_4h=D("1.12"))
+    assert assess_kinetic_readiness(opp_anime, c1h, deriv_strong).target_lane == "WATCHLIST_COIL"
+
+    # Fix 3c: Low-VA6 ceiling_absorption_ready (EIGEN va6=1.00, oi7=-0.6%) routed off ON_RADAR
+    c1h_flat = _make_1h_series(count=60, start_px=D("1.0000"), last_jump_pct=D("0.005"), last_vol_mult=D("1.0"))
+    px_f = c1h_flat[-1].close
+    opp_eigen = replace(
+        opp_squeeze,
+        setup_label=SetupLabel.MOMENTUM_EMERGING_LONG,
+        current_price=px_f,
+        breakout_trigger=px_f * D("1.016"),
+        oi_change_7d=D("-0.006"),
+        taker_ratio_4h=D("1.33"),
+        taker_ratio_1h=D("1.41"),
+    )
+    deriv_eigen = replace(deriv_strong, open_interest_change_7d=D("-0.006"), taker_buy_sell_ratio=D("1.41"), taker_buy_sell_ratio_4h=D("1.33"))
+    assert assess_kinetic_readiness(opp_eigen, c1h_flat, deriv_eigen).target_lane == "WATCHLIST_COIL"
+
+    # Fix 4: Weak RECOVERY_RECLAIM_LONG (va6=1.30, td=+8%) staged on WATCHLIST_COIL, while tight CT-like reclaim passes
+    c1h_rec_weak = _make_1h_series(count=60, start_px=D("1.0000"), last_jump_pct=D("0.01"), last_vol_mult=D("2.8"))
+    opp_rec_weak = replace(
+        opp_squeeze,
+        setup_label=SetupLabel.RECOVERY_RECLAIM_LONG,
+        current_price=c1h_rec_weak[-1].close,
+        breakout_trigger=c1h_rec_weak[-1].close * D("1.08"),
+        volume_contraction_ratio=D("0.95"),
+        oi_change_7d=D("0.03"),
+    )
+    assert assess_kinetic_readiness(opp_rec_weak, c1h_rec_weak, deriv_strong).target_lane == "WATCHLIST_COIL"
+    opp_rec_strong = replace(opp_rec_weak, current_price=px, breakout_trigger=px * D("1.01"))
+    assert assess_kinetic_readiness(opp_rec_strong, c1h, deriv_strong).target_lane == "ON_RADAR"
 
 
 @pytest.mark.asyncio

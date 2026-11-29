@@ -1390,6 +1390,27 @@ class CryptoOpportunityScreener:
         opps: list[CryptoOpportunity] = []
         derivatives: DerivativesSnapshot | None = explicit_derivatives
 
+        # ALFA v3.7.1 calibrated Stage-2 `/fapi/v1/depth?limit=20` anti-hollow-book floor
+        # (>= $750 each side and >= $2,500 combined across top-20 ticks; calibrated from Studies 2-3 & live scans
+        # where real mid-cap pre-gainers CROSS/O/PREDICT/PROM/KITE/VVV carry $865-$10k in top-20 ticks).
+        if (
+            explicit_derivatives is not None
+            and self._settings.kinetic_ignition_v33_enabled
+            and (
+                explicit_derivatives.bid_depth_notional < Decimal("750")
+                or explicit_derivatives.ask_depth_notional < Decimal("750")
+                or (explicit_derivatives.bid_depth_notional + explicit_derivatives.ask_depth_notional) < Decimal("2500")
+            )
+        ):
+            self._note(
+                inst.id.symbol,
+                "stage2",
+                "thin_orderbook_depth_rejected",
+                bid_depth=float(explicit_derivatives.bid_depth_notional),
+                ask_depth=float(explicit_derivatives.ask_depth_notional),
+            )
+            return []
+
         # Stage 1: Preliminary Structural Setup Evaluation (Zero External Derivatives Latency)
         accum_opp = None
         if (target_direction is None or target_direction is Direction.LONG) and mode in (
@@ -1683,24 +1704,8 @@ class CryptoOpportunityScreener:
             log.warning("candidate_dropped_due_to_degraded_stage2_telemetry", symbol=inst.id.symbol)
             return []
 
-        # Fix 2: Hard veto on finalized Stage 2 candidates if derivatives or 7d OI is missing ("N/A"),
-        # plus ALFA v3.7 (P1-1) universal Stage-2 orderbook depth floor (>= $25k each side) to reject thin-book traps.
+        # Fix 2: Hard veto on finalized Stage 2 candidates if derivatives or 7d OI is missing ("N/A").
         if explicit_derivatives is not None:
-            if (
-                self._settings.kinetic_ignition_v33_enabled
-                and (
-                    explicit_derivatives.bid_depth_notional < Decimal("25000")
-                    or explicit_derivatives.ask_depth_notional < Decimal("25000")
-                )
-            ):
-                self._note(
-                    inst.id.symbol,
-                    "stage2",
-                    "thin_orderbook_depth_rejected",
-                    bid_depth=float(explicit_derivatives.bid_depth_notional),
-                    ask_depth=float(explicit_derivatives.ask_depth_notional),
-                )
-                return []
             if dist_opp is not None and dist_opp.oi_change_7d is None and dist_opp.setup_label is not SetupLabel.BREAKDOWN_RETEST_SHORT:
                 dist_opp = None
             if accum_opp is not None and accum_opp.setup_label in (
@@ -2548,6 +2553,7 @@ class CryptoOpportunityScreener:
             adv_7d=adv_7d.quantize(Decimal("1")),
             adv_14d=adv_14d.quantize(Decimal("1")),
             volume_contraction_ratio=vol_contraction_ratio.quantize(Decimal("0.01")),
+            oi_change_4h=oi_delta_4h_val,
             oi_change_7d=oi_change_7d,
             pullback_entry=bracket.retest_entry,
             breakout_trigger=bracket.breakout_trigger,
@@ -3241,6 +3247,7 @@ class CryptoOpportunityScreener:
             adv_7d=adv_7d.quantize(Decimal("1")),
             adv_14d=adv_14d.quantize(Decimal("1")),
             volume_contraction_ratio=vol_contraction_ratio.quantize(Decimal("0.01")),
+            oi_change_4h=derivatives.open_interest_change_4h if derivatives else None,
             oi_change_7d=oi_change_7d,
             pullback_entry=bracket.retest_entry,
             breakout_trigger=bracket.breakout_trigger,
@@ -3893,6 +3900,7 @@ class CryptoOpportunityScreener:
             adv_7d=adv_7d.quantize(Decimal("1")),
             adv_14d=adv_14d.quantize(Decimal("1")),
             volume_contraction_ratio=vol_contraction_ratio.quantize(Decimal("0.01")),
+            oi_change_4h=derivatives.open_interest_change_4h if derivatives else None,
             oi_change_7d=oi_change_7d,
             pullback_entry=pullback_entry,
             breakout_trigger=breakout_trigger,
