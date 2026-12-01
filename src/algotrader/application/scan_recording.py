@@ -71,6 +71,8 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["early_recovery_enabled"] = True
     if settings.kinetic_ignition_v33_enabled:
         config["kinetic_ignition_v33_enabled"] = True
+    if settings.kinetic_local_base_enabled:
+        config["kinetic_local_base_enabled"] = True
     if settings.coil_trigger_15m_enabled:
         config["coil_trigger_15m_enabled"] = True
     if settings.emerging_monitoring_enabled:

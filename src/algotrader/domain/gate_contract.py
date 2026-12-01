@@ -7,6 +7,9 @@ Single source of truth shared across:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from decimal import Decimal
+
 from algotrader.domain.bearish_continuation import (
     TITLES as CONTINUATION_GATE_TITLES,
 )
@@ -100,4 +103,59 @@ def is_soft_only_checklist_failure(
         )
     only_title = next(iter(failed_titles))
     return only_title in CANONICAL_SOFT_FLOW_TITLES
+
+
+@dataclass(frozen=True, slots=True)
+class LongTrendBaselineDecision:
+    """Shared family-aware Trend Baseline result across Radar retention and Watchlist guards."""
+
+    passed: bool
+    is_sub_ema50_base: bool
+    base_floor: Decimal | None
+    ema_floor: Decimal
+
+
+def evaluate_long_trend_baseline(
+    *,
+    setup_label: str,
+    current_price: Decimal,
+    ema50_4h: Decimal,
+    discovery_price: Decimal | None,
+    stop_price: Decimal | None,
+    ema_tolerance: Decimal = Decimal("0.992"),
+    discovery_ema_threshold: Decimal = Decimal("0.992"),
+) -> LongTrendBaselineDecision:
+    """Single source of truth for Long Trend Baseline across `radar_lifecycle` & `auto_watchlist`.
+
+    Eliminates the cross-layer split-brain where an emerging/squeeze setup admitted below
+    4H EMA50 passed Radar retention's base shelf (`discovery_price * 0.975`) but was
+    immediately killed at the exact same unchanged price upon soft demotion to Watchlist.
+    """
+    lbl = setup_label.upper().strip()
+    ema_floor = ema50_4h * ema_tolerance
+    is_sub_ema50_base = bool(
+        lbl in BELOW_EMA50_BASE_LONG_ARCHETYPES
+        and ema50_4h > Decimal("0")
+        and discovery_price is not None
+        and discovery_price > Decimal("0")
+        and discovery_price < ema50_4h * discovery_ema_threshold
+    )
+    if is_sub_ema50_base and discovery_price is not None:
+        base_floor = discovery_price * Decimal("0.975")
+        if stop_price is not None and stop_price > Decimal("0"):
+            base_floor = max(base_floor, stop_price * Decimal("1.005"))
+        passed = current_price >= ema_floor or current_price >= base_floor
+        return LongTrendBaselineDecision(
+            passed=passed,
+            is_sub_ema50_base=True,
+            base_floor=base_floor,
+            ema_floor=ema_floor,
+        )
+    return LongTrendBaselineDecision(
+        passed=current_price >= ema_floor,
+        is_sub_ema50_base=False,
+        base_floor=None,
+        ema_floor=ema_floor,
+    )
+
 

@@ -17,10 +17,10 @@ from enum import StrEnum
 from typing import Any
 
 from algotrader.domain.gate_contract import (
-    BELOW_EMA50_BASE_LONG_ARCHETYPES,
     BELOW_POC_LONG_ARCHETYPES,
     CLIMAX_SHORT_ARCHETYPES,
     EMA50_ANCHORED_SHORT_ARCHETYPES,
+    evaluate_long_trend_baseline,
 )
 
 
@@ -201,15 +201,6 @@ def reverify_candidate_gates(
     stop_ref = _to_dec(candidate.get("suggested_stop"))
     is_climax_or_utad_short = is_short and setup_label in CLIMAX_SHORT_ARCHETYPES
     is_ema50_anchored_short = is_short and setup_label in EMA50_ANCHORED_SHORT_ARCHETYPES
-    is_sub_ema50_base_long = (
-        not is_short
-        and setup_label in BELOW_EMA50_BASE_LONG_ARCHETYPES
-        and eff_ema50 is not None
-        and eff_ema50 > Decimal("0")
-        and discovery_price is not None
-        and discovery_price > Decimal("0")
-        and discovery_price < eff_ema50 * Decimal("0.992")
-    )
     trend_passed = True
     trend_detail = (
         f"Holding above 4H EMA50 (${_fmt_price(eff_ema50)})"
@@ -219,22 +210,25 @@ def reverify_candidate_gates(
     if eff_ema50 is not None and eff_ema50 > Decimal("0"):
         diff_ema_pct = (current_price - eff_ema50) / eff_ema50 * Decimal("100")
         if not is_short:
-            if is_sub_ema50_base_long and discovery_price is not None:
-                base_floor = discovery_price * Decimal("0.975")
-                if stop_ref is not None and stop_ref > Decimal("0"):
-                    base_floor = max(base_floor, stop_ref * Decimal("1.005"))
-                trend_passed = current_price >= eff_ema50 * Decimal("0.992") or current_price >= base_floor
+            tb = evaluate_long_trend_baseline(
+                setup_label=setup_label,
+                current_price=current_price,
+                ema50_4h=eff_ema50,
+                discovery_price=discovery_price,
+                stop_price=stop_ref,
+                ema_tolerance=Decimal("0.992"),
+            )
+            trend_passed = tb.passed
+            if tb.is_sub_ema50_base and tb.base_floor is not None:
                 if current_price >= eff_ema50:
                     trend_detail = f"Reclaimed 4H EMA50 (${_fmt_price(eff_ema50)}, {float(diff_ema_pct):+.1f}%)"
                 elif trend_passed:
                     trend_detail = (
-                        f"Holding emerging base shelf (${_fmt_price(base_floor)} | 4H EMA50 ${_fmt_price(eff_ema50)})"
+                        f"Holding emerging base shelf (${_fmt_price(tb.base_floor)} | 4H EMA50 ${_fmt_price(eff_ema50)})"
                     )
                 else:
-                    trend_detail = f"Lost emerging base shelf (${_fmt_price(base_floor)})"
+                    trend_detail = f"Lost emerging base shelf (${_fmt_price(tb.base_floor)})"
             else:
-                # Allow 0.8% wick tolerance on EMA50 shelf
-                trend_passed = current_price >= eff_ema50 * Decimal("0.992")
                 if current_price >= eff_ema50:
                     trend_detail = f"Holding above 4H EMA50 (${_fmt_price(eff_ema50)}, {float(diff_ema_pct):+.1f}%)"
                 elif trend_passed:

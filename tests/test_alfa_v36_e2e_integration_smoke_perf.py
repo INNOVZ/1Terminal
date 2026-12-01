@@ -588,6 +588,7 @@ def test_e2e_full_screener_to_radar_watchlist_and_invalidation_lifecycle(tmp_pat
     settings = Settings(
         early_recovery_enabled=True,
         kinetic_ignition_v33_enabled=True,
+        kinetic_local_base_enabled=True,
         kinetic_scout_15m_enabled=True,
         bearish_continuation_enabled=False,
     )

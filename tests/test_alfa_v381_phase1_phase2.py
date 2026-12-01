@@ -1,0 +1,482 @@
+"""Unit, integration, cross-layer parity, and smoke/performance tests for ALFA v3.8.1 (Phase 1 + Phase 2).
+
+Covers:
+  - Phase 1: Decoupling K-B side-door (`evaluate_v33_local_base_or_flag`) behind
+    `ATLAS_KINETIC_LOCAL_BASE_ENABLED=false`, keeping K-A (`assess_kinetic_readiness`)
+    on verified 5/5 core setups, config validation, and versioned policy identities.
+  - Phase 2: Shared family-aware Trend Baseline contract (`evaluate_long_trend_baseline`)
+    across `radar_lifecycle.py` and `auto_watchlist.py` (closing `probe.py`'s cross-layer
+    unchanged-price invalidation bug), plus tighter Watchlist dead-coil bleeder pruning.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from time import perf_counter
+from typing import Any
+
+import pytest
+
+from algotrader.adapters.external.models import MacroSentimentContext
+from algotrader.application.auto_watchlist_service import AutoWatchlistService
+from algotrader.application.crypto_screener import CryptoOpportunityScreener
+from algotrader.application.scan_recording import screening_configuration
+from algotrader.config import Settings
+from algotrader.domain.auto_watchlist import (
+    AutoWatchEpisode,
+    AutoWatchStatus,
+    RadarPresence,
+    _check_watchlist_structural_invalidation,
+    evaluate_auto_watch_episode,
+)
+from algotrader.domain.crypto_screener_models import ScreenerMode
+from algotrader.domain.gate_contract import evaluate_long_trend_baseline
+from algotrader.domain.kinetic_readiness import (
+    KineticAssessment,
+    evaluate_v33_local_base_or_flag,
+)
+from algotrader.domain.models import Candle, Direction
+from algotrader.domain.radar_lifecycle import reverify_candidate_gates
+from algotrader.domain.screener_policy import (
+    ALFA_V33_SCREENING_POLICY_VERSION,
+    ALFA_V38_LOCAL_BASE_POLICY_VERSION,
+    SCREENING_POLICY_VERSION,
+    screening_policy_version_for,
+)
+
+D = Decimal
+T0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+pytest_plugins = ["tests.test_v38_publication_safety"]
+
+
+def _flat_4h_bars(price: Decimal, count: int = 200, end_at: datetime = T0) -> list[Candle]:
+    return [
+        Candle(
+            opened_at=end_at - timedelta(hours=4 * (count - i)),
+            closed_at=end_at - timedelta(hours=4 * (count - i - 1)),
+            open=price,
+            high=price * D("1.005"),
+            low=price * D("0.995"),
+            close=price,
+            volume=D("10000"),
+            quote_volume=price * D("10000"),
+            closed=True,
+        )
+        for i in range(count)
+    ]
+
+
+def _make_watch_episode(
+    *,
+    symbol: str = "TESTUSDT",
+    setup_label: str = "MOMENTUM_EMERGING_LONG",
+    signal_price: Decimal = D("1.0936"),
+    stop_price: Decimal = D("1.0400"),
+    target_1: Decimal = D("1.1800"),
+    target_2: Decimal = D("1.2600"),
+    val_price: Decimal | None = D("1.0500"),
+    published_at: datetime = T0 - timedelta(hours=5),
+    was_promoted: bool = True,
+) -> AutoWatchEpisode:
+    return AutoWatchEpisode(
+        episode_id=f"ep-{symbol.lower()}",
+        symbol=symbol,
+        direction="long",
+        setup_label=setup_label,
+        execution_mode="EXECUTABLE",
+        score=D("84.0"),
+        tick_size=D("0.0001"),
+        published_at=published_at,
+        expires_at=published_at + timedelta(hours=48),
+        signal_price=signal_price,
+        entry_price=signal_price,
+        trigger_price=signal_price * D("1.005"),
+        stop_price=stop_price,
+        target_1=target_1,
+        target_2=target_2,
+        target_3=target_2 * D("1.08"),
+        poc_price=signal_price * D("1.02"),
+        vah_price=target_1,
+        val_price=val_price,
+        status=AutoWatchStatus.WATCHLIST,
+        radar_presence=RadarPresence.EVICTED_FROM_RADAR,
+        radar_status_label="WATCHLIST",
+        eviction_reason="soft_flow_dip",
+        soft_gate_summary="Smart Money Absorption",
+        checklist=(
+            {"title": "Trend Baseline", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Anti-Chasing Validated", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Value Acceptance", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Volatility Compression", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Smart Money Absorption", "passed": False, "status": "failed", "detail": "dip"},
+        ),
+        last_price=signal_price,
+        last_checked_at=published_at + timedelta(hours=1),
+        was_promoted_to_watchlist=was_promoted,
+        graduation_count=0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. UNIT TESTS — PHASE 1 CONFIG, POLICY IDENTITY, AND SCAN RECORDING
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_flags_default_off_and_dependency_validation() -> None:
+    s_default = Settings(_env_file=None)
+    assert s_default.kinetic_ignition_v33_enabled is False
+    assert s_default.kinetic_local_base_enabled is False
+    assert screening_policy_version_for(s_default) == SCREENING_POLICY_VERSION
+
+    with pytest.raises(ValueError, match="kinetic local-base fast-track requires kinetic"):
+        Settings(_env_file=None, kinetic_local_base_enabled=True)
+
+    s_core_kinetic = Settings(_env_file=None, kinetic_ignition_v33_enabled=True)
+    assert s_core_kinetic.kinetic_local_base_enabled is False
+    assert screening_policy_version_for(s_core_kinetic) == ALFA_V33_SCREENING_POLICY_VERSION
+    assert screening_policy_version_for(s_core_kinetic) == "alfa-v3.8.1-core-kinetic-1"
+    cfg_core = screening_configuration(s_core_kinetic)
+    assert cfg_core.get("kinetic_ignition_v33_enabled") is True
+    assert "kinetic_local_base_enabled" not in cfg_core
+
+    s_local_base = Settings(
+        _env_file=None,
+        kinetic_ignition_v33_enabled=True,
+        kinetic_local_base_enabled=True,
+    )
+    assert screening_policy_version_for(s_local_base) == ALFA_V38_LOCAL_BASE_POLICY_VERSION
+    assert screening_configuration(s_local_base).get("kinetic_local_base_enabled") is True
+
+
+# ---------------------------------------------------------------------------
+# 2. UNIT TESTS — PHASE 2 SHARED TREND BASELINE & BLEEDER PRUNING
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_shared_trend_baseline_closes_sub_ema50_split_brain() -> None:
+    # Exact counterexample from review.md probe.py: emerging setup admitted at 1.0936
+    # below 4H EMA50 1.21723 with stop 1.0400 -> base_floor = max(1.06626, 1.0452) = 1.06626.
+    ema50 = D("1.21723")
+    disc = D("1.0936")
+    stop = D("1.0400")
+
+    radar_ok = evaluate_long_trend_baseline(
+        setup_label="MOMENTUM_EMERGING_LONG",
+        current_price=disc,
+        ema50_4h=ema50,
+        discovery_price=disc,
+        stop_price=stop,
+        ema_tolerance=D("0.992"),
+    )
+    wl_ok = evaluate_long_trend_baseline(
+        setup_label="MOMENTUM_EMERGING_LONG",
+        current_price=disc,
+        ema50_4h=ema50,
+        discovery_price=disc,
+        stop_price=stop,
+        ema_tolerance=D("0.985"),
+    )
+    assert radar_ok.is_sub_ema50_base is True
+    assert wl_ok.is_sub_ema50_base is True
+    assert radar_ok.base_floor == wl_ok.base_floor == disc * D("0.975")
+    assert radar_ok.passed is True and wl_ok.passed is True
+
+    # Breaking below the shared base_floor fails BOTH Radar and Watchlist consistently.
+    broken_px = D("1.0600")
+    assert (
+        evaluate_long_trend_baseline(
+            setup_label="MOMENTUM_EMERGING_LONG",
+            current_price=broken_px,
+            ema50_4h=ema50,
+            discovery_price=disc,
+            stop_price=stop,
+            ema_tolerance=D("0.992"),
+        ).passed
+        is False
+    )
+    assert (
+        evaluate_long_trend_baseline(
+            setup_label="MOMENTUM_EMERGING_LONG",
+            current_price=broken_px,
+            ema50_4h=ema50,
+            discovery_price=disc,
+            stop_price=stop,
+            ema_tolerance=D("0.985"),
+        ).passed
+        is False
+    )
+
+    # Non-eligible family (VCP_COMPRESSION_LONG) must NOT inherit the sub-EMA50 shelf.
+    vcp_check = evaluate_long_trend_baseline(
+        setup_label="VCP_COMPRESSION_LONG",
+        current_price=disc,
+        ema50_4h=ema50,
+        discovery_price=disc,
+        stop_price=stop,
+        ema_tolerance=D("0.985"),
+    )
+    assert vcp_check.is_sub_ema50_base is False
+    assert vcp_check.passed is False
+
+
+def test_phase2_tighter_dead_coil_bleeder_pruning_protects_shallow_pullbacks() -> None:
+    c4h_bull = _flat_4h_bars(D("0.0800"))  # Above EMA50 so EMA guard doesn't mask bleed guard
+
+    # 1. Fast dead bleed: 4.5h old, -4.3%, peak_mfe 0.4% -> EVICTED
+    ep_fast = _make_watch_episode(
+        symbol="FASTBLEEDUSDT",
+        setup_label="VCP_COMPRESSION_LONG",
+        signal_price=D("0.1000"),
+        stop_price=D("0.0850"),
+        target_1=D("0.1150"),
+        target_2=D("0.1250"),
+        published_at=T0 - timedelta(hours=4, minutes=30),
+    )
+    reason_fast, _ = _check_watchlist_structural_invalidation(
+        ep_fast,
+        all_closed_1h=(),
+        post_bars=(),
+        effective_price=D("0.0957"),
+        breakout_touched=False,
+        all_closed_4h=c4h_bull,
+        now=T0,
+        peak_mfe_pct=D("0.40"),
+    )
+    assert reason_fast == "watchlist_dead_coil_drawdown"
+
+    # 2. Deep unrecovered bleed (live HEIUSDT profile: >=6h, -7.2%, early bounce peak_mfe 2.75%) -> EVICTED
+    ep_hei = _make_watch_episode(
+        symbol="HEIUSDT",
+        setup_label="SHORT_SQUEEZE_ABSORPTION_LONG",
+        signal_price=D("0.0860"),
+        stop_price=D("0.0740"),
+        target_1=D("0.0960"),
+        target_2=D("0.1050"),
+        published_at=T0 - timedelta(hours=8),
+    )
+    reason_hei, _ = _check_watchlist_structural_invalidation(
+        ep_hei,
+        all_closed_1h=(),
+        post_bars=(),
+        effective_price=D("0.0798"),  # -7.21%
+        breakout_touched=False,
+        all_closed_4h=c4h_bull,
+        now=T0,
+        peak_mfe_pct=D("2.75"),
+    )
+    assert reason_hei == "watchlist_dead_coil_drawdown"
+
+    # 3. Healthy shallow pullback (VANA/VVV profile: -1.8% after 5h) -> PRESERVED
+    ep_ok = _make_watch_episode(
+        symbol="HEALTHYUSDT",
+        setup_label="COIL_SPRING_LONG",
+        signal_price=D("0.1000"),
+        stop_price=D("0.0880"),
+        target_1=D("0.1120"),
+        target_2=D("0.1220"),
+        published_at=T0 - timedelta(hours=5),
+    )
+    reason_ok, _ = _check_watchlist_structural_invalidation(
+        ep_ok,
+        all_closed_1h=(),
+        post_bars=(),
+        effective_price=D("0.0982"),  # -1.8%
+        breakout_touched=False,
+        all_closed_4h=c4h_bull,
+        now=T0,
+        peak_mfe_pct=D("0.50"),
+    )
+    assert reason_ok is None
+
+
+# ---------------------------------------------------------------------------
+# 3. INTEGRATION TESTS — REAL EVALUATOR ROUTING & CROSS-LAYER SQLITE LIFECYCLE
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_phase1_integration_kb_disabled_by_default_and_ka_still_routes_core(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = request.getfixturevalue("kinetic_inputs")
+    kb_opp = evaluate_v33_local_base_or_flag(**source)
+    assert kb_opp is not None
+
+    btc = [
+        replace(b, open=D("100"), high=D("101"), low=D("99"), close=D("100"))
+        for b in source["closed_1h"]
+    ]
+    eval_kwargs: dict[str, Any] = dict(
+        inst=source["inst"],
+        quote=source["quote"],
+        market=None,
+        derivatives_port=None,
+        btc_candles=btc,
+        macro_context=MacroSentimentContext(),
+        mode=ScreenerMode.ALL,
+        target_direction=Direction.LONG,
+        preloaded_candles=(source["closed_1h"], source["closed_4h"], ()),
+        explicit_derivatives=source["derivatives"],
+    )
+
+    # A) Default Phase 1 (`kinetic_ignition_v33_enabled=True, kinetic_local_base_enabled=False`):
+    #    when core `_score_accumulation_setup` returns None, K-B must NOT inject a side-door card!
+    s_phase1 = Settings(_env_file=None, kinetic_ignition_v33_enabled=True)
+    scr_p1 = CryptoOpportunityScreener(
+        s_phase1, evaluated_at=source["evaluated_at"], feature_contract="discovery_v2"
+    )
+    monkeypatch.setattr(scr_p1, "_score_accumulation_setup", lambda **kwargs: None)
+    assert await scr_p1._evaluate_single(**eval_kwargs) == []
+
+    # B) Explicit opt-in (`kinetic_local_base_enabled=True`): K-B side-door fires as opted in.
+    s_optin = Settings(
+        _env_file=None, kinetic_ignition_v33_enabled=True, kinetic_local_base_enabled=True
+    )
+    scr_opt = CryptoOpportunityScreener(
+        s_optin, evaluated_at=source["evaluated_at"], feature_contract="discovery_v2"
+    )
+    monkeypatch.setattr(scr_opt, "_score_accumulation_setup", lambda **kwargs: None)
+    opt_out = await scr_opt._evaluate_single(**eval_kwargs)
+    assert len(opt_out) == 1 and opt_out[0].setup_label.value in (
+        "MOMENTUM_EMERGING_LONG",
+        "BREAKOUT_LONG",
+    )
+
+    # C) Phase 1 (`kinetic_local_base_enabled=False`) STILL routes core 5/5 setups via K-A!
+    import algotrader.application.crypto_screener as cs_mod
+
+    monkeypatch.setattr(scr_p1, "_score_accumulation_setup", lambda **kwargs: kb_opp)
+    monkeypatch.setattr(
+        cs_mod,
+        "assess_kinetic_readiness",
+        lambda *args, **kwargs: KineticAssessment(False, "WATCHLIST_COIL", D("0.8"), "quiet_coil"),
+    )
+    routed = await scr_p1._evaluate_single(**eval_kwargs)
+    assert len(routed) == 1
+    assert routed[0].publication_lane == "WATCHLIST_COIL"
+    assert routed[0].kinetic_reason == "quiet_coil"
+
+
+def test_phase2_integration_radar_and_watchlist_agree_across_sqlite_reload(tmp_path: Path) -> None:
+    """End-to-end probe.py parity: below-EMA50 emerging setup passes Radar, survives soft demotion
+    at the unchanged price, persists across SQLite reload, and invalidates cleanly on shelf break.
+    """
+    ema50 = D("1.21723")
+    disc_px = D("1.0936")
+    stop_px = D("1.0400")
+    c4h = _flat_4h_bars(ema50, count=200, end_at=T0)
+    c4h[-1] = replace(c4h[-1], close=disc_px, low=disc_px * D("0.99"), high=disc_px * D("1.01"))
+
+    cand = {
+        "symbol": "PROBEUSDT",
+        "direction": "long",
+        "setup_label": "MOMENTUM_EMERGING_LONG",
+        "execution_mode": "EXECUTABLE",
+        "score": "84.0",
+        "tick_size": "0.0001",
+        "first_seen_at": (T0 - timedelta(hours=1)).isoformat(),
+        "evaluated_at": (T0 - timedelta(hours=1)).isoformat(),
+        "discovery_price": str(disc_px),
+        "current_price": str(disc_px),
+        "suggested_entry": str(disc_px),
+        "breakout_trigger": str(disc_px * D("1.005")),
+        "suggested_stop": str(stop_px),
+        "suggested_targets": [str(disc_px * D("1.08")), str(disc_px * D("1.15")), str(disc_px * D("1.22"))],
+        "poc_price": str(disc_px * D("1.02")),
+        "vah_price": str(disc_px * D("1.08")),
+        "val_price": str(D("1.0500")),
+        "checklist": [
+            {"title": "Trend Baseline", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Anti-Chasing Validated", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Value Acceptance", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Volatility Compression", "passed": True, "status": "passed", "detail": "ok"},
+            {"title": "Smart Money Absorption", "passed": True, "status": "passed", "detail": "ok"},
+        ],
+    }
+
+    # 1. Radar retention verifies Trend Baseline PASSES at unchanged price 1.0936
+    items, *_ = reverify_candidate_gates(
+        cand,
+        current_price=disc_px,
+        ema50_4h=ema50,
+    )
+    trend_item = next(x for x in items if x["title"] == "Trend Baseline")
+    assert trend_item["passed"] is True
+
+    # 2. Enroll in SQLite AutoWatchlistService, soft-demote at unchanged price -> MUST stay WATCHLIST
+    db = tmp_path / "phase2_parity.sqlite3"
+    svc = AutoWatchlistService(db)
+    ep = svc.enroll_candidate(cand, published_at=T0 - timedelta(hours=1), scan_id="scan-1")
+    assert ep is not None
+    ep_wl = replace(
+        ep,
+        status=AutoWatchStatus.WATCHLIST,
+        radar_presence=RadarPresence.EVICTED_FROM_RADAR,
+        was_promoted_to_watchlist=True,
+    )
+    ev_same = evaluate_auto_watch_episode(
+        ep_wl,
+        candles=(),
+        candles_4h=c4h,
+        live_price=disc_px,
+        live_observed_at=T0,
+        now=T0,
+        emerging_monitoring=False,
+    )
+    assert ev_same.status is AutoWatchStatus.WATCHLIST
+
+    # 3. Break below shared base_floor (1.06626) -> BOTH Radar and Watchlist invalidate!
+    broken = D("1.0600")
+    c4h_broken = list(c4h)
+    c4h_broken[-1] = replace(c4h_broken[-1], close=broken, low=broken * D("0.995"))
+    items_broken, *_ = reverify_candidate_gates(
+        cand,
+        current_price=broken,
+        ema50_4h=ema50,
+    )
+    assert next(x for x in items_broken if x["title"] == "Trend Baseline")["passed"] is False
+
+    ev_broken = evaluate_auto_watch_episode(
+        ep_wl,
+        candles=(),
+        candles_4h=c4h_broken,
+        live_price=broken,
+        live_observed_at=T0,
+        now=T0,
+        emerging_monitoring=False,
+    )
+    assert ev_broken.status is AutoWatchStatus.HARD_INVALIDATED
+    assert ev_broken.resolution_reason == "watchlist_trend_baseline_lost"
+
+    # 4. Reload fresh service instance from SQLite to confirm clean persistence & zero handle leaks
+    svc_reload = AutoWatchlistService(db)
+    loaded = svc_reload.list_episodes(days=3, now=T0)
+    assert len(loaded) == 1 and loaded[0].symbol == "PROBEUSDT"
+
+
+# ---------------------------------------------------------------------------
+# 4. SMOKE / LATENCY PERFORMANCE TEST
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_phase2_smoke_latency_and_determinism() -> None:
+    ema50 = D("1.21723")
+    disc = D("1.0936")
+    stop = D("1.0400")
+    t0 = perf_counter()
+    results = [
+        evaluate_long_trend_baseline(
+            setup_label="MOMENTUM_EMERGING_LONG",
+            current_price=disc,
+            ema50_4h=ema50,
+            discovery_price=disc,
+            stop_price=stop,
+            ema_tolerance=D("0.985"),
+        )
+        for _ in range(5000)
+    ]
+    dt = perf_counter() - t0
+    assert all(r == results[0] and r.passed for r in results)
+    assert dt < 1.0, f"5,000 shared trend-baseline evaluations took {dt:.3f}s (>1.0s)"

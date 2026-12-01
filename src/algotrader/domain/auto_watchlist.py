@@ -33,7 +33,10 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
 
-from algotrader.domain.gate_contract import is_soft_only_checklist_failure
+from algotrader.domain.gate_contract import (
+    evaluate_long_trend_baseline,
+    is_soft_only_checklist_failure,
+)
 from algotrader.domain.indicators import ema
 from algotrader.domain.models import Candle
 
@@ -707,36 +710,64 @@ def _check_watchlist_structural_invalidation(
             closes_4h = _resample_1h_to_4h_closes(all_closed_1h)
         if len(closes_4h) >= 50:
             ema50_4h = ema(closes_4h, 50)[-1]
-            if (
-                ema50_4h > Decimal("0")
-                and closes_4h[-1] < ema50_4h * Decimal("0.985")
-                and effective_price < ema50_4h * Decimal("0.985")
-            ):
-                updated_chk = tuple(
-                    (
-                        {
-                            **item,
-                            "passed": False,
-                            "status": "failed",
-                            "detail": f"Lost 4H EMA50 (${float(ema50_4h):.4f}) — Watchlist invalidated",
-                        }
-                        if item.get("title") == "Trend Baseline"
-                        else item
+            if ema50_4h > Decimal("0"):
+                # ALFA v3.8.1 (Phase 2): Share family-aware Trend Baseline contract with
+                # `radar_lifecycle.py` so a below-EMA50 emerging/squeeze setup holding its
+                # frozen base shelf is never killed at an unchanged price on soft demotion.
+                tb_live = evaluate_long_trend_baseline(
+                    setup_label=episode.setup_label,
+                    current_price=effective_price,
+                    ema50_4h=ema50_4h,
+                    discovery_price=episode.signal_price,
+                    stop_price=episode.stop_price,
+                    ema_tolerance=Decimal("0.985"),
+                )
+                tb_close = evaluate_long_trend_baseline(
+                    setup_label=episode.setup_label,
+                    current_price=closes_4h[-1],
+                    ema50_4h=ema50_4h,
+                    discovery_price=episode.signal_price,
+                    stop_price=episode.stop_price,
+                    ema_tolerance=Decimal("0.985"),
+                )
+                if not tb_live.passed and not tb_close.passed:
+                    fail_detail = (
+                        f"Lost emerging base shelf (${float(tb_live.base_floor):.4f} | 4H EMA50 ${float(ema50_4h):.4f}) — Watchlist invalidated"
+                        if tb_live.is_sub_ema50_base and tb_live.base_floor is not None
+                        else f"Lost 4H EMA50 (${float(ema50_4h):.4f}) — Watchlist invalidated"
                     )
-                    for item in episode.checklist
-                )
-                age_hours = ((now-episode.published_at).total_seconds()/3600 if now is not None else -1)
-                bounded_recovery = (
-                    emerging_monitoring and episode.setup_label == "MOMENTUM_EMERGING_LONG"
-                    and 0 <= age_hours < 6 and episode.graduation_count == 0
-                    and episode.was_promoted_to_watchlist
-                    and effective_price > episode.stop_price
-                    and effective_price >= episode.signal_price * Decimal("0.97")
-                    and episode.val_price is not None and effective_price >= episode.val_price * Decimal("0.99")
-                )
-                if not bounded_recovery:
-                    return "watchlist_trend_baseline_lost", updated_chk
-                monitoring_checklist = updated_chk
+                    updated_chk = tuple(
+                        (
+                            {
+                                **item,
+                                "passed": False,
+                                "status": "failed",
+                                "detail": fail_detail,
+                            }
+                            if item.get("title") == "Trend Baseline"
+                            else item
+                        )
+                        for item in episode.checklist
+                    )
+                    age_hours = (
+                        (now - episode.published_at).total_seconds() / 3600
+                        if now is not None
+                        else -1
+                    )
+                    bounded_recovery = (
+                        emerging_monitoring
+                        and episode.setup_label == "MOMENTUM_EMERGING_LONG"
+                        and 0 <= age_hours < 6
+                        and episode.graduation_count == 0
+                        and episode.was_promoted_to_watchlist
+                        and effective_price > episode.stop_price
+                        and effective_price >= episode.signal_price * Decimal("0.97")
+                        and episode.val_price is not None
+                        and effective_price >= episode.val_price * Decimal("0.99")
+                    )
+                    if not bounded_recovery:
+                        return "watchlist_trend_baseline_lost", updated_chk
+                    monitoring_checklist = updated_chk
 
     if (
         episode.graduation_count == 0
@@ -753,8 +784,9 @@ def _check_watchlist_structural_invalidation(
         ):
             return "failed_breakout_rejection", episode.checklist
 
-    # ALFA v3.7 (P1-2): Dead-coil bleed invalidation (evicts coils like MAGICUSDT -8.4% with
-    # peak_mfe <= 0% that bleed straight down for >= 6h without ever challenging breakout).
+    # ALFA v3.8.1 (Phase 2): Tightened Watchlist dead-coil bleeder pruning — evicts
+    # non-performing bleeders (e.g. HEI -7.5%, USUAL -12.7%, AIGENSYN -12.0%, GPS -10.5%)
+    # early without touching healthy shallow pullbacks (all empirical winners held MAE > -4.0%).
     if now is not None and episode.signal_price > Decimal("0"):
         age_hours = (now.astimezone(UTC) - episode.published_at.astimezone(UTC)).total_seconds() / 3600.0
         cur_ret = directional_return_pct(
@@ -762,11 +794,17 @@ def _check_watchlist_structural_invalidation(
             reference_price=episode.signal_price,
             price=effective_price,
         )
-        if (
-            age_hours >= 6.0
-            and cur_ret <= Decimal("-5.5")
+        fast_dead_bleed = (
+            age_hours >= 4.0
+            and cur_ret <= Decimal("-4.0")
             and (peak_mfe_pct is None or peak_mfe_pct < Decimal("1.0"))
-        ):
+        )
+        deep_unrecovered_bleed = (
+            age_hours >= 6.0
+            and cur_ret <= Decimal("-6.0")
+            and (peak_mfe_pct is None or peak_mfe_pct < Decimal("3.0"))
+        )
+        if fast_dead_bleed or deep_unrecovered_bleed:
             return "watchlist_dead_coil_drawdown", episode.checklist
 
     return None, monitoring_checklist

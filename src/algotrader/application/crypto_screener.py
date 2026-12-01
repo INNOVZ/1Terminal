@@ -1629,8 +1629,13 @@ class CryptoOpportunityScreener:
             )
             accum_opp = _dedup_core_vs_recovery(accum_opp, rec_s2_opp)
 
+        # ALFA v3.8.1 (Phase 1): Decouple the K-B side-door (`evaluate_v33_local_base_or_flag`)
+        # from K-A (`assess_kinetic_readiness` lane routing on core 5/5 setups). K-B is opt-in
+        # (`kinetic_local_base_enabled=False` by default) because multi-study ablation proved it
+        # diluted Study 3 (+48h 60.0% -> 44.4%, stops 0 -> 2) and flooded live Radar with noise.
         v33_eligible_mode = (
             self._settings.kinetic_ignition_v33_enabled
+            and self._settings.kinetic_local_base_enabled
             and (target_direction is None or target_direction is Direction.LONG)
             and mode in (ScreenerMode.ACCUMULATION, ScreenerMode.ALL, None)
         )
