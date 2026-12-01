@@ -777,3 +777,68 @@ def test_dead_coil_pruning_skips_watchlist_episodes_with_observed_triggers() -> 
     assert res_untrig.breakout_touched is False
     assert res_untrig.status is AutoWatchStatus.HARD_INVALIDATED
     assert res_untrig.resolution_reason == "watchlist_dead_coil_drawdown"
+
+
+def test_range_bottom_coil_admitted_near_ema50_is_not_killed_at_unchanged_price() -> None:
+    """Live CAPUSDT regression: RANGE_BOTTOM_ACCUMULATION_LONG admitted at 0.9826 * 4H EMA50
+    (0.09079 vs EMA50 0.0924, entry 0.08942, VAL 0.0887) must survive Watchlist & Radar
+    re-verification at -0.12% (0.090685) and down to its 0.08942 entry, while invalidating
+    cleanly if price breaks below the 0.960 * 4H EMA50 base-consolidation floor (0.08870).
+    """
+    ema50 = D("0.0924")
+    c4h = _flat_4h_bars(ema50)
+    t_pub = T0 - timedelta(seconds=78)
+    ep_cap = _make_watch_episode(
+        symbol="CAPUSDT",
+        setup_label="RANGE_BOTTOM_ACCUMULATION_LONG",
+        signal_price=D("0.09079"),
+        stop_price=D("0.08355"),
+        target_1=D("0.09675"),
+        target_2=D("0.10267"),
+        val_price=D("0.08870"),
+        published_at=t_pub,
+        was_promoted=False,
+    )
+    ep_cap = replace(
+        ep_cap,
+        execution_mode="RETEST_ACCUMULATION",
+        entry_price=D("0.08942"),
+        trigger_price=D("0.09521"),
+    )
+
+    # 1. 78 seconds later at -0.12% (0.090685) -> MUST stay alive in WATCHLIST!
+    res_same = evaluate_auto_watch_episode(
+        ep_cap,
+        candles=(),
+        candles_4h=c4h,
+        live_price=D("0.090685"),
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_same.status is AutoWatchStatus.WATCHLIST
+
+    # 2. Healthy pullback to its own suggested entry (0.08942, 0.9677 * EMA50) -> stays alive!
+    res_entry = evaluate_auto_watch_episode(
+        ep_cap,
+        candles=(),
+        candles_4h=c4h,
+        live_price=D("0.08942"),
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_entry.status is AutoWatchStatus.WATCHLIST
+    assert res_entry.retest_touched is True
+
+    # 3. Breakdown below 0.960 * EMA50 (0.088704) -> cleanly invalidated!
+    c4h_lost = list(c4h)
+    c4h_lost[-1] = replace(c4h_lost[-1], close=D("0.0880"), low=D("0.0875"))
+    res_lost = evaluate_auto_watch_episode(
+        ep_cap,
+        candles=(),
+        candles_4h=c4h_lost,
+        live_price=D("0.0880"),
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_lost.status is AutoWatchStatus.HARD_INVALIDATED
+    assert res_lost.resolution_reason == "watchlist_trend_baseline_lost"

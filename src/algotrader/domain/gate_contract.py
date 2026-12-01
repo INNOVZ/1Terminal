@@ -66,6 +66,17 @@ BELOW_EMA50_BASE_LONG_ARCHETYPES: frozenset[str] = frozenset(
     }
 )
 
+# Core base-consolidation archetypes explicitly admitted below 4H EMA50 at T=0
+# (`screening_gates.py:195-207` allows >= 0.960 * ema50_4h; `archetypes.py:153,164,201`
+# allows >= 0.975 for RANGE_BOTTOM/OI_ACCUM and >= 0.980 for VCP). Mirroring that floor
+# in the shared Trend Baseline contract prevents Watchlist/Radar from killing a newly
+# enrolled base (e.g. CAPUSDT admitted at 0.9826 * EMA50) at an unchanged price.
+BASE_CONSOLIDATION_EMA_TOLERANCE: dict[str, Decimal] = {
+    "RANGE_BOTTOM_ACCUMULATION_LONG": Decimal("0.960"),
+    "OI_ACCUMULATION_LONG": Decimal("0.960"),
+    "VCP_COMPRESSION_LONG": Decimal("0.975"),
+}
+
 # Canonical soft derivatives / order-flow gate titles across T=0 Screener & T+1h Lifecycle:
 # - Long Accumulation & T+1h Retention: "Smart Money Absorption"
 # - T=0 Distribution / Climax Shorts (`crypto_screener.py:3024`): "Trapped Longs / Funding"
@@ -132,7 +143,20 @@ def evaluate_long_trend_baseline(
     immediately killed at the exact same unchanged price upon soft demotion to Watchlist.
     """
     lbl = setup_label.upper().strip()
-    ema_floor = ema50_4h * ema_tolerance
+    base_tol = BASE_CONSOLIDATION_EMA_TOLERANCE.get(lbl)
+    originated_in_base_band = bool(
+        base_tol is not None
+        and ema50_4h > Decimal("0")
+        and discovery_price is not None
+        and discovery_price > Decimal("0")
+        and ema50_4h * base_tol <= discovery_price < ema50_4h * ema_tolerance
+    )
+    effective_ema_tolerance = (
+        min(ema_tolerance, base_tol)
+        if originated_in_base_band and base_tol is not None
+        else ema_tolerance
+    )
+    ema_floor = ema50_4h * effective_ema_tolerance
     is_sub_ema50_base = bool(
         lbl in BELOW_EMA50_BASE_LONG_ARCHETYPES
         and ema50_4h > Decimal("0")
