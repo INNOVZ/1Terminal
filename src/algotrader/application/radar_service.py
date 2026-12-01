@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from algotrader.domain.bearish_continuation import (
@@ -33,10 +34,17 @@ from algotrader.domain.early_recovery import (
 from algotrader.domain.early_recovery import (
     TITLES as RECOVERY_TITLES,
 )
-from algotrader.domain.indicators import bollinger_bands, ema, volume_contraction_metrics
+from algotrader.domain.execution_brackets import extract_overhead_shelves_4h
+from algotrader.domain.indicators import (
+    bollinger_bands,
+    ema,
+    hybrid_volume_profile,
+    volume_contraction_metrics,
+)
 from algotrader.domain.models import Candle, DerivativesSnapshot, Quote
 from algotrader.domain.radar_insights import radar_quote_snapshot
 from algotrader.domain.radar_lifecycle import evaluate_radar_candidate_lifecycle
+from algotrader.domain.resistance_absorption import assess_long_resistance_context
 
 
 async def reconcile_radar_cohort(
@@ -465,6 +473,76 @@ async def reconcile_radar_cohort(
                 updated["trade_pnl_pct"] = str(decision.pnl_from_entry_pct)
             else:
                 updated.pop("trade_pnl_pct", None)
+            if str(updated.get("direction", "long")).lower() == "long":
+                raw_trigger = updated.get("breakout_trigger")
+                frozen_trigger: Decimal | None = None
+                if raw_trigger not in (None, "", "N/A"):
+                    with contextlib.suppress(InvalidOperation, ValueError, TypeError):
+                        parsed_trig = Decimal(str(raw_trigger))
+                        if parsed_trig.is_finite() and parsed_trig > Decimal("0"):
+                            frozen_trigger = parsed_trig
+                if frozen_trigger is not None:
+                    has_fresh_4h = bool(
+                        closed_4h
+                        and continuous(closed_4h, 14400)
+                        and (checked_at - closed_4h[-1].closed_at).total_seconds() <= 14700
+                    )
+                    shelves = (
+                        extract_overhead_shelves_4h(closed_4h, live_price)
+                        if has_fresh_4h
+                        else ()
+                    )
+                    if has_fresh_4h:
+                        vp = hybrid_volume_profile(
+                            closed_1h, closed_4h, tick_size=inst.price_tick
+                        )
+                        high_30d = max((c.high for c in closed_4h[-180:]), default=Decimal("0"))
+                        vah_30d = vp.vah_price
+                        vpvr_bins = vp.bins
+                        poc_vol = vp.poc_volume
+                    else:
+                        high_30d = Decimal("0")
+                        vah_30d = Decimal("0")
+                        vpvr_bins = ()
+                        poc_vol = Decimal("0")
+                    res_ctx = assess_long_resistance_context(
+                        close=live_price,
+                        breakout_trigger=frozen_trigger,
+                        closed_1h=closed_1h,
+                        overhead_shelves=shelves,
+                        vah_30d=vah_30d,
+                        high_30d=high_30d,
+                        vpvr_bins=vpvr_bins,
+                        poc_bin_volume=poc_vol,
+                    )
+                    tick = inst.price_tick
+                    try:
+                        decimals = (
+                            max(2, -int(math.floor(math.log10(float(tick)))))
+                            if tick > Decimal("0")
+                            else 4
+                        )
+                    except Exception:
+                        decimals = 4
+                    if res_ctx.trigger_distance_pct is not None:
+                        updated["trigger_distance_pct"] = f"{float(res_ctx.trigger_distance_pct):+.2f}%"
+                    else:
+                        updated.pop("trigger_distance_pct", None)
+                    if res_ctx.next_overhead_resistance is not None:
+                        updated["next_overhead_resistance"] = (
+                            f"{float(res_ctx.next_overhead_resistance):.{decimals}f}"
+                        )
+                    else:
+                        updated.pop("next_overhead_resistance", None)
+                    if res_ctx.room_to_next_resistance_pct is not None:
+                        updated["room_to_next_resistance_pct"] = (
+                            f"{float(res_ctx.room_to_next_resistance_pct):+.2f}%"
+                        )
+                    else:
+                        updated.pop("room_to_next_resistance_pct", None)
+                    updated["room_limited"] = res_ctx.room_limited
+                    updated["overhead_vpvr_status"] = res_ctx.overhead_vpvr_status
+                    updated["resistance_state"] = res_ctx.resistance_state
             return updated
         except Exception:
             return unavailable(prev, "market_refresh_failed")

@@ -31,7 +31,7 @@ from algotrader.domain.archetypes import (
     classify_long_archetype,
     classify_short_archetype,
 )
-from algotrader.domain.coil_graduation import graduate_coil
+from algotrader.domain.coil_graduation import graduate_coil, graduate_coil_futures
 from algotrader.domain.crypto_screener_models import (
     ChecklistVerification,
     CryptoMarketRegime,
@@ -201,7 +201,7 @@ class CryptoOpportunityScreener:
         continuation_context: Any = None,
         early_recovery_policy: EarlyRecoveryPolicy | None = None,
         recovery_clock: Callable[[Instrument | None], Awaitable[datetime]] | None = None,
-        coil_trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence, Decimal]] | None = None,
+        coil_trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence | None, Decimal]] | None = None,
     ) -> None:
         self._continuation_context = continuation_context
         self._continuation_current: dict[str, dict[str, Any]] = {}
@@ -1254,10 +1254,33 @@ class CryptoOpportunityScreener:
                     continue
                 verified_spot = False
                 context = self._coil_trigger_context.get(inst.id.symbol)
-                if self._settings.coil_trigger_15m_enabled and context is not None:
+                if context is not None:
                     spot_bars, spot_flow, frozen_trigger = context
-                    verified_spot = graduate_coil(candidate,quote,spot_bars,spot_flow,
-                        frozen_trigger=frozen_trigger,now=decision_at) is not None
+                    if self._settings.coil_trigger_15m_futures_hold_enabled:
+                        verified_spot = (
+                            graduate_coil_futures(
+                                candidate,
+                                quote,
+                                spot_bars,
+                                frozen_trigger=frozen_trigger,
+                                now=decision_at,
+                                evidence=spot_flow,
+                                require_hold=True,
+                            )
+                            is not None
+                        )
+                    elif self._settings.coil_trigger_15m_enabled and spot_flow is not None:
+                        verified_spot = (
+                            graduate_coil(
+                                candidate,
+                                quote,
+                                spot_bars,
+                                spot_flow,
+                                frozen_trigger=frozen_trigger,
+                                now=decision_at,
+                            )
+                            is not None
+                        )
                 evidence = assess_family_activation(candidate,quote,closed_1h,current_derivatives,
                     now=decision_at,relative_strength_6h_pp=relative,prior_lane=candidate.publication_lane,
                     btc_cascade=is_btc_cascade,spot_coil_verified=verified_spot)
@@ -1832,11 +1855,28 @@ class CryptoOpportunityScreener:
                 kinetic_reason=kin.reason,
             )
             trigger_context = self._coil_trigger_context.get(inst.id.symbol)
-            if (self._settings.coil_trigger_15m_enabled and trigger_context is not None
-                    and accum_opp.publication_lane == "WATCHLIST_COIL"):
+            if trigger_context is not None and accum_opp.publication_lane == "WATCHLIST_COIL":
                 bars_15m, spot_evidence, frozen_trigger = trigger_context
-                graduated = graduate_coil(accum_opp, quote, bars_15m, spot_evidence,
-                                           frozen_trigger=frozen_trigger, now=decision_at)
+                graduated = None
+                if self._settings.coil_trigger_15m_futures_hold_enabled:
+                    graduated = graduate_coil_futures(
+                        accum_opp,
+                        quote,
+                        bars_15m,
+                        frozen_trigger=frozen_trigger,
+                        now=decision_at,
+                        evidence=spot_evidence,
+                        require_hold=True,
+                    )
+                elif self._settings.coil_trigger_15m_enabled and spot_evidence is not None:
+                    graduated = graduate_coil(
+                        accum_opp,
+                        quote,
+                        bars_15m,
+                        spot_evidence,
+                        frozen_trigger=frozen_trigger,
+                        now=decision_at,
+                    )
                 if graduated is not None:
                     accum_opp = graduated
 
@@ -2650,6 +2690,7 @@ class CryptoOpportunityScreener:
             trigger_distance_pct=resistance_ctx.trigger_distance_pct,
             next_overhead_resistance=resistance_ctx.next_overhead_resistance,
             room_to_next_resistance_pct=resistance_ctx.room_to_next_resistance_pct,
+            room_limited=resistance_ctx.room_limited,
             overhead_vpvr_status=resistance_ctx.overhead_vpvr_status,
             resistance_state=resistance_ctx.resistance_state,
             score=final_score,

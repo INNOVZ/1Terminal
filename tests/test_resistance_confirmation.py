@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
+from typing import Any
 
+import pytest
+
+from algotrader.application.radar_service import reconcile_radar_cohort
+from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import (
     AutoWatchEpisode,
     AutoWatchStatus,
@@ -24,6 +29,7 @@ from algotrader.domain.crypto_screener_models import (
 from algotrader.domain.models import (
     AssetClass,
     Candle,
+    DerivativesSnapshot,
     Direction,
     Instrument,
     InstrumentId,
@@ -32,10 +38,12 @@ from algotrader.domain.models import (
     Venue,
 )
 from algotrader.domain.resistance_absorption import (
+    LIMITED_ROOM_THRESHOLD_PCT,
     assess_long_resistance_context,
     assess_overhead_vpvr_status,
     compute_resistance_absorption,
 )
+from algotrader.domain.screener_policy import screening_policy_version_for
 from algotrader.domain.spot_lead import SpotLeadEvidence
 
 NOW = datetime(2026, 12, 1, 13, 0, tzinfo=UTC)
@@ -165,15 +173,37 @@ def test_assess_long_resistance_context_states_and_shelf_room() -> None:
     )
     assert ctx_rej.resistance_state == "REJECTED_AT_RESISTANCE"
 
-    # 5. Limited room to next shelf (<1.5%)
-    ctx_limited = assess_long_resistance_context(
+    # 5. Nearby shelf (<0.5% above trigger) is NOT skipped, and unified 2.0% threshold marks room_limited
+    ctx_near_shelf = assess_long_resistance_context(
         close=D("99.5"),
         breakout_trigger=trig,
         closed_1h=[_bar_1h(0, "98.5", "99.6", "98.0", "99.5")],
-        overhead_shelves=(D("101.0"),),
+        overhead_shelves=(D("100.4"), D("105.0")),
     )
-    assert ctx_limited.resistance_state == "EXTENDED_OR_LIMITED_ROOM"
-    assert ctx_limited.room_to_next_resistance_pct == D("1.00")
+    assert ctx_near_shelf.next_overhead_resistance == D("100.4")
+    assert ctx_near_shelf.room_to_next_resistance_pct == D("0.40")
+    assert ctx_near_shelf.room_limited is True
+    assert ctx_near_shelf.resistance_state == "EXTENDED_OR_LIMITED_ROOM"
+
+    # 6. Unified 2.0% boundary: 1.80% is limited, 2.50% is clear
+    assert float(LIMITED_ROOM_THRESHOLD_PCT) == 2.0
+    ctx_180 = assess_long_resistance_context(
+        close=D("99.5"),
+        breakout_trigger=trig,
+        closed_1h=[_bar_1h(0, "98.5", "99.6", "98.0", "99.5")],
+        overhead_shelves=(D("101.8"),),
+    )
+    assert ctx_180.room_limited is True
+    assert ctx_180.resistance_state == "EXTENDED_OR_LIMITED_ROOM"
+
+    ctx_250 = assess_long_resistance_context(
+        close=D("99.5"),
+        breakout_trigger=trig,
+        closed_1h=[_bar_1h(0, "98.5", "99.6", "98.0", "99.5")],
+        overhead_shelves=(D("102.5"),),
+    )
+    assert ctx_250.room_limited is False
+    assert ctx_250.resistance_state == "APPROACHING_RESISTANCE"
 
 
 def test_confirmed_coil_cross_and_hold_and_futures_native_graduation() -> None:
@@ -366,3 +396,173 @@ def test_watchlist_prunes_gmx_style_resistance_rejection_and_exposes_trigger_dis
     )
     assert updated.status is AutoWatchStatus.HARD_INVALIDATED
     assert updated.resolution_reason == "failed_breakout_rejection"
+
+    # Fresh reclaim quote above trigger ($8.900 > $8.858) must NOT be hard-invalidated by prior closed bar
+    reclaimed = evaluate_auto_watch_episode(
+        ep,
+        candles=[c_13, c_14, c_15],
+        live_price=D("8.900"),
+        live_observed_at=ref_now - timedelta(seconds=5),
+        now=ref_now,
+    )
+    assert reclaimed.status is AutoWatchStatus.WATCHLIST
+    assert reclaimed.breakout_touched is True
+
+
+def test_futures_hold_flag_policy_and_default_off() -> None:
+    default_s = Settings(_env_file=None)
+    assert default_s.coil_trigger_15m_enabled is False
+    assert default_s.coil_trigger_15m_futures_hold_enabled is False
+
+    with pytest.raises(ValueError, match="futures-native coil hold"):
+        Settings(_env_file=None, coil_trigger_15m_futures_hold_enabled=True)
+
+    enabled_s = Settings(
+        _env_file=None,
+        kinetic_ignition_v33_enabled=True,
+        kinetic_scout_15m_enabled=True,
+        coil_trigger_15m_futures_hold_enabled=True,
+    )
+    assert screening_policy_version_for(enabled_s) == "alfa-v3.8.1-futures-hold-coil-1"
+
+
+@pytest.mark.asyncio
+async def test_radar_retention_recomputes_resistance_state_against_frozen_trigger() -> None:
+    """Retained radar episodes update resistance_state dynamically against their frozen trigger."""
+    inst = Instrument(
+        id=InstrumentId(Venue.BINANCE_USDM, "COMPUSDT"),
+        asset_class=AssetClass.CRYPTO,
+        market_kind=MarketKind.FUTURES,
+        base_asset="COMP",
+        quote_asset="USDT",
+        trading=True,
+        price_tick=D("0.01"),
+        quantity_step=D("0.1"),
+        min_quantity=D("0.1"),
+        min_notional=D("5"),
+    )
+    now = datetime(2026, 12, 1, 17, 2, tzinfo=UTC)
+    first_seen = datetime(2026, 12, 1, 15, 1, tzinfo=UTC)
+
+    # 360 contiguous 1h bars; final 2 closed bars (15:00->16:00 and 16:00->17:00) hold above frozen trigger 18.36
+    bars_1h: list[Candle] = []
+    start_1h = datetime(2026, 12, 1, 17, 0, tzinfo=UTC) - timedelta(hours=360)
+    for i in range(360):
+        t0 = start_1h + timedelta(hours=i)
+        if i >= 358:
+            op, hi, lo, cl = D("18.30"), D("18.55"), D("18.28"), D("18.48")
+        else:
+            op, hi, lo, cl = D("18.10"), D("18.30"), D("18.00"), D("18.20")
+        bars_1h.append(
+            Candle(
+                opened_at=t0,
+                closed_at=t0 + timedelta(hours=1),
+                open=op,
+                high=hi,
+                low=lo,
+                close=cl,
+                volume=D("1000"),
+                quote_volume=D("18200"),
+                taker_buy_quote_volume=D("10500"),
+                closed=True,
+            )
+        )
+
+    # 60 contiguous 4h bars with a clear overhead shelf at 19.50 (+6.2% above trigger 18.36)
+    bars_4h: list[Candle] = []
+    start_4h = datetime(2026, 12, 1, 16, 0, tzinfo=UTC) - timedelta(hours=4 * 60)
+    for i in range(60):
+        t0 = start_4h + timedelta(hours=4 * i)
+        hi = D("19.50") if i == 30 else D("18.35")
+        cl = D("18.45") if i == 59 else D("18.10")
+        bars_4h.append(
+            Candle(
+                opened_at=t0,
+                closed_at=t0 + timedelta(hours=4),
+                open=D("18.05"),
+                high=hi,
+                low=D("17.90"),
+                close=cl,
+                volume=D("4000"),
+                quote_volume=D("72000"),
+                taker_buy_quote_volume=D("40000"),
+                closed=True,
+            )
+        )
+
+    quote = Quote(
+        instrument_id=inst.id,
+        bid=D("18.47"),
+        ask=D("18.49"),
+        last=D("18.48"),
+        quote_volume_24h=D("15000000"),
+        observed_at=now - timedelta(seconds=5),
+    )
+    deriv = DerivativesSnapshot(
+        funding_rate=D("0.00005"),
+        basis_rate=D("0.0001"),
+        open_interest=D("1000000"),
+        open_interest_change_1h=D("0.01"),
+        taker_buy_sell_ratio=D("1.20"),
+        bid_depth_notional=D("50000"),
+        ask_depth_notional=D("50000"),
+        open_interest_change_4h=D("0.02"),
+        open_interest_change_7d=D("0.05"),
+        taker_buy_sell_ratio_4h=D("1.18"),
+        observed_at=now - timedelta(seconds=10),
+    )
+
+    class _MockFutures:
+        async def instruments(self) -> list[Instrument]:
+            return [inst]
+
+        async def quotes(self, instruments: Any) -> list[Quote]:
+            return [quote]
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> list[Candle]:
+            return bars_1h[-limit:] if interval == "1h" else bars_4h[-limit:]
+
+        async def derivatives_snapshot(self, instrument: Instrument) -> DerivativesSnapshot:
+            return deriv
+
+    prior = {
+        "symbol": "COMPUSDT",
+        "base_asset": "COMP",
+        "direction": "long",
+        "setup_label": "COIL_SPRING_LONG",
+        "execution_mode": "RETEST_ACCUMULATION",
+        "current_price": "18.23",
+        "suggested_entry": "18.10",
+        "breakout_trigger": "18.36",
+        "suggested_stop": "17.40",
+        "suggested_targets": ["19.20", "20.00", "21.00"],
+        "poc_price": "18.10",
+        "vah_price": "18.30",
+        "val_price": "17.80",
+        "first_seen_at": first_seen.isoformat(),
+        "evaluated_at": first_seen.isoformat(),
+        "checklist": [
+            {"title": t, "passed": True, "status": "passed", "detail": "ok"}
+            for t in (
+                "Trend Baseline",
+                "Anti-Chasing Validated",
+                "Value Acceptance",
+                "Volatility Compression",
+                "Smart Money Absorption",
+            )
+        ],
+    }
+
+    retained = await reconcile_radar_cohort([prior], set(), _MockFutures(), now=now)
+    assert len(retained) == 1
+    card = retained[0]
+    assert card["resistance_state"] == "HOLDING_ABOVE_RESISTANCE"
+    assert card["trigger_distance_pct"] == "-0.65%"
+    assert card["next_overhead_resistance"] == "19.50"
+    assert card["room_limited"] is False
+    assert card["overhead_vpvr_status"] in (
+        "LOW_VOLUME_VACUUM",
+        "MODERATE_OVERHEAD",
+        "HEAVY_OVERHEAD",
+        "UNKNOWN",
+    )

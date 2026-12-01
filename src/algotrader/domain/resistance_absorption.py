@@ -206,6 +206,9 @@ def compute_resistance_absorption(
     return score, status, flags
 
 
+LIMITED_ROOM_THRESHOLD_PCT = Decimal("2.00")
+
+
 @dataclass(frozen=True, slots=True)
 class ResistanceContext:
     """Explicit local-trigger, overhead-shelf, VPVR-known, and 4-state resistance diagnostics."""
@@ -213,6 +216,7 @@ class ResistanceContext:
     trigger_distance_pct: Decimal | None
     next_overhead_resistance: Decimal | None
     room_to_next_resistance_pct: Decimal | None
+    room_limited: bool
     overhead_vpvr_status: str
     resistance_state: str
 
@@ -267,18 +271,19 @@ def assess_long_resistance_context(
             trigger_distance_pct=None,
             next_overhead_resistance=None,
             room_to_next_resistance_pct=None,
+            room_limited=False,
             overhead_vpvr_status=vpvr_status,
             resistance_state="APPROACHING_RESISTANCE",
         )
 
     trig_dist = ((breakout_trigger - close) / close * Decimal("100")).quantize(Decimal("0.01"))
-    # Next material resistance must sit meaningfully above the local trigger (>= +0.5%)
-    min_next_shelf = breakout_trigger * Decimal("1.005")
+    # Include every structural overhead shelf strictly above the local trigger;
+    # do NOT skip nearby shelves inside 0.5% — a shelf immediately above trigger is limited room.
     shelf_candidates = sorted(
         {
             Decimal(str(lvl))
             for lvl in (*overhead_shelves, vah_30d, high_30d)
-            if Decimal(str(lvl)) >= min_next_shelf
+            if Decimal(str(lvl)) > breakout_trigger
         }
     )
     next_shelf = shelf_candidates[0] if shelf_candidates else None
@@ -287,12 +292,11 @@ def assess_long_resistance_context(
         if next_shelf is not None
         else None
     )
+    room_limited = room_pct is not None and room_pct < LIMITED_ROOM_THRESHOLD_PCT
 
     # 4-state resistance transition classification from closed 1H bars
     state = "APPROACHING_RESISTANCE"
-    if close > breakout_trigger * Decimal("1.02") or (
-        room_pct is not None and room_pct < Decimal("1.50")
-    ):
+    if close > breakout_trigger * Decimal("1.02") or room_limited:
         state = "EXTENDED_OR_LIMITED_ROOM"
     elif closed_1h:
         last = closed_1h[-1]
@@ -316,6 +320,7 @@ def assess_long_resistance_context(
         trigger_distance_pct=trig_dist,
         next_overhead_resistance=next_shelf,
         room_to_next_resistance_pct=room_pct,
+        room_limited=room_limited,
         overhead_vpvr_status=vpvr_status,
         resistance_state=state,
     )

@@ -62,6 +62,7 @@ export interface Opportunity {
   trigger_distance_pct?: string;
   next_overhead_resistance?: number | string;
   room_to_next_resistance_pct?: string;
+  room_limited?: boolean;
   overhead_vpvr_status?: "LOW_VOLUME_VACUUM" | "MODERATE_OVERHEAD" | "HEAVY_OVERHEAD" | "UNKNOWN" | string;
   resistance_state?:
     | "APPROACHING_RESISTANCE"

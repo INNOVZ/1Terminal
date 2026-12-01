@@ -881,7 +881,9 @@ def _check_watchlist_structural_invalidation(
             and effective_price <= episode.signal_price * Decimal("0.970")
         )
         closed_bar_rejected = (
-            last_close < episode.trigger_price
+            effective_price < episode.trigger_price
+            and effective_price <= episode.signal_price * Decimal("0.985")
+            and last_close < episode.trigger_price
             and last_close <= peak_high * Decimal("0.960")
             and last_close <= episode.signal_price * Decimal("0.970")
         )

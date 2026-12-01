@@ -192,6 +192,7 @@ class CryptoOpportunity:
     trigger_distance_pct: Decimal | None = None
     next_overhead_resistance: Decimal | None = None
     room_to_next_resistance_pct: Decimal | None = None
+    room_limited: bool | None = None
     overhead_vpvr_status: str | None = None
     resistance_state: str | None = None
 
@@ -292,6 +293,8 @@ class CryptoOpportunity:
             result["next_overhead_resistance"] = _fmt(self.next_overhead_resistance)
         if self.room_to_next_resistance_pct is not None:
             result["room_to_next_resistance_pct"] = f"{float(self.room_to_next_resistance_pct):+.2f}%"
+        if self.room_limited is not None:
+            result["room_limited"] = self.room_limited
         if self.overhead_vpvr_status is not None:
             result["overhead_vpvr_status"] = self.overhead_vpvr_status
         if self.resistance_state is not None:

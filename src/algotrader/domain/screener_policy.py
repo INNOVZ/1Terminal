@@ -33,10 +33,17 @@ def screening_policy_version_for(settings: Any = None) -> str:
         if settings is not None and getattr(settings, "kinetic_local_base_enabled", False) is True
         else ""
     )
+    futures_hold_suffix = (
+        "-futures-hold"
+        if settings is not None and getattr(settings, "coil_trigger_15m_futures_hold_enabled", False) is True
+        else ""
+    )
     if settings is not None and getattr(settings, "family_activation_enabled", False) is True:
-        return "alfa-v3.10-family-activation-3" + local_base_suffix + ("-monitor2" if getattr(settings,"emerging_monitoring_enabled",False) else "") + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "")
+        return "alfa-v3.10-family-activation-3" + local_base_suffix + ("-monitor2" if getattr(settings,"emerging_monitoring_enabled",False) else "") + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix
     if settings is not None and getattr(settings, "emerging_monitoring_enabled", False) is True:
-        return "alfa-v3.9-bounded-emerging-requalification-2" + local_base_suffix + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "")
+        return "alfa-v3.9-bounded-emerging-requalification-2" + local_base_suffix + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix
+    if settings is not None and getattr(settings, "coil_trigger_15m_futures_hold_enabled", False) is True:
+        return "alfa-v3.8.1-futures-hold-coil-1" + local_base_suffix
     if settings is not None and getattr(settings, "coil_trigger_15m_enabled", False) is True:
         return "alfa-v3.8.1-spot-confirmed-coil-1" + local_base_suffix
     if settings is not None and getattr(settings, "kinetic_ignition_v33_enabled", False) is True:

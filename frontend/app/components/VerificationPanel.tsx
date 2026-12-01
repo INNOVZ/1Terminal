@@ -725,24 +725,25 @@ function VerificationPanel({
                   <strong style={{ color: "var(--text-primary)" }}>
                     ${opportunity.next_overhead_resistance}
                   </strong>
-                  {opportunity.room_to_next_resistance_pct && (
-                    <span
-                      style={{
-                        marginLeft: "4px",
-                        color:
-                          parseFloat(opportunity.room_to_next_resistance_pct) < 2.0
+                  {opportunity.room_to_next_resistance_pct && (() => {
+                    const isLimited =
+                      opportunity.room_limited ??
+                      parseFloat(opportunity.room_to_next_resistance_pct) < 2.0;
+                    return (
+                      <span
+                        style={{
+                          marginLeft: "4px",
+                          color: isLimited
                             ? "var(--accent-crimson)"
                             : "var(--accent-emerald)",
-                        fontWeight: 700,
-                      }}
-                    >
-                      ({opportunity.room_to_next_resistance_pct}
-                      {parseFloat(opportunity.room_to_next_resistance_pct) < 2.0
-                        ? " · LIMITED ROOM"
-                        : " room"}
-                      )
-                    </span>
-                  )}
+                          fontWeight: 700,
+                        }}
+                      >
+                        ({opportunity.room_to_next_resistance_pct}
+                        {isLimited ? " · LIMITED ROOM" : " room"})
+                      </span>
+                    );
+                  })()}
                 </span>
               )}
             </div>

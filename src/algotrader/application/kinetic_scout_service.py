@@ -26,7 +26,10 @@ from algotrader.application.crypto_screener import CryptoOpportunityScreener
 from algotrader.application.scan_recording import MacroContextSource
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchStatus
-from algotrader.domain.coil_graduation import confirmed_coil_cross
+from algotrader.domain.coil_graduation import (
+    confirmed_coil_cross,
+    confirmed_coil_cross_and_hold,
+)
 from algotrader.domain.crypto_screener_models import ScreenerMode
 from algotrader.domain.discovery_selection import scout_features, scout_selection
 from algotrader.domain.models import Candle, Direction, Instrument, Quote, Venue
@@ -218,8 +221,22 @@ class KineticScoutService:
                         accel = Decimal(str(feats["turnover_acceleration"]))
                         ret24 = Decimal(str(feats["return_24h_pct"]))
                         trigger = coil_triggers.get(inst.id.symbol)
-                        crossed = bool(self._settings.coil_trigger_15m_enabled and trigger is not None
-                                       and confirmed_coil_cross(bars, trigger, now=ref_now))
+                        futures_hold_on = self._settings.coil_trigger_15m_futures_hold_enabled
+                        spot_cross_on = self._settings.coil_trigger_15m_enabled
+                        crossed = bool(
+                            trigger is not None
+                            and (
+                                (
+                                    futures_hold_on
+                                    and confirmed_coil_cross_and_hold(bars, trigger, now=ref_now)
+                                )
+                                or (
+                                    not futures_hold_on
+                                    and spot_cross_on
+                                    and confirmed_coil_cross(bars, trigger, now=ref_now)
+                                )
+                            )
+                        )
                         if crossed:
                             trigger_bars[inst.id.symbol] = bars
                         is_staged_coil = inst.id.symbol in coil_symbols
@@ -232,8 +249,17 @@ class KineticScoutService:
             ignited_candidates.sort(key=lambda item: (item[2].id.symbol not in trigger_bars, -item[0], -item[1], item[2].id.symbol))
             top_ignited = [inst for _, _, inst in ignited_candidates[:MAX_IGNITION_ENRICHMENTS]]
             spot_weight = 0
-            trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence, Decimal]] = {}
-            if self._settings.coil_trigger_15m_enabled and self._spot_market is not None and top_ignited:
+            trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence | None, Decimal]] = {}
+            futures_hold_on = self._settings.coil_trigger_15m_futures_hold_enabled
+            if futures_hold_on and top_ignited:
+                for inst in top_ignited:
+                    if inst.id.symbol in trigger_bars:
+                        trigger_context[inst.id.symbol] = (
+                            trigger_bars[inst.id.symbol],
+                            None,
+                            coil_triggers[inst.id.symbol],
+                        )
+            if (self._settings.coil_trigger_15m_enabled or futures_hold_on) and self._spot_market is not None and top_ignited:
                 spot_market = self._spot_market
                 if self._spot_registry_at is None or ref_now-self._spot_registry_at >= timedelta(hours=1):
                     # Public Spot exchangeInfo; no alias guessing for scaled/futures-only contracts.
@@ -275,7 +301,7 @@ class KineticScoutService:
             # 3. Evaluate ONLY the <= 6 ignited symbols + BTC through full 5/5 Stage-1 + Stage-2 Screener
             subset_insts = [btc_inst, *top_ignited]
             decision_now = ref_now
-            if self._settings.coil_trigger_15m_enabled:
+            if self._settings.coil_trigger_15m_enabled or self._settings.coil_trigger_15m_futures_hold_enabled:
                 # The 48-symbol prefilter may take time; re-check public quotes for the bounded deep pool.
                 est_weight += 55
                 refreshed = await asyncio.wait_for(self._market.quotes(subset_insts),timeout=6)
@@ -324,7 +350,14 @@ class KineticScoutService:
 
             promoted_dicts: list[dict[str, Any]] = []
             scan_id = f"scout-{uuid4()}"
-            published_at = datetime.now(UTC) if self._settings.coil_trigger_15m_enabled else ref_now
+            published_at = (
+                datetime.now(UTC)
+                if (
+                    self._settings.coil_trigger_15m_enabled
+                    or self._settings.coil_trigger_15m_futures_hold_enabled
+                )
+                else ref_now
+            )
             for opp in opps:
                 if opp.publication_lane != "ON_RADAR":
                     continue
@@ -351,7 +384,8 @@ class KineticScoutService:
                     d["first_seen_at"] = published_at.isoformat()
                 if opp.instrument.id.symbol in trigger_context:
                     bars, evidence, trigger = trigger_context[opp.instrument.id.symbol]
-                    d["spot_flow_evidence"] = evidence.as_dict()
+                    if evidence is not None:
+                        d["spot_flow_evidence"] = evidence.as_dict()
                     d["coil_trigger_evidence"] = {"trigger":str(trigger),"closed_at":bars[-1].closed_at.isoformat(),
                                                   "semantics":"Closed 15m confirmation; not an executed fill"}
                 d.setdefault("discovery_price", d.get("current_price"))
