@@ -30,6 +30,7 @@ from algotrader.domain.auto_watchlist import (
     AutoWatchStatus,
     RadarPresence,
     build_auto_watch_episode,
+    build_radar_activation_plan,
     classify_radar_eviction,
     compute_performance_summary,
     directional_return_pct,
@@ -153,7 +154,9 @@ class AutoWatchlistService:
                 resolved_return_pct TEXT,
                 resolution_reason TEXT,
                 source_scan_id TEXT,
-                policy_version TEXT
+                policy_version TEXT,
+                radar_episode_id TEXT,
+                radar_activation_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_radar_auto_watchlist_status_pub
                 ON radar_auto_watchlist (status, published_at DESC);
@@ -184,6 +187,13 @@ class AutoWatchlistService:
                 )
             if "policy_version" not in cols:
                 conn.execute("ALTER TABLE radar_auto_watchlist ADD COLUMN policy_version TEXT")
+            if "radar_episode_id" not in cols:
+                conn.execute("ALTER TABLE radar_auto_watchlist ADD COLUMN radar_episode_id TEXT")
+            if "radar_activation_json" not in cols:
+                conn.execute("ALTER TABLE radar_auto_watchlist ADD COLUMN radar_activation_json TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_radar_auto_watchlist_radar_ep ON radar_auto_watchlist (radar_episode_id)"
+            )
             conn.execute(
                 """
                 UPDATE radar_auto_watchlist
@@ -252,6 +262,16 @@ class AutoWatchlistService:
                 else "pending"
             )
 
+        radar_act_raw = row["radar_activation_json"] if "radar_activation_json" in keys else None
+        radar_activation: dict[str, Any] | None = None
+        if radar_act_raw:
+            try:
+                parsed_act = json.loads(radar_act_raw)
+                if isinstance(parsed_act, dict):
+                    radar_activation = parsed_act
+            except Exception:
+                radar_activation = None
+
         return AutoWatchEpisode(
             episode_id=str(row["episode_id"]),
             symbol=str(row["symbol"]),
@@ -310,6 +330,12 @@ class AutoWatchlistService:
                 if "policy_version" in keys and row["policy_version"] is not None
                 else None
             ),
+            radar_episode_id=(
+                str(row["radar_episode_id"])
+                if "radar_episode_id" in keys and row["radar_episode_id"] is not None
+                else None
+            ),
+            radar_activation=radar_activation,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -325,7 +351,7 @@ class AutoWatchlistService:
                 peak_mfe_pct, peak_mfe_at, worst_mae_pct, worst_mae_at,
                 retest_touched, breakout_touched, was_promoted_to_watchlist, graduation_count,
                 resolved_at, resolved_price, resolved_return_pct, resolution_reason,
-                source_scan_id, policy_version
+                source_scan_id, policy_version, radar_episode_id, radar_activation_json
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
@@ -336,7 +362,7 @@ class AutoWatchlistService:
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?
+                ?, ?, ?, ?
             )
             ON CONFLICT(episode_id) DO UPDATE SET
                 status = excluded.status,
@@ -361,7 +387,9 @@ class AutoWatchlistService:
                 resolved_price = excluded.resolved_price,
                 resolved_return_pct = excluded.resolved_return_pct,
                 resolution_reason = excluded.resolution_reason,
-                policy_version = COALESCE(excluded.policy_version, radar_auto_watchlist.policy_version)
+                policy_version = COALESCE(excluded.policy_version, radar_auto_watchlist.policy_version),
+                radar_episode_id = COALESCE(excluded.radar_episode_id, radar_auto_watchlist.radar_episode_id),
+                radar_activation_json = COALESCE(excluded.radar_activation_json, radar_auto_watchlist.radar_activation_json)
             """,
             (
                 ep.episode_id,
@@ -407,6 +435,8 @@ class AutoWatchlistService:
                 ep.resolution_reason,
                 ep.source_scan_id,
                 ep.policy_version,
+                ep.radar_episode_id,
+                json.dumps(ep.radar_activation) if ep.radar_activation is not None else None,
             ),
         )
 
@@ -678,6 +708,12 @@ class AutoWatchlistService:
                         )
                         if not crossing_trigger:
                             return None
+                    activation_plan = build_radar_activation_plan(
+                        staging_episode_id=live_ep.episode_id,
+                        radar_episode=ep,
+                        activated_at=ref_now,
+                        scan_id=scan_id,
+                    )
                     graduated = replace(
                         live_ep,
                         status=AutoWatchStatus.ON_RADAR,
@@ -689,6 +725,8 @@ class AutoWatchlistService:
                         graduation_count=live_ep.graduation_count + 1,
                         last_price=graduation_price,
                         last_checked_at=ref_now,
+                        radar_episode_id=ep.episode_id,
+                        radar_activation=activation_plan,
                     )
                     self._upsert_episode_locked(conn, graduated)
                     return graduated
@@ -696,9 +734,24 @@ class AutoWatchlistService:
                     live_ep.setup_label == ep.setup_label
                     and abs((ep.published_at - live_ep.published_at).total_seconds()) < 6 * 3600
                 ):
+                    if live_ep.radar_episode_id is None and ep.episode_id != live_ep.episode_id:
+                        activation_plan = live_ep.radar_activation or build_radar_activation_plan(
+                            staging_episode_id=live_ep.episode_id,
+                            radar_episode=ep,
+                            activated_at=ref_now,
+                            scan_id=scan_id,
+                        )
+                        linked = replace(
+                            live_ep,
+                            radar_episode_id=ep.episode_id,
+                            radar_activation=activation_plan,
+                        )
+                        self._upsert_episode_locked(conn, linked)
+                        return linked
                     return live_ep
-            self._upsert_episode_locked(conn, ep)
-            return ep
+            ep_with_radar = replace(ep, radar_episode_id=ep.radar_episode_id or ep.episode_id)
+            self._upsert_episode_locked(conn, ep_with_radar)
+            return ep_with_radar
 
     def _apply_eviction_to_episode(
         self,
@@ -825,8 +878,16 @@ class AutoWatchlistService:
                 ).fetchall()
                 for row in rows:
                     ep = self._row_to_episode(row)
-                    ev_for_ep = evictions_by_episode_id.get(ep.episode_id)
-                    if ev_for_ep is not None and ep.episode_id not in active_radar_by_episode_id:
+                    ev_for_ep = evictions_by_episode_id.get(ep.episode_id) or (
+                        evictions_by_episode_id.get(ep.radar_episode_id)
+                        if ep.radar_episode_id
+                        else None
+                    )
+                    is_active_by_id = ep.episode_id in active_radar_by_episode_id or (
+                        ep.radar_episode_id is not None
+                        and ep.radar_episode_id in active_radar_by_episode_id
+                    )
+                    if ev_for_ep is not None and not is_active_by_id:
                         updated = self._apply_eviction_to_episode(
                             ep, eviction_event=ev_for_ep, ref_now=ref_now
                         )
@@ -837,6 +898,12 @@ class AutoWatchlistService:
             if enrolled_ep is not None:
                 enrolled_count += 1
                 active_radar_by_episode_id[enrolled_ep.episode_id] = opp
+                if enrolled_ep.radar_episode_id:
+                    active_radar_by_episode_id[enrolled_ep.radar_episode_id] = opp
+                if isinstance(opp, dict):
+                    opp["ledger_episode_id"] = enrolled_ep.episode_id
+                    if enrolled_ep.radar_activation is not None:
+                        opp["staging_episode_id"] = enrolled_ep.episode_id
 
         with self._lock, self._get_connection() as conn:
             rows = conn.execute(
@@ -844,8 +911,19 @@ class AutoWatchlistService:
             ).fetchall()
             for row in rows:
                 ep = self._row_to_episode(row)
-                ev_for_ep = evictions_by_episode_id.get(ep.episode_id)
-                live_for_ep = active_radar_by_episode_id.get(ep.episode_id)
+                ep_known_ids = {ep.episode_id} | (
+                    {ep.radar_episode_id} if ep.radar_episode_id else set()
+                )
+                ev_for_ep = evictions_by_episode_id.get(ep.episode_id) or (
+                    evictions_by_episode_id.get(ep.radar_episode_id)
+                    if ep.radar_episode_id
+                    else None
+                )
+                live_for_ep = active_radar_by_episode_id.get(ep.episode_id) or (
+                    active_radar_by_episode_id.get(ep.radar_episode_id)
+                    if ep.radar_episode_id
+                    else None
+                )
                 live_for_sym = active_radar_by_symbol.get(ep.symbol)
                 live_sym_ep_id = (
                     _extract_candidate_episode_id(live_for_sym)
@@ -872,7 +950,7 @@ class AutoWatchlistService:
                 # a distinct newer episode_id).
                 is_same_live_episode = live_for_ep is not None or (
                     live_for_sym is not None
-                    and (live_sym_ep_id is None or live_sym_ep_id == ep.episode_id)
+                    and (live_sym_ep_id is None or live_sym_ep_id in ep_known_ids)
                 )
                 if is_same_live_episode:
                     live_opp = live_for_ep or live_for_sym
@@ -910,9 +988,9 @@ class AutoWatchlistService:
                     if updated != ep:
                         self._upsert_episode_locked(conn, updated)
                 elif ep.status is AutoWatchStatus.ON_RADAR and not incremental:
-                    ev_obj: Mapping[str, Any] | None = evictions_by_episode_id.get(ep.episode_id)
+                    ev_obj: Mapping[str, Any] | None = ev_for_ep
                     if ev_obj is None:
-                        if live_for_sym is not None and live_sym_ep_id != ep.episode_id:
+                        if live_for_sym is not None and live_sym_ep_id not in ep_known_ids:
                             # Replaced on live Radar by a distinct newer episode_id
                             sym_ev = evictions_by_symbol.get(ep.symbol)
                             ev_obj = sym_ev or {

@@ -212,6 +212,8 @@ class AutoWatchEpisode:
     resolution_reason: str | None = None
     source_scan_id: str | None = None
     policy_version: str | None = None
+    radar_episode_id: str | None = None
+    radar_activation: dict[str, Any] | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -394,7 +396,76 @@ class AutoWatchEpisode:
             "resolution_reason": self.resolution_reason,
             "source_scan_id": self.source_scan_id,
             "policy_version": self.policy_version,
+            "radar_episode_id": self.radar_episode_id,
+            "staging_episode_id": (
+                self.episode_id if self.radar_activation is not None else None
+            ),
+            "radar_activation": self._wire_radar_activation(
+                observed_price=self.resolved_price if self.is_resolved else self.last_observed_price
+            ),
         }
+
+    def _wire_radar_activation(
+        self, *, observed_price: Decimal | None
+    ) -> dict[str, Any] | None:
+        if not self.radar_activation:
+            return None
+        act = dict(self.radar_activation)
+        out: dict[str, Any] = {
+            "radar_episode_id": act.get("radar_episode_id") or self.radar_episode_id,
+            "staging_episode_id": act.get("staging_episode_id") or self.episode_id,
+            "activated_at": act.get("activated_at"),
+            "scan_id": act.get("scan_id"),
+            "execution_mode": act.get("execution_mode"),
+            "score": float(act["score"]) if act.get("score") is not None else None,
+            "signal_price": float(act["signal_price"]) if act.get("signal_price") is not None else None,
+            "entry_price": float(act["entry_price"]) if act.get("entry_price") is not None else None,
+            "trigger_price": float(act["trigger_price"]) if act.get("trigger_price") is not None else None,
+            "stop_price": float(act["stop_price"]) if act.get("stop_price") is not None else None,
+            "target_1": float(act["target_1"]) if act.get("target_1") is not None else None,
+            "target_2": float(act["target_2"]) if act.get("target_2") is not None else None,
+            "target_3": float(act["target_3"]) if act.get("target_3") is not None else None,
+        }
+        act_sig = _to_dec(act.get("signal_price"))
+        if act_sig is not None and act_sig > 0 and observed_price is not None and observed_price > 0:
+            act_ret = directional_return_pct(
+                direction=self.direction,
+                reference_price=act_sig,
+                price=observed_price,
+            )
+            out["activation_return_pct"] = float(act_ret)
+        else:
+            out["activation_return_pct"] = None
+        return out
+
+
+def build_radar_activation_plan(
+    *,
+    staging_episode_id: str,
+    radar_episode: AutoWatchEpisode,
+    activated_at: datetime,
+    scan_id: str | None = None,
+) -> dict[str, Any]:
+    """Build an immutable activation-plan linkage snapshot when a staged coil graduates to ON_RADAR."""
+    return {
+        "radar_episode_id": radar_episode.episode_id,
+        "staging_episode_id": staging_episode_id,
+        "activated_at": activated_at.astimezone(UTC).isoformat(),
+        "scan_id": scan_id or radar_episode.source_scan_id,
+        "execution_mode": radar_episode.execution_mode,
+        "score": str(radar_episode.score),
+        "signal_price": str(radar_episode.signal_price),
+        "entry_price": str(radar_episode.entry_price),
+        "trigger_price": (
+            str(radar_episode.trigger_price)
+            if radar_episode.trigger_price is not None
+            else None
+        ),
+        "stop_price": str(radar_episode.stop_price),
+        "target_1": str(radar_episode.target_1),
+        "target_2": str(radar_episode.target_2) if radar_episode.target_2 is not None else None,
+        "target_3": str(radar_episode.target_3) if radar_episode.target_3 is not None else None,
+    }
 
 
 def build_auto_watch_episode(
@@ -686,6 +757,7 @@ def _check_watchlist_structural_invalidation(
     post_bars: Sequence[Candle],
     effective_price: Decimal,
     breakout_touched: bool,
+    retest_touched: bool = False,
     all_closed_4h: Sequence[Candle] = (),
     now: datetime | None = None,
     peak_mfe_pct: Decimal | None = None,
@@ -784,10 +856,18 @@ def _check_watchlist_structural_invalidation(
         ):
             return "failed_breakout_rejection", episode.checklist
 
-    # ALFA v3.8.1 (Phase 2): Tightened Watchlist dead-coil bleeder pruning — evicts
-    # non-performing bleeders (e.g. HEI -7.5%, USUAL -12.7%, AIGENSYN -12.0%, GPS -10.5%)
-    # early without touching healthy shallow pullbacks (all empirical winners held MAE > -4.0%).
-    if now is not None and episode.signal_price > Decimal("0"):
+    # ALFA v3.8.1 (Phase 2): Tightened Watchlist dead-coil bleeder pruning — strictly scoped
+    # to UN-TRIGGERED staging coils so episodes with an observed trigger (breakout or retest
+    # entry in retest-eligible modes) resolve through their stop/target/structural barriers.
+    trigger_observed = (
+        breakout_touched
+        or episode.breakout_touched
+        or (
+            episode.execution_mode not in BREAKOUT_ONLY_MODES
+            and (retest_touched or episode.retest_touched)
+        )
+    )
+    if not trigger_observed and now is not None and episode.signal_price > Decimal("0"):
         age_hours = (now.astimezone(UTC) - episode.published_at.astimezone(UTC)).total_seconds() / 3600.0
         cur_ret = directional_return_pct(
             direction=episode.direction,
@@ -1194,6 +1274,7 @@ def evaluate_auto_watch_episode(
             post_bars=post_bars,
             effective_price=live_price,
             breakout_touched=breakout_touched,
+            retest_touched=retest_touched,
             all_closed_4h=all_closed_4h,
             now=ref_now,
             peak_mfe_pct=peak_mfe,
@@ -1264,6 +1345,7 @@ def evaluate_auto_watch_episode(
             post_bars=post_bars,
             effective_price=last_obs_price,
             breakout_touched=breakout_touched,
+            retest_touched=retest_touched,
             all_closed_4h=all_closed_4h,
             now=ref_now,
             peak_mfe_pct=peak_mfe,

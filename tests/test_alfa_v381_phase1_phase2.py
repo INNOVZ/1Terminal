@@ -480,3 +480,300 @@ def test_phase1_phase2_smoke_latency_and_determinism() -> None:
     dt = perf_counter() - t0
     assert all(r == results[0] and r.passed for r in results)
     assert dt < 1.0, f"5,000 shared trend-baseline evaluations took {dt:.3f}s (>1.0s)"
+
+
+# ---------------------------------------------------------------------------
+# 5. REGRESSION TESTS — GRADUATION ATTRIBUTION LINKAGE & UNTRIGGERED PRUNING
+# ---------------------------------------------------------------------------
+
+
+def test_graduation_links_staging_and_radar_activation_plans_bidirectionally(tmp_path: Path) -> None:
+    """Issue 1: Graduating a WATCHLIST_COIL preserves staging brackets AND records explicit
+    linkage to Radar's UUID + activation brackets (RUNEUSDT live reproduction), enables
+    UUID-matched SUPERSEDED eviction, and self-heals pre-fix graduated rows.
+    """
+    db = tmp_path / "grad_link.sqlite3"
+    svc = AutoWatchlistService(db)
+    t_stage = datetime(2026, 12, 1, 11, 24, 15, tzinfo=UTC)
+    t_grad = datetime(2026, 12, 1, 12, 1, 58, tzinfo=UTC)
+    t_evict = datetime(2026, 12, 1, 13, 2, 0, tzinfo=UTC)
+
+    chk5 = [
+        {"title": t, "passed": True, "status": "passed", "detail": "ok"}
+        for t in (
+            "Trend Baseline",
+            "Anti-Chasing Validated",
+            "Value Acceptance",
+            "Volatility Compression",
+            "Smart Money Absorption",
+        )
+    ]
+
+    # 1. T=11:24Z — RUNEUSDT staged in WATCHLIST_COIL with staging brackets (0.5699 / 0.5396 / 0.6119)
+    staging_cand = {
+        "symbol": "RUNEUSDT",
+        "direction": "long",
+        "setup_label": "COIL_SPRING_LONG",
+        "execution_mode": "RETEST_ENTRY",
+        "score": "96.9",
+        "tick_size": "0.0001",
+        "current_price": "0.5835",
+        "suggested_entry": "0.5699",
+        "breakout_trigger": "0.6032",
+        "suggested_stop": "0.5396",
+        "suggested_targets": ["0.6119", "0.6400", "0.6800"],
+        "first_seen_at": t_stage.isoformat(),
+        "kinetic_reason": "retest_wait_routed_to_watchlist(va6=1.02)",
+        "screening_policy_version": "alfa-v3.8.1-core-kinetic-1",
+        "checklist": chk5,
+    }
+    ep_staged = svc.enroll_pre_ignition_coil(staging_cand, published_at=t_stage, scan_id="scan-stage")
+    assert ep_staged is not None
+    assert ep_staged.status is AutoWatchStatus.WATCHLIST
+    assert ep_staged.radar_episode_id is None
+    assert ep_staged.radar_activation is None
+
+    # 2. T=12:01Z — Graduates onto ON_RADAR with distinct Radar UUID & activation brackets (0.6032 / 0.5489 / 0.6646)
+    radar_uuid = "6312dcc2-4b69-45e7-98d8-e8b3203dfd36"
+    radar_cand: dict[str, Any] = {
+        "symbol": "RUNEUSDT",
+        "direction": "long",
+        "setup_label": "COIL_SPRING_LONG",
+        "execution_mode": "CEILING_BREAKOUT",
+        "score": "100.0",
+        "tick_size": "0.0001",
+        "current_price": "0.5937",
+        "suggested_entry": "0.6032",
+        "breakout_trigger": "0.6032",
+        "suggested_stop": "0.5489",
+        "suggested_targets": ["0.6646", "0.7000", "0.7400"],
+        "first_seen_at": t_grad.isoformat(),
+        "radar_status_label": "AT ENTRY ZONE",
+        "radar_signal": {
+            "episode_id": radar_uuid,
+            "first_seen_at": t_grad.isoformat(),
+            "scan_id": "scan-grad",
+        },
+        "screening_policy_version": "alfa-v3.8.1-core-kinetic-1",
+        "checklist": chk5,
+    }
+    svc.sync_from_scan(
+        published_opportunities=[radar_cand],
+        radar_events=[],
+        now=t_grad,
+        scan_id="scan-grad",
+    )
+
+    # Radar opportunity dict is annotated bidirectionally with staging/ledger episode ID
+    assert radar_cand["staging_episode_id"] == ep_staged.episode_id
+    assert radar_cand["ledger_episode_id"] == ep_staged.episode_id
+
+    # Reload from SQLite and verify immutable staging plan + linked activation plan
+    svc_reload = AutoWatchlistService(db)
+    eps = svc_reload.list_episodes(days=2, now=t_grad)
+    assert len(eps) == 1
+    grad = eps[0]
+    assert grad.episode_id == ep_staged.episode_id
+    assert grad.status is AutoWatchStatus.ON_RADAR
+    assert grad.graduation_count == 1
+    assert grad.entry_price == D("0.5699")
+    assert grad.stop_price == D("0.5396")
+    assert grad.target_1 == D("0.6119")
+    assert grad.radar_episode_id == radar_uuid
+    assert grad.radar_activation is not None
+    assert grad.radar_activation["radar_episode_id"] == radar_uuid
+    assert grad.radar_activation["staging_episode_id"] == ep_staged.episode_id
+    assert grad.radar_activation["entry_price"] == "0.6032"
+    assert grad.radar_activation["stop_price"] == "0.5489"
+    assert grad.radar_activation["target_1"] == "0.6646"
+
+    # Wire serialization exposes both staging and activation returns side by side
+    tracked = replace(grad, last_observed_price=D("0.6100"), has_observations=True)
+    wire = tracked.as_dict(now=t_grad + timedelta(minutes=30))
+    assert wire["radar_episode_id"] == radar_uuid
+    assert wire["staging_episode_id"] == ep_staged.episode_id
+    assert wire["radar_activation"]["entry_price"] == pytest.approx(0.6032)
+    assert wire["radar_activation"]["stop_price"] == pytest.approx(0.5489)
+    assert wire["radar_activation"]["target_1"] == pytest.approx(0.6646)
+    expected_act_ret = (0.6100 - 0.5937) / 0.5937 * 100.0
+    assert wire["radar_activation"]["activation_return_pct"] == pytest.approx(expected_act_ret, abs=0.05)
+
+    # 2b. Self-heal backfill: a pre-fix graduated row with radar_episode_id=None gets linked on next scan
+    legacy_grad = replace(grad, radar_episode_id=None, radar_activation=None)
+    with svc_reload._lock, svc_reload._get_connection() as conn:
+        conn.execute(
+            "UPDATE radar_auto_watchlist SET radar_episode_id = NULL, radar_activation_json = NULL WHERE episode_id = ?",
+            (legacy_grad.episode_id,),
+        )
+    healed = svc_reload.enroll_candidate(radar_cand, published_at=t_grad + timedelta(minutes=5), scan_id="scan-heal")
+    assert healed is not None
+    assert healed.episode_id == ep_staged.episode_id
+    assert healed.radar_episode_id == radar_uuid
+    assert healed.radar_activation is not None
+    assert healed.radar_activation["entry_price"] == "0.6032"
+
+    # 3. Explicit SUPERSEDED eviction keyed ONLY by Radar UUID matches and evicts graduated row
+    new_radar_uuid = "99999999-aaaa-bbbb-cccc-111111111111"
+    replacement_cand: dict[str, Any] = {
+        **radar_cand,
+        "setup_label": "VCP_COMPRESSION_LONG",
+        "current_price": "0.6050",
+        "first_seen_at": t_evict.isoformat(),
+        "radar_signal": {
+            "episode_id": new_radar_uuid,
+            "first_seen_at": t_evict.isoformat(),
+            "scan_id": "scan-evict",
+        },
+    }
+    svc_reload.sync_from_scan(
+        published_opportunities=[replacement_cand],
+        radar_events=[
+            {
+                "symbol": "RUNEUSDT",
+                "at": t_evict.isoformat(),
+                "state": "SUPERSEDED",
+                "retained": False,
+                "reason": "replaced_by_new_thesis",
+                "candidate": {
+                    "symbol": "RUNEUSDT",
+                    "direction": "long",
+                    "setup_label": "COIL_SPRING_LONG",
+                    "current_price": "0.6050",
+                    "radar_signal": {"episode_id": radar_uuid},
+                    "checklist": chk5,
+                },
+            }
+        ],
+        now=t_evict,
+        scan_id="scan-evict",
+    )
+    all_after = {e.episode_id: e for e in svc_reload.list_episodes(days=2, now=t_evict)}
+    assert all_after[ep_staged.episode_id].status is AutoWatchStatus.HARD_INVALIDATED
+    assert all_after[ep_staged.episode_id].eviction_reason == "replaced_by_new_thesis"
+    assert all_after[ep_staged.episode_id].radar_episode_id == radar_uuid
+    assert all_after[new_radar_uuid].status is AutoWatchStatus.ON_RADAR
+    assert all_after[new_radar_uuid].radar_episode_id == new_radar_uuid
+
+
+def test_dead_coil_pruning_skips_watchlist_episodes_with_observed_triggers() -> None:
+    """Issue 2: Dead-coil drawdown pruning applies ONLY to untriggered staging coils.
+    Episodes with an observed breakout trigger (or observed retest entry in retest-eligible
+    modes) must NOT be hard-invalidated by `watchlist_dead_coil_drawdown` before their stop.
+    """
+    c4h_bull = _flat_4h_bars(D("80.0"))  # Well below price so EMA50 baseline stays intact
+
+    # A. CEILING_BREAKOUT episode whose breakout trigger (100.10, +0.1%) WAS observed,
+    #    then pulls back to 95.80 (-4.2% at 5h, above stop 93.00 and above failed_breakout_rejection's
+    #    peak*0.955 = 95.64 threshold) -> MUST NOT prune via watchlist_dead_coil_drawdown!
+    ep_bo = _make_watch_episode(
+        symbol="TRIGBOUSDT",
+        setup_label="COIL_SPRING_LONG",
+        signal_price=D("100.0"),
+        stop_price=D("93.0"),
+        target_1=D("112.0"),
+        target_2=D("120.0"),
+        published_at=T0 - timedelta(hours=5),
+    )
+    ep_bo = replace(ep_bo, execution_mode="CEILING_BREAKOUT", trigger_price=D("100.1"))
+    bars_bo = [
+        Candle(
+            opened_at=T0 - timedelta(hours=5 - h),
+            closed_at=T0 - timedelta(hours=4 - h),
+            open=D("100.0") if h == 0 else D("97.0"),
+            high=D("100.15") if h == 0 else D("97.5"),  # Touches trigger 100.10 (+0.15% < 1.0% MFE)
+            low=D("96.5"),
+            close=D("96.8"),
+            volume=D("1000"),
+            quote_volume=D("97000"),
+            closed=True,
+        )
+        for h in range(5)
+    ]
+    res_bo = evaluate_auto_watch_episode(
+        ep_bo,
+        candles=bars_bo,
+        candles_4h=c4h_bull,
+        live_price=D("95.8"),  # -4.2% (would hit fast_dead_bleed if untriggered!)
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_bo.breakout_touched is True
+    assert res_bo.status is AutoWatchStatus.WATCHLIST
+    assert res_bo.resolution_reason != "watchlist_dead_coil_drawdown"
+
+    # Also verify graduated+demoted episode with observed trigger at -6.2% (7h, above stop 93.0) stays alive
+    ep_bo_6h = replace(ep_bo, published_at=T0 - timedelta(hours=7), graduation_count=1, breakout_touched=True)
+    reason_6h, _ = _check_watchlist_structural_invalidation(
+        ep_bo_6h,
+        all_closed_1h=(),
+        post_bars=(),
+        effective_price=D("93.8"),  # -6.2%
+        breakout_touched=True,
+        all_closed_4h=c4h_bull,
+        now=T0,
+        peak_mfe_pct=D("0.85"),
+    )
+    assert reason_6h is None
+
+    # B. RETEST_PULLBACK episode whose retest entry (98.0) WAS observed -> MUST NOT prune!
+    ep_ret = replace(
+        ep_bo,
+        symbol="TRIGRETUSDT",
+        execution_mode="RETEST_PULLBACK",
+        entry_price=D("98.0"),
+        trigger_price=D("103.0"),
+        stop_price=D("92.0"),
+    )
+    bars_ret = [
+        Candle(
+            opened_at=T0 - timedelta(hours=5 - h),
+            closed_at=T0 - timedelta(hours=4 - h),
+            open=D("99.5") if h == 0 else D("96.5"),
+            high=D("100.2") if h == 0 else D("97.0"),
+            low=D("97.8") if h == 0 else D("95.8"),  # Touches retest entry 98.0
+            close=D("96.0"),
+            volume=D("1000"),
+            quote_volume=D("96000"),
+            closed=True,
+        )
+        for h in range(5)
+    ]
+    res_ret = evaluate_auto_watch_episode(
+        ep_ret,
+        candles=bars_ret,
+        candles_4h=c4h_bull,
+        live_price=D("95.5"),  # -4.5%
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_ret.retest_touched is True
+    assert res_ret.status is AutoWatchStatus.WATCHLIST
+    assert res_ret.resolution_reason != "watchlist_dead_coil_drawdown"
+
+    # C. Control — strictly UN-TRIGGERED CEILING_BREAKOUT coil (-4.5% at 5h, trigger 102.0 never touched) IS pruned!
+    ep_untrig = replace(ep_bo, symbol="UNTRIGUSDT", trigger_price=D("102.0"))
+    bars_untrig = [
+        Candle(
+            opened_at=T0 - timedelta(hours=5 - h),
+            closed_at=T0 - timedelta(hours=4 - h),
+            open=D("99.5") if h == 0 else D("96.5"),
+            high=D("100.3") if h == 0 else D("97.0"),  # Never touches 102.0 trigger
+            low=D("96.0"),
+            close=D("96.2"),
+            volume=D("1000"),
+            quote_volume=D("96000"),
+            closed=True,
+        )
+        for h in range(5)
+    ]
+    res_untrig = evaluate_auto_watch_episode(
+        ep_untrig,
+        candles=bars_untrig,
+        candles_4h=c4h_bull,
+        live_price=D("95.5"),
+        live_observed_at=T0,
+        now=T0,
+    )
+    assert res_untrig.breakout_touched is False
+    assert res_untrig.status is AutoWatchStatus.HARD_INVALIDATED
+    assert res_untrig.resolution_reason == "watchlist_dead_coil_drawdown"
