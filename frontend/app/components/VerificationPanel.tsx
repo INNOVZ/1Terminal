@@ -533,6 +533,47 @@ function VerificationPanel({
                 </span>
               )}
 
+            {opportunity.overhead_vpvr_status && (
+              <span
+                style={{
+                  fontSize: "10px",
+                  fontFamily: "var(--font-mono)",
+                  color:
+                    opportunity.overhead_vpvr_status === "LOW_VOLUME_VACUUM"
+                      ? "var(--accent-emerald)"
+                      : opportunity.overhead_vpvr_status === "UNKNOWN"
+                        ? "var(--text-muted)"
+                        : "#f49d0d",
+                  background:
+                    opportunity.overhead_vpvr_status === "LOW_VOLUME_VACUUM"
+                      ? "rgba(16, 185, 129, 0.12)"
+                      : opportunity.overhead_vpvr_status === "UNKNOWN"
+                        ? "rgba(148, 163, 184, 0.12)"
+                        : "rgba(244, 157, 13, 0.12)",
+                  border: `1px solid ${
+                    opportunity.overhead_vpvr_status === "LOW_VOLUME_VACUUM"
+                      ? "rgba(16, 185, 129, 0.25)"
+                      : opportunity.overhead_vpvr_status === "UNKNOWN"
+                        ? "rgba(148, 163, 184, 0.28)"
+                        : "rgba(244, 157, 13, 0.28)"
+                  }`,
+                  padding: "1px 6px",
+                  borderRadius: "4px",
+                  fontWeight: 700,
+                }}
+                title="Measured overhead volume profile density above 30d VAH (UNKNOWN when no overhead bins exist)"
+              >
+                Overhead VPVR:{" "}
+                {opportunity.overhead_vpvr_status === "LOW_VOLUME_VACUUM"
+                  ? "LVN"
+                  : opportunity.overhead_vpvr_status === "MODERATE_OVERHEAD"
+                    ? "MODERATE"
+                    : opportunity.overhead_vpvr_status === "HEAVY_OVERHEAD"
+                      ? "HEAVY"
+                      : "UNKNOWN"}
+              </span>
+            )}
+
             {opportunity.expected_value_r !== undefined && (
               <span
                 style={{
@@ -632,6 +673,80 @@ function VerificationPanel({
                 : "WAIT FOR POC RETEST (DO NOT CHASE CEILING)"}
           </div>
         )}
+
+        {!isShort &&
+          (opportunity.resistance_state ||
+            opportunity.trigger_distance_pct ||
+            opportunity.next_overhead_resistance) && (
+            <div
+              style={{
+                marginBottom: "8px",
+                padding: "6px 10px",
+                borderRadius: "6px",
+                fontSize: "10px",
+                fontFamily: "var(--font-mono)",
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "8px",
+                background: "rgba(15, 23, 42, 0.55)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {opportunity.resistance_state && (
+                <span
+                  style={{
+                    fontWeight: 800,
+                    color:
+                      opportunity.resistance_state === "HOLDING_ABOVE_RESISTANCE"
+                        ? "var(--accent-emerald)"
+                        : opportunity.resistance_state === "REJECTED_AT_RESISTANCE"
+                          ? "var(--accent-crimson)"
+                          : opportunity.resistance_state === "EXTENDED_OR_LIMITED_ROOM"
+                            ? "#f49d0d"
+                            : "#38bdf8",
+                  }}
+                >
+                  {opportunity.resistance_state.replaceAll("_", " ")}
+                </span>
+              )}
+              {opportunity.trigger_distance_pct && (
+                <span>
+                  Trigger Dist:{" "}
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    {opportunity.trigger_distance_pct}
+                  </strong>
+                </span>
+              )}
+              {opportunity.next_overhead_resistance && (
+                <span>
+                  Next Shelf:{" "}
+                  <strong style={{ color: "var(--text-primary)" }}>
+                    ${opportunity.next_overhead_resistance}
+                  </strong>
+                  {opportunity.room_to_next_resistance_pct && (
+                    <span
+                      style={{
+                        marginLeft: "4px",
+                        color:
+                          parseFloat(opportunity.room_to_next_resistance_pct) < 2.0
+                            ? "var(--accent-crimson)"
+                            : "var(--accent-emerald)",
+                        fontWeight: 700,
+                      }}
+                    >
+                      ({opportunity.room_to_next_resistance_pct}
+                      {parseFloat(opportunity.room_to_next_resistance_pct) < 2.0
+                        ? " · LIMITED ROOM"
+                        : " room"}
+                      )
+                    </span>
+                  )}
+                </span>
+              )}
+            </div>
+          )}
 
         <div
           style={{

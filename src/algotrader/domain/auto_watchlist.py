@@ -326,6 +326,23 @@ class AutoWatchEpisode:
             if effective_price_dec is not None and effective_price_dec > 0 and self.stop_price > 0
             else None
         )
+        dist_trigger_pct = (
+            (sign * (self.trigger_price - effective_price_dec) / effective_price_dec * Decimal("100")).quantize(
+                Decimal("0.01")
+            )
+            if effective_price_dec is not None
+            and effective_price_dec > 0
+            and self.trigger_price is not None
+            and self.trigger_price > 0
+            else None
+        )
+        room_trigger_to_t1_pct = (
+            (sign * (self.target_1 - self.trigger_price) / self.trigger_price * Decimal("100")).quantize(
+                Decimal("0.01")
+            )
+            if self.trigger_price is not None and self.trigger_price > 0 and self.target_1 > 0
+            else None
+        )
         passed_gates = sum(1 for item in self.checklist if item.get("passed") is True)
         total_gates = len(self.checklist) if self.checklist else 5
         display_last_price = (
@@ -390,6 +407,10 @@ class AutoWatchEpisode:
             "measurement_status": self.measurement_status,
             "dist_to_t1_pct": float(dist_t1_pct) if dist_t1_pct is not None else None,
             "dist_to_stop_pct": float(dist_stop_pct) if dist_stop_pct is not None else None,
+            "dist_to_trigger_pct": float(dist_trigger_pct) if dist_trigger_pct is not None else None,
+            "room_trigger_to_t1_pct": (
+                float(room_trigger_to_t1_pct) if room_trigger_to_t1_pct is not None else None
+            ),
             "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
             "resolved_price": wire_resolved_price,
             "resolved_return_pct": wire_resolved_ret,
@@ -842,18 +863,29 @@ def _check_watchlist_structural_invalidation(
                     monitoring_checklist = updated_chk
 
     if (
-        episode.graduation_count == 0
-        and episode.trigger_price is not None
+        episode.trigger_price is not None
         and episode.trigger_price > Decimal("0")
         and post_bars
     ):
-        peak_high = max(b.high for b in post_bars)
+        peak_candidates = [episode.signal_price, *(b.high for b in post_bars)]
+        if peak_mfe_pct is not None and peak_mfe_pct > Decimal("0") and episode.signal_price > Decimal("0"):
+            peak_candidates.append(
+                episode.signal_price * (Decimal("1") + peak_mfe_pct / Decimal("100"))
+            )
+        peak_high = max(peak_candidates)
         tested_breakout = breakout_touched or (peak_high >= episode.trigger_price * Decimal("0.992"))
-        if (
-            tested_breakout
+        last_close = post_bars[-1].close
+        live_rejected = (
+            effective_price < episode.trigger_price
             and effective_price <= peak_high * Decimal("0.955")
             and effective_price <= episode.signal_price * Decimal("0.970")
-        ):
+        )
+        closed_bar_rejected = (
+            last_close < episode.trigger_price
+            and last_close <= peak_high * Decimal("0.960")
+            and last_close <= episode.signal_price * Decimal("0.970")
+        )
+        if tested_breakout and (live_rejected or closed_bar_rejected):
             return "failed_breakout_rejection", episode.checklist
 
     # ALFA v3.8.1 (Phase 2): Tightened Watchlist dead-coil bleeder pruning — strictly scoped

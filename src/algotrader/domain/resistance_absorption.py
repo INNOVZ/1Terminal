@@ -132,6 +132,8 @@ def compute_resistance_absorption(
         pts_geometry = 0.0
 
     # 5. Pillar 5: VPVR Overhead Liquidity Vacuum / LVN Check (15 Points Max)
+    # Missing overhead bins or zero POC volume must NOT earn LVN vacuum points;
+    # treat unmeasured overhead liquidity as UNKNOWN (0 points).
     v_30d = Decimal(str(vah_30d))
     h_30d = Decimal(str(high_30d))
     poc_vol = Decimal(str(poc_bin_volume))
@@ -140,16 +142,16 @@ def compute_resistance_absorption(
         for b in vpvr_bins
         if v_30d < Decimal(str(getattr(b, "price", b[0] if isinstance(b, tuple | list) else 0))) <= h_30d
     ]
-    if overhead_bins:
+    vpvr_overhead_known = bool(overhead_bins) and poc_vol > Decimal("0")
+    if vpvr_overhead_known:
         overhead_avg_bin_vol = sum(overhead_bins) / Decimal(len(overhead_bins))
-    else:
-        overhead_avg_bin_vol = Decimal("0.0")
-
-    overhead_density_ratio = float(overhead_avg_bin_vol / max(poc_vol, EPSILON))
-    if overhead_density_ratio <= 0.35:
-        pts_vpvr = 15.0
-    elif overhead_density_ratio <= 0.55:
-        pts_vpvr = 9.0
+        overhead_density_ratio = float(overhead_avg_bin_vol / max(poc_vol, EPSILON))
+        if overhead_density_ratio <= 0.35:
+            pts_vpvr = 15.0
+        elif overhead_density_ratio <= 0.55:
+            pts_vpvr = 9.0
+        else:
+            pts_vpvr = 0.0
     else:
         pts_vpvr = 0.0
 
@@ -197,7 +199,123 @@ def compute_resistance_absorption(
         "pillar2_oi_expansion": pts_oi >= 10.0,
         "pillar3_funding_squeeze": pts_funding >= 15.0,
         "pillar4_ascending_geometry": pts_geometry >= 10.0,
-        "pillar5_lvn_vacuum": pts_vpvr >= 9.0,
+        "pillar5_lvn_vacuum": vpvr_overhead_known and pts_vpvr >= 9.0,
+        "pillar5_vpvr_known": vpvr_overhead_known,
     }
 
     return score, status, flags
+
+
+@dataclass(frozen=True, slots=True)
+class ResistanceContext:
+    """Explicit local-trigger, overhead-shelf, VPVR-known, and 4-state resistance diagnostics."""
+
+    trigger_distance_pct: Decimal | None
+    next_overhead_resistance: Decimal | None
+    room_to_next_resistance_pct: Decimal | None
+    overhead_vpvr_status: str
+    resistance_state: str
+
+
+def assess_overhead_vpvr_status(
+    *,
+    vpvr_bins: Sequence[Any],
+    vah_30d: Decimal,
+    high_30d: Decimal,
+    poc_bin_volume: Decimal,
+) -> str:
+    """Return explicit overhead VPVR density status without treating missing bins as LVN vacuum."""
+    v_30d = Decimal(str(vah_30d))
+    h_30d = Decimal(str(high_30d))
+    poc_vol = Decimal(str(poc_bin_volume))
+    overhead_bins = [
+        Decimal(str(getattr(b, "volume", b[1] if isinstance(b, tuple | list) else 0)))
+        for b in vpvr_bins
+        if v_30d < Decimal(str(getattr(b, "price", b[0] if isinstance(b, tuple | list) else 0))) <= h_30d
+    ]
+    if not overhead_bins or poc_vol <= Decimal("0"):
+        return "UNKNOWN"
+    overhead_avg = sum(overhead_bins) / Decimal(len(overhead_bins))
+    ratio = float(overhead_avg / max(poc_vol, EPSILON))
+    if ratio <= 0.35:
+        return "LOW_VOLUME_VACUUM"
+    if ratio <= 0.55:
+        return "MODERATE_OVERHEAD"
+    return "HEAVY_OVERHEAD"
+
+
+def assess_long_resistance_context(
+    *,
+    close: Decimal,
+    breakout_trigger: Decimal | None,
+    closed_1h: Sequence[Any],
+    overhead_shelves: Sequence[Decimal] = (),
+    vah_30d: Decimal = Decimal("0"),
+    high_30d: Decimal = Decimal("0"),
+    vpvr_bins: Sequence[Any] = (),
+    poc_bin_volume: Decimal = Decimal("0"),
+) -> ResistanceContext:
+    """Classify price behavior at resistance and measure trigger reachability vs next shelf."""
+    vpvr_status = assess_overhead_vpvr_status(
+        vpvr_bins=vpvr_bins,
+        vah_30d=vah_30d,
+        high_30d=high_30d,
+        poc_bin_volume=poc_bin_volume,
+    )
+    if breakout_trigger is None or breakout_trigger <= Decimal("0") or close <= Decimal("0"):
+        return ResistanceContext(
+            trigger_distance_pct=None,
+            next_overhead_resistance=None,
+            room_to_next_resistance_pct=None,
+            overhead_vpvr_status=vpvr_status,
+            resistance_state="APPROACHING_RESISTANCE",
+        )
+
+    trig_dist = ((breakout_trigger - close) / close * Decimal("100")).quantize(Decimal("0.01"))
+    # Next material resistance must sit meaningfully above the local trigger (>= +0.5%)
+    min_next_shelf = breakout_trigger * Decimal("1.005")
+    shelf_candidates = sorted(
+        {
+            Decimal(str(lvl))
+            for lvl in (*overhead_shelves, vah_30d, high_30d)
+            if Decimal(str(lvl)) >= min_next_shelf
+        }
+    )
+    next_shelf = shelf_candidates[0] if shelf_candidates else None
+    room_pct = (
+        ((next_shelf - breakout_trigger) / breakout_trigger * Decimal("100")).quantize(Decimal("0.01"))
+        if next_shelf is not None
+        else None
+    )
+
+    # 4-state resistance transition classification from closed 1H bars
+    state = "APPROACHING_RESISTANCE"
+    if close > breakout_trigger * Decimal("1.02") or (
+        room_pct is not None and room_pct < Decimal("1.50")
+    ):
+        state = "EXTENDED_OR_LIMITED_ROOM"
+    elif closed_1h:
+        last = closed_1h[-1]
+        prev = closed_1h[-2] if len(closed_1h) >= 2 else None
+        recent = closed_1h[-3:]
+        if prev is not None and prev.close >= breakout_trigger and last.close >= breakout_trigger:
+            state = "HOLDING_ABOVE_RESISTANCE"
+        elif last.close >= breakout_trigger:
+            state = "BREAK_OBSERVED"
+        else:
+            recent_peak = max((b.high for b in recent), default=last.high)
+            rng = last.high - last.low
+            cpos = (last.close - last.low) / rng if rng > Decimal("0") else Decimal("0.5")
+            tested_zone = recent_peak >= breakout_trigger * Decimal("0.992")
+            if tested_zone and (
+                cpos < Decimal("0.35") or last.close <= recent_peak * Decimal("0.975")
+            ):
+                state = "REJECTED_AT_RESISTANCE"
+
+    return ResistanceContext(
+        trigger_distance_pct=trig_dist,
+        next_overhead_resistance=next_shelf,
+        room_to_next_resistance_pct=room_pct,
+        overhead_vpvr_status=vpvr_status,
+        resistance_state=state,
+    )

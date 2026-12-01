@@ -189,6 +189,11 @@ class CryptoOpportunity:
     kinetic_reason: str | None = None
     transition_snapshot: dict[str, Any] | None = None
     activation_evidence: dict[str, Any] | None = None
+    trigger_distance_pct: Decimal | None = None
+    next_overhead_resistance: Decimal | None = None
+    room_to_next_resistance_pct: Decimal | None = None
+    overhead_vpvr_status: str | None = None
+    resistance_state: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         tick = self.instrument.price_tick
@@ -281,6 +286,16 @@ class CryptoOpportunity:
         if self.kinetic_reason is not None or self.publication_lane != "ON_RADAR":
             result["publication_lane"] = self.publication_lane
             result["kinetic_reason"] = self.kinetic_reason
+        if self.trigger_distance_pct is not None:
+            result["trigger_distance_pct"] = f"{float(self.trigger_distance_pct):+.2f}%"
+        if self.next_overhead_resistance is not None:
+            result["next_overhead_resistance"] = _fmt(self.next_overhead_resistance)
+        if self.room_to_next_resistance_pct is not None:
+            result["room_to_next_resistance_pct"] = f"{float(self.room_to_next_resistance_pct):+.2f}%"
+        if self.overhead_vpvr_status is not None:
+            result["overhead_vpvr_status"] = self.overhead_vpvr_status
+        if self.resistance_state is not None:
+            result["resistance_state"] = self.resistance_state
         result["plan_diagnostics"] = describe_plan(
             direction=self.direction, execution_mode=self.execution_mode,
             entry=self.suggested_entry, stop=self.suggested_stop, targets=self.suggested_targets,

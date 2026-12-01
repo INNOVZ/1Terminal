@@ -97,7 +97,10 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.precision import normalize_price, normalize_quantity
-from algotrader.domain.resistance_absorption import compute_resistance_absorption
+from algotrader.domain.resistance_absorption import (
+    assess_long_resistance_context,
+    compute_resistance_absorption,
+)
 from algotrader.domain.scan_observations import ScanDecisionJournal
 from algotrader.domain.scoring import (
     OpportunityGrade,
@@ -2623,6 +2626,17 @@ class CryptoOpportunityScreener:
             for c in closed_1h[-200:]
         )
 
+        resistance_ctx = assess_long_resistance_context(
+            close=close,
+            breakout_trigger=bracket.breakout_trigger,
+            closed_1h=closed_1h,
+            overhead_shelves=overhead_shelves,
+            vah_30d=vah_price,
+            high_30d=high_30d,
+            vpvr_bins=vp.bins,
+            poc_bin_volume=vp.poc_volume,
+        )
+
         return CryptoOpportunity(
             evaluated_at=self._evaluated_at or datetime.now(UTC),
             instrument=inst,
@@ -2633,6 +2647,11 @@ class CryptoOpportunityScreener:
             bracket_context=bracket.diagnostic_context,
             resistance_absorption_score=Decimal(str(absorption_score)),
             breakout_readiness_status=breakout_status,
+            trigger_distance_pct=resistance_ctx.trigger_distance_pct,
+            next_overhead_resistance=resistance_ctx.next_overhead_resistance,
+            room_to_next_resistance_pct=resistance_ctx.room_to_next_resistance_pct,
+            overhead_vpvr_status=resistance_ctx.overhead_vpvr_status,
+            resistance_state=resistance_ctx.resistance_state,
             score=final_score,
             score_breakdown=breakdown,
             current_price=close,

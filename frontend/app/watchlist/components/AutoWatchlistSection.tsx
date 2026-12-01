@@ -63,6 +63,8 @@ export interface AutoWatchEpisode {
   breakout_touched: boolean;
   dist_to_t1_pct: number | null;
   dist_to_stop_pct: number | null;
+  dist_to_trigger_pct?: number | null;
+  room_trigger_to_t1_pct?: number | null;
   resolved_at: string | null;
   resolved_price: number | null;
   resolved_return_pct: number | null;
@@ -766,7 +768,25 @@ export default function AutoWatchlistSection({
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between" }}>
                       <span style={{ color: C.muted }}>Breakout:</span>
-                      <strong style={{ color: C.amber }}>{px(ep.trigger_price)}</strong>
+                      <strong style={{ color: C.amber }}>
+                        {px(ep.trigger_price)}
+                        {ep.trigger_price && livePx && livePx > 0 ? (
+                          <span
+                            style={{
+                              marginLeft: "5px",
+                              fontSize: "10px",
+                              color:
+                                (isShort ? livePx <= ep.trigger_price : livePx >= ep.trigger_price)
+                                  ? C.green
+                                  : Math.abs(((ep.trigger_price - livePx) / livePx) * 100) > 5
+                                    ? C.red
+                                    : C.muted,
+                            }}
+                          >
+                            {fmtPct((isShort ? -1 : 1) * ((ep.trigger_price - livePx) / livePx) * 100)}
+                          </span>
+                        ) : null}
+                      </strong>
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between" }}>
                       <span style={{ color: C.muted }}>Published:</span>

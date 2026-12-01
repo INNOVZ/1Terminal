@@ -59,6 +59,17 @@ export interface Opportunity {
   execution_mode?: "RETEST_ACCUMULATION" | "CEILING_BREAKOUT" | "WAIT_FOR_RETEST_ONLY" | string;
   resistance_absorption_score?: number | string;
   breakout_readiness_status?: "BREAKOUT_CONFIRMED" | "RETEST_ONLY_WAIT_FOR_DIP" | "HIGH_REJECTION_RISK" | string;
+  trigger_distance_pct?: string;
+  next_overhead_resistance?: number | string;
+  room_to_next_resistance_pct?: string;
+  overhead_vpvr_status?: "LOW_VOLUME_VACUUM" | "MODERATE_OVERHEAD" | "HEAVY_OVERHEAD" | "UNKNOWN" | string;
+  resistance_state?:
+    | "APPROACHING_RESISTANCE"
+    | "BREAK_OBSERVED"
+    | "HOLDING_ABOVE_RESISTANCE"
+    | "REJECTED_AT_RESISTANCE"
+    | "EXTENDED_OR_LIMITED_ROOM"
+    | string;
   tick_size?: string | number;
   is_discovery_tier?: boolean;
   radar_status?: "FRESH_COIL" | "AT_ENTRY_ZONE" | "IN_ACTIVE_TRADE" | "ACTIVE_COIL" | string;
