@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from algotrader.domain.opportunity_transitions import compare_snapshots
+
+_PATH_LOCKS_GUARD = Lock()
+_PATH_LOCKS: dict[Path, Lock] = {}
+
+
+def _lock_for_path(path: Path) -> Lock:
+    resolved = path.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = Lock()
+            _PATH_LOCKS[resolved] = lock
+        return lock
 
 
 class OpportunityTransitionStore:
@@ -28,8 +43,10 @@ class OpportunityTransitionStore:
         if len(encoded) > 8192 or len(key) > 512:
             raise ValueError("transition snapshot too large")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=0.05)) as conn, conn:
-            conn.execute("PRAGMA busy_timeout=50")
+        with _lock_for_path(self.path), closing(sqlite3.connect(self.path, timeout=5.0)) as conn, conn:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS opportunity_transition_latest (identity TEXT PRIMARY KEY, observed_at TEXT NOT NULL, payload TEXT NOT NULL)"
             )
