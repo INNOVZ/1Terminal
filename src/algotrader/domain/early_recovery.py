@@ -28,7 +28,7 @@ from algotrader.domain.precision import ceil_to_increment, floor_to_increment
 D = Decimal
 ZERO = D("0")
 POLICY_VERSION = "early-recovery-radar-v1"
-EARLY_RECOVERY_SCREENING_POLICY_VERSION = "atlas-v3.1-early-recovery-v1"
+EARLY_RECOVERY_SCREENING_POLICY_VERSION = "atlas-v3.8-early-recovery-safety-1"
 RECOVERY_PROBE_CAP = 8
 
 TITLES: tuple[str, str, str, str, str] = (

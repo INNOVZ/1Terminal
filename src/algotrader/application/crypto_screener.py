@@ -21,6 +21,7 @@ from algotrader.application.early_recovery import (
     recovery_publication_inputs_current,
     score_early_recovery,
 )
+from algotrader.application.quote_refresh import refresh_deep_quotes
 from algotrader.application.research import beta_correlation
 from algotrader.application.scan_recording import MacroContextSource
 from algotrader.config import Settings
@@ -30,6 +31,7 @@ from algotrader.domain.archetypes import (
     classify_long_archetype,
     classify_short_archetype,
 )
+from algotrader.domain.coil_graduation import graduate_coil
 from algotrader.domain.crypto_screener_models import (
     ChecklistVerification,
     CryptoMarketRegime,
@@ -59,6 +61,7 @@ from algotrader.domain.execution_brackets import (
     extract_overhead_shelves_4h,
     valid_execution_prices,
 )
+from algotrader.domain.family_activation import assess_family_activation
 from algotrader.domain.indicators import (
     IndicatorSnapshot,
     adx,
@@ -122,6 +125,7 @@ from algotrader.domain.screening_gates import (
     evaluate_long_gates,
     evaluate_short_gates,
 )
+from algotrader.domain.spot_lead import SpotLeadEvidence
 from algotrader.domain.stage2_allocation import (
     DISCOVERY_PROBE_LIMIT,
     ENRICHMENT_CONCURRENCY,
@@ -188,16 +192,19 @@ class CryptoOpportunityScreener:
         macro_provider: MacroContextSource | None = None,
         *,
         evaluated_at: datetime | None = None,
+        decision_at: datetime | None = None,
         journal: ScanDecisionJournal | None = None,
         feature_contract: str = "legacy",
         continuation_context: Any = None,
         early_recovery_policy: EarlyRecoveryPolicy | None = None,
         recovery_clock: Callable[[Instrument | None], Awaitable[datetime]] | None = None,
+        coil_trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence, Decimal]] | None = None,
     ) -> None:
         self._continuation_context = continuation_context
         self._continuation_current: dict[str, dict[str, Any]] = {}
         self._early_recovery_policy = early_recovery_policy or DEFAULT_EARLY_RECOVERY_POLICY
         self._recovery_clock = recovery_clock
+        self._coil_trigger_context = coil_trigger_context or {}
         self._recovery_decision_at: dict[str, datetime] = {}
         self._recovery_ready_scores: dict[str, Decimal] = {}
         self._active_top10_gainers: frozenset[str] = frozenset()
@@ -206,6 +213,7 @@ class CryptoOpportunityScreener:
         self._macro_provider = macro_provider or MacroSentimentProvider()
         self.scan_counts: dict[str, int] = {}
         self._evaluated_at = evaluated_at
+        self._decision_at = decision_at
         self._journal = journal
         self._fetch_failures: set[str] = set()
         if feature_contract not in ("legacy", "discovery_v2"):
@@ -810,6 +818,15 @@ class CryptoOpportunityScreener:
             self._continuation_context.set_budget(56 + len(selected_instruments)*5
                                                   + (len(stage2_shortlist)+len(stage2_probes))*4)
         # Stage 2: Deep Derivatives Enrichment ONLY for surviving shortlist
+        deep_instruments = list({i.id.symbol:i for i in (
+            *(opp.instrument for opp in stage2_shortlist), *stage2_probes
+        )}.values())
+        if self._settings.kinetic_ignition_v33_enabled:
+            self.scan_counts["stage2_quote_refresh_requests"] = 0
+            quote_decision_at = (await self._recovery_clock(None) if self._recovery_clock is not None
+                                 else self._decision_at or self._evaluated_at or datetime.now(UTC))
+            quotes_by_symbol, requested = await refresh_deep_quotes(market, deep_instruments, quotes_by_symbol, quote_decision_at)
+            self.scan_counts["stage2_quote_refresh_requests"] += int(requested)
         stage2_semaphore = asyncio.Semaphore(ENRICHMENT_CONCURRENCY)
         self.scan_counts["stage2_derivatives_attempted"] = 0
         self.scan_counts["stage2_derivatives_unavailable"] = 0
@@ -865,7 +882,7 @@ class CryptoOpportunityScreener:
                                 self._continuation_current[opp.instrument.id.symbol] = await self._continuation_context.get(
                                     opp.instrument, quotes_by_symbol[opp.instrument.id.symbol], c1h_cached, c4h_cached,
                                 )
-                            if self._settings.early_recovery_enabled and self._recovery_clock is not None:
+                            if self._recovery_clock is not None:
                                 self._recovery_decision_at[opp.instrument.id.symbol] = await self._recovery_clock(
                                     opp.instrument
                                 )
@@ -915,7 +932,7 @@ class CryptoOpportunityScreener:
                         self.scan_counts["stage2_derivatives_unavailable"] += 1
                         self._note(inst.id.symbol, "stage2", "derivatives_unavailable")
                         return None
-                    if self._settings.early_recovery_enabled and self._recovery_clock is not None:
+                    if self._recovery_clock is not None:
                         self._recovery_decision_at[inst.id.symbol] = await self._recovery_clock(inst)
                     res_enriched = await self._evaluate_single(
                         inst=inst,
@@ -954,9 +971,8 @@ class CryptoOpportunityScreener:
         ):
             continuation_publication_at = await self._continuation_context.publication_time()
         recovery_publication_at = None
-        if self._settings.early_recovery_enabled and any(
+        if (self._recovery_clock is not None or self._settings.early_recovery_enabled) and any(
             isinstance(item, CryptoOpportunity)
-            and item.setup_label is SetupLabel.RECOVERY_RECLAIM_LONG
             for item in enriched_results
         ):
             recovery_publication_at = (
@@ -966,6 +982,10 @@ class CryptoOpportunityScreener:
             )
 
         opportunities: list[CryptoOpportunity] = []
+        if self._settings.kinetic_ignition_v33_enabled:
+            quote_publication_at = recovery_publication_at or self._decision_at or self._evaluated_at or datetime.now(UTC)
+            quotes_by_symbol, requested = await refresh_deep_quotes(market, deep_instruments, quotes_by_symbol, quote_publication_at)
+            self.scan_counts["stage2_quote_refresh_requests"] += int(requested)
         stage2_symbols = [opp.instrument.id.symbol for opp in stage2_shortlist] + [inst.id.symbol for inst in stage2_probes]
         for symbol, enriched in zip(stage2_symbols, enriched_results, strict=True):
             if not isinstance(enriched, CryptoOpportunity):
@@ -1001,7 +1021,8 @@ class CryptoOpportunityScreener:
                         continue
                 if enforce_quality or min_score is None:
                     reasons = publication_rejection_reasons(
-                        opp, coi_score=effective_coi, top_gainer_symbols=effective_top10_gainers
+                        opp, coi_score=effective_coi, top_gainer_symbols=effective_top10_gainers,
+                        quote=quotes_by_symbol.get(symbol), reference_at=recovery_publication_at or self._decision_at or self._evaluated_at or datetime.now(UTC),
                     )
                     if reasons:
                         for reason in reasons:
@@ -1022,7 +1043,8 @@ class CryptoOpportunityScreener:
         w_stage0 = 56
         w_stage1 = len(selected_instruments) * 5 + 2
         w_stage2 = (len(stage2_shortlist) + len(stage2_probes)) * 4 if derivatives_port is not None else 0
-        total_scan_weight = w_stage0 + w_stage1 + w_stage2
+        quote_refresh_weight = self.scan_counts.get("stage2_quote_refresh_requests", 0) * 55
+        total_scan_weight = w_stage0 + w_stage1 + w_stage2 + quote_refresh_weight
         log.info(
             "binance_scan_weight_budget",
             total_estimated_weight=total_scan_weight,
@@ -1034,6 +1056,7 @@ class CryptoOpportunityScreener:
             stage2_candidates=len(stage2_shortlist) + len(stage2_probes),
             stage2_probes=len(stage2_probes),
             stage2_weight=w_stage2,
+            quote_refresh_weight=quote_refresh_weight,
         )
 
         # Rank descending by composite conviction (multi-system confluence, score & win rate)
@@ -1153,6 +1176,17 @@ class CryptoOpportunityScreener:
         explicit_derivatives: DerivativesSnapshot | None = None,
     ) -> list[CryptoOpportunity]:
         """Evaluate a single instrument across 1h, 4h, derivatives, and alpha factors."""
+        decision_at = (
+            self._continuation_current.get(inst.id.symbol, {}).get("decision_at")
+            or self._recovery_decision_at.get(inst.id.symbol)
+            or self._decision_at
+            or self._evaluated_at or datetime.now(UTC)
+        )
+        if explicit_derivatives is not None and not explicit_derivatives.is_fresh_at(
+            decision_at
+        ):
+            self._note(inst.id.symbol, "stage2", "derivatives_stale_or_degraded")
+            return []
         is_discovery_tier = self._candidate_is_discovery_tier(is_discovery_tier)
         c1h: Sequence[Candle] | BaseException
         c4h: Sequence[Candle] | BaseException
@@ -1205,6 +1239,29 @@ class CryptoOpportunityScreener:
 
         closed_1h = sorted([c for c in c1h if c.closed], key=lambda x: x.closed_at)
         closed_4h = sorted([c for c in c4h if c.closed], key=lambda x: x.closed_at)
+        def family_route(candidates: list[CryptoOpportunity], current_derivatives: DerivativesSnapshot | None) -> list[CryptoOpportunity]:
+            if not self._settings.family_activation_enabled:
+                return candidates
+            temporal_activation = discovery_temporal_features(closed_1h,sorted((c for c in btc_candles if c.closed),key=lambda c:c.closed_at))
+            relative = Decimal(str(temporal_activation["btc_relative_6h_pp"])) if temporal_activation.get("available") else None
+            routed = []
+            for candidate in candidates:
+                if candidate.direction is Direction.SHORT:
+                    routed.append(candidate)
+                    continue
+                verified_spot = False
+                context = self._coil_trigger_context.get(inst.id.symbol)
+                if self._settings.coil_trigger_15m_enabled and context is not None:
+                    spot_bars, spot_flow, frozen_trigger = context
+                    verified_spot = graduate_coil(candidate,quote,spot_bars,spot_flow,
+                        frozen_trigger=frozen_trigger,now=decision_at) is not None
+                evidence = assess_family_activation(candidate,quote,closed_1h,current_derivatives,
+                    now=decision_at,relative_strength_6h_pp=relative,prior_lane=candidate.publication_lane,
+                    btc_cascade=is_btc_cascade,spot_coil_verified=verified_spot)
+                self._note(inst.id.symbol,"family_activation",evidence["reason"],evidence=evidence)
+                routed.append(replace(candidate,publication_lane=evidence["lane"],
+                    activation_evidence=evidence,kinetic_reason="family_activation:"+evidence["reason"]))
+            return routed
         candles_1d = resample_candles(closed_4h, "1d")
         closed_1w = sorted((c for c in c1w if c.closed), key=lambda c: c.closed_at) if not isinstance(c1w, BaseException) else []
         candles_1w = closed_1w if len(closed_1w) >= 15 else resample_candles(candles_1d, "1w")
@@ -1335,7 +1392,7 @@ class CryptoOpportunityScreener:
                 short_hist_opps.append(cont_opp)
             elif rec_short_hist is not None:
                 short_hist_opps.append(rec_short_hist)
-            return short_hist_opps
+            return family_route(short_hist_opps,explicit_derivatives)
 
         # Indicators
         await asyncio.sleep(0)  # Cooperative yield to event loop for healthchecks
@@ -1591,7 +1648,7 @@ class CryptoOpportunityScreener:
                 beta=beta,
                 residual_24h=residual_24h,
                 is_discovery_tier=is_discovery_tier,
-                evaluated_at=self._evaluated_at or datetime.now(UTC),
+                evaluated_at=decision_at,
                 on_stage1_ready=self._stage1_ready_symbols.add,
                 btc_relative_6h_pp=btc_relative_6h_pp,
             )
@@ -1617,7 +1674,9 @@ class CryptoOpportunityScreener:
                 deriv_res = await asyncio.wait_for(
                     derivatives_port.derivatives_snapshot(inst), timeout=4.0
                 )
-                if isinstance(deriv_res, DerivativesSnapshot):
+                if isinstance(deriv_res, DerivativesSnapshot) and deriv_res.is_fresh_at(
+                    self._evaluated_at or datetime.now(UTC)
+                ):
                     derivatives = deriv_res
             except Exception:
                 derivatives = None
@@ -1678,7 +1737,7 @@ class CryptoOpportunityScreener:
                     beta=beta,
                     residual_24h=residual_24h,
                     is_discovery_tier=is_discovery_tier,
-                    evaluated_at=self._evaluated_at or datetime.now(UTC),
+                    evaluated_at=decision_at,
                     on_stage1_ready=None,
                     btc_relative_6h_pp=btc_relative_6h_pp,
                 )
@@ -1756,6 +1815,14 @@ class CryptoOpportunityScreener:
                 publication_lane=kin.target_lane,
                 kinetic_reason=kin.reason,
             )
+            trigger_context = self._coil_trigger_context.get(inst.id.symbol)
+            if (self._settings.coil_trigger_15m_enabled and trigger_context is not None
+                    and accum_opp.publication_lane == "WATCHLIST_COIL"):
+                bars_15m, spot_evidence, frozen_trigger = trigger_context
+                graduated = graduate_coil(accum_opp, quote, bars_15m, spot_evidence,
+                                           frozen_trigger=frozen_trigger, now=decision_at)
+                if graduated is not None:
+                    accum_opp = graduated
 
         if accum_opp is not None and accum_opp.setup_label is not SetupLabel.NO_SETUP:
             opps.append(accum_opp)
@@ -1816,6 +1883,39 @@ class CryptoOpportunityScreener:
                 if short_opp and short_opp.setup_label is not SetupLabel.NO_SETUP:
                     opps.append(short_opp)
 
+        opps = family_route(opps,derivatives)
+        # Point-in-time observations are separate from admission and conviction.
+        # Missing derivatives remain unknown; no zero-filled flow transitions.
+        temporal_evidence = discovery_temporal_features(
+            closed_1h, sorted((c for c in btc_candles if c.closed), key=lambda c:c.closed_at)
+        )
+        quote_current = quote.is_valid_book and quote.is_fresh_at(decision_at,max_age_seconds=60,max_future_seconds=5)
+        deriv_current = derivatives is not None and derivatives.is_fresh_at(decision_at)
+        for index, opportunity in enumerate(opps):
+            price = quote.mid if quote_current else None
+            trigger = opportunity.breakout_trigger
+            sign = Decimal("1") if opportunity.direction is Direction.LONG else Decimal("-1")
+            risk = sign*(price-opportunity.suggested_stop) if price is not None else ZERO
+            targets = opportunity.suggested_targets
+            friction = price*Decimal(".002") if price is not None else ZERO
+            transition_observation = {
+                "symbol":inst.id.symbol,"direction":opportunity.direction.value,
+                "family":opportunity.setup_label.value,"observed_at":decision_at.isoformat(),
+                "signal_bar_closed_at":closed_1h[-1].closed_at.isoformat(),
+                "quote_observed_at":quote.observed_at.isoformat() if quote_current else None,
+                "derivatives_observed_at":derivatives.observed_at.isoformat() if deriv_current and derivatives is not None else None,
+                "relative_strength_6h_pp":str(temporal_evidence["btc_relative_6h_pp"]) if temporal_evidence.get("available") else None,
+                "turnover_acceleration":str(temporal_evidence["turnover_acceleration_6h_vs_prior18h"]) if temporal_evidence.get("available") else None,
+                "taker_ratio_1h":str(derivatives.taker_buy_sell_ratio) if deriv_current and derivatives is not None and derivatives.taker_buy_sell_ratio is not None else None,
+                "oi_change_1h":str(derivatives.open_interest_change_1h) if deriv_current and derivatives is not None and derivatives.open_interest_change_1h is not None else None,
+                "price":str(price) if price is not None else None,
+                "price_vs_poc_pct":str((price/opportunity.poc_price-1)*100) if price is not None and opportunity.poc_price is not None and opportunity.poc_price>0 else None,
+                "price_vs_ema50_pct":str((price/ema50_4h-1)*100) if price is not None and ema50_4h>0 else None,
+                "trigger_distance_pct":str(sign*(trigger-price)/price*100) if price is not None and trigger is not None and price>0 else None,
+                "remaining_t2_net_r":str((sign*(targets[1]-price)-friction)/(risk+friction)) if price is not None and risk>0 and len(targets)>1 else None,
+                "plan":[str(opportunity.suggested_entry),str(trigger),str(opportunity.suggested_stop),*[str(t) for t in targets]],
+            }
+            opps[index] = replace(opportunity, transition_snapshot=transition_observation)
         return opps
 
     def _accumulation_funding_rate(

@@ -1,6 +1,7 @@
 """Shared publication rules for the public API, CLI and scheduled screener."""
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -13,11 +14,11 @@ from algotrader.domain.early_recovery import (
     POLICY_VERSION as EARLY_RECOVERY_POLICY_VERSION,
 )
 from algotrader.domain.execution_brackets import valid_execution_prices
-from algotrader.domain.models import Direction
+from algotrader.domain.models import Direction, Quote
 from algotrader.domain.scoring import OpportunityGrade
 
-SCREENING_POLICY_VERSION = "atlas-v3.1-discovery-guards-1"
-ALFA_V33_SCREENING_POLICY_VERSION = "alfa-v3.3-kinetic-ignition-1"
+SCREENING_POLICY_VERSION = "atlas-v3.8-publication-safety-1"
+ALFA_V33_SCREENING_POLICY_VERSION = "alfa-v3.8-kinetic-safety-1"
 COI_OVEREXTENDED_THRESHOLD = 75.0
 COI_OVERSOLD_THRESHOLD = 25.0
 COI_TIGHTENED_CONVICTION_FLOOR = Decimal("70.0")
@@ -26,6 +27,12 @@ COI_STANDARD_CONVICTION_FLOOR = Decimal("65.0")
 
 def screening_policy_version_for(settings: Any = None) -> str:
     """Return exact baseline policy identity when upgrade flags are off."""
+    if settings is not None and getattr(settings, "family_activation_enabled", False) is True:
+        return "alfa-v3.10-family-activation-3" + ("-monitor2" if getattr(settings,"emerging_monitoring_enabled",False) else "") + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "")
+    if settings is not None and getattr(settings, "emerging_monitoring_enabled", False) is True:
+        return "alfa-v3.9-bounded-emerging-requalification-2" + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "")
+    if settings is not None and getattr(settings, "coil_trigger_15m_enabled", False) is True:
+        return "alfa-v3.8-spot-confirmed-coil-1"
     if settings is not None and getattr(settings, "kinetic_ignition_v33_enabled", False) is True:
         return ALFA_V33_SCREENING_POLICY_VERSION
     if settings is not None and getattr(settings, "early_recovery_enabled", False) is True:
@@ -38,9 +45,27 @@ def publication_rejection_reasons(
     *,
     coi_score: float | None = None,
     top_gainer_symbols: set[str] | frozenset[str] | None = None,
+    quote: Quote | None = None,
+    reference_at: datetime | None = None,
 ) -> tuple[str, ...]:
     """Evaluate the existing tiered quality policy without changing its thresholds."""
     reasons: list[str] = []
+    if quote is not None and opportunity.kinetic_reason and opportunity.publication_lane == "ON_RADAR":
+        if reference_at is None or not quote.is_valid_book or not quote.is_fresh_at(
+            reference_at, max_age_seconds=60, max_future_seconds=5
+        ):
+            return ("kinetic_publication_quote_unavailable",)
+        entry, stop = opportunity.suggested_entry, opportunity.suggested_stop
+        price = quote.mid
+        sign = Decimal("1") if opportunity.direction is Direction.LONG else Decimal("-1")
+        risk = sign * (price - stop)
+        targets = opportunity.suggested_targets
+        if entry <= 0 or abs(price - entry) / entry > Decimal("0.02"):
+            reasons.append("kinetic_live_entry_extension")
+        friction = price * Decimal("0.002")
+        if (risk <= 0 or not targets or sign * (targets[0] - price) <= 0
+                or len(targets) < 2 or (sign * (targets[1] - price) - friction) / (risk + friction) < Decimal("1.35")):
+            reasons.append("kinetic_live_payoff_unavailable")
     if not valid_execution_prices(
         opportunity.direction, opportunity.suggested_entry,
         opportunity.suggested_stop, opportunity.suggested_targets,
@@ -71,6 +96,8 @@ def publication_rejection_reasons(
     grade = getattr(opportunity.grade, "value", opportunity.grade)
     if grade == OpportunityGrade.BELOW_THRESHOLD.value:
         reasons.append("grade_below_threshold")
+    # Score and conviction have independently specified floors; version this
+    # policy rather than silently claiming exact historical v3.1 semantics.
     if opportunity.score < score_floor:
         reasons.append("score_floor")
     if opportunity.conviction is not None and opportunity.conviction < conviction_floor:

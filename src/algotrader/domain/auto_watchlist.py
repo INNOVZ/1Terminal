@@ -686,6 +686,7 @@ def _check_watchlist_structural_invalidation(
     all_closed_4h: Sequence[Candle] = (),
     now: datetime | None = None,
     peak_mfe_pct: Decimal | None = None,
+    emerging_monitoring: bool = False,
 ) -> tuple[str | None, tuple[dict[str, Any], ...]]:
     """ALFA v3.7 Watchlist live structural guard: evict broken 4H EMA50 bases, failed breakouts, and bleeding dead coils."""
     if (
@@ -697,6 +698,7 @@ def _check_watchlist_structural_invalidation(
 
     # ALFA v3.7 (P1-2): Prefer true 200-bar 4H candles (eliminating 55-bar EMA50 warmup bias);
     # fall back to 1H->4H UTC resampling only when explicit 4H candles are not supplied.
+    monitoring_checklist = episode.checklist
     if episode.setup_label != "RECOVERY_RECLAIM_LONG":
         closes_4h: list[Decimal] = []
         if len(all_closed_4h) >= 50:
@@ -723,7 +725,18 @@ def _check_watchlist_structural_invalidation(
                     )
                     for item in episode.checklist
                 )
-                return "watchlist_trend_baseline_lost", updated_chk
+                age_hours = ((now-episode.published_at).total_seconds()/3600 if now is not None else -1)
+                bounded_recovery = (
+                    emerging_monitoring and episode.setup_label == "MOMENTUM_EMERGING_LONG"
+                    and 0 <= age_hours < 6 and episode.graduation_count == 0
+                    and episode.was_promoted_to_watchlist
+                    and effective_price > episode.stop_price
+                    and effective_price >= episode.signal_price * Decimal("0.97")
+                    and episode.val_price is not None and effective_price >= episode.val_price * Decimal("0.99")
+                )
+                if not bounded_recovery:
+                    return "watchlist_trend_baseline_lost", updated_chk
+                monitoring_checklist = updated_chk
 
     if (
         episode.graduation_count == 0
@@ -756,7 +769,7 @@ def _check_watchlist_structural_invalidation(
         ):
             return "watchlist_dead_coil_drawdown", episode.checklist
 
-    return None, episode.checklist
+    return None, monitoring_checklist
 
 
 def evaluate_auto_watch_episode(
@@ -767,6 +780,7 @@ def evaluate_auto_watch_episode(
     now: datetime,
     live_observed_at: datetime | None = None,
     candles_4h: Sequence[Candle] = (),
+    emerging_monitoring: bool = False,
 ) -> AutoWatchEpisode:
     """Advance an ON_RADAR or WATCHLIST episode against post-publication candles and live price."""
     if episode.is_resolved:
@@ -1145,7 +1159,10 @@ def evaluate_auto_watch_episode(
             all_closed_4h=all_closed_4h,
             now=ref_now,
             peak_mfe_pct=peak_mfe,
+            emerging_monitoring=emerging_monitoring,
         )
+        if inv_reason is None and inv_chk != episode.checklist:
+            episode = replace(episode, checklist=inv_chk, radar_status_label="REQUALIFICATION WATCH — NOT RADAR")
         if inv_reason is not None:
             return replace(
                 episode,
@@ -1212,7 +1229,10 @@ def evaluate_auto_watch_episode(
             all_closed_4h=all_closed_4h,
             now=ref_now,
             peak_mfe_pct=peak_mfe,
+            emerging_monitoring=emerging_monitoring,
         )
+        if inv_reason is None and inv_chk != episode.checklist:
+            episode = replace(episode, checklist=inv_chk, radar_status_label="REQUALIFICATION WATCH — NOT RADAR")
         if inv_reason is not None:
             return replace(
                 episode,

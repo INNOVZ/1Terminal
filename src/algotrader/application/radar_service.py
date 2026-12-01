@@ -34,7 +34,7 @@ from algotrader.domain.early_recovery import (
     TITLES as RECOVERY_TITLES,
 )
 from algotrader.domain.indicators import bollinger_bands, ema, volume_contraction_metrics
-from algotrader.domain.models import Candle, Quote
+from algotrader.domain.models import Candle, DerivativesSnapshot, Quote
 from algotrader.domain.radar_insights import radar_quote_snapshot
 from algotrader.domain.radar_lifecycle import evaluate_radar_candidate_lifecycle
 
@@ -270,12 +270,7 @@ async def reconcile_radar_cohort(
                 closes = [c.close for c in closed_4h]
                 ema50 = ema(closes, 50)[-1]
                 metrics["bb_bandwidth_4h"] = str(bollinger_bands(closes)[3][-1])
-            deriv_time = getattr(deriv_snap, "observed_at", None)
-            if (
-                getattr(deriv_snap, "degraded_telemetry", False)
-                or deriv_time is None
-                or not -5 <= (checked_at - deriv_time).total_seconds() <= 300
-            ):
+            if deriv_snap is not None and not DerivativesSnapshot.is_fresh_at(deriv_snap, checked_at):
                 deriv_snap = None
             if deriv_snap is not None:
                 if getattr(deriv_snap, "open_interest_change_7d", None) is not None:

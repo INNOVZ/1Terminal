@@ -17,6 +17,20 @@ from algotrader.domain.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolate_strategy_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests opt in explicitly; deployed-feature .env values are not test defaults."""
+    for feature in (
+        "ATLAS_EARLY_RECOVERY_ENABLED",
+        "ATLAS_KINETIC_IGNITION_V33_ENABLED",
+        "ATLAS_KINETIC_SCOUT_15M_ENABLED",
+        "ATLAS_COIL_TRIGGER_15M_ENABLED",
+        "ATLAS_EMERGING_MONITORING_ENABLED",
+        "ATLAS_FAMILY_ACTIVATION_ENABLED",
+    ):
+        monkeypatch.setenv(feature, "false")
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings.model_validate(

@@ -71,6 +71,12 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["early_recovery_enabled"] = True
     if settings.kinetic_ignition_v33_enabled:
         config["kinetic_ignition_v33_enabled"] = True
+    if settings.coil_trigger_15m_enabled:
+        config["coil_trigger_15m_enabled"] = True
+    if settings.emerging_monitoring_enabled:
+        config["emerging_monitoring_enabled"] = True
+    if settings.family_activation_enabled:
+        config["family_activation_enabled"] = True
     return config
 
 
@@ -207,7 +213,7 @@ async def capture_scan(
         journal=journal,
         feature_contract=feature_contract,
         continuation_context=context,
-        recovery_clock=_recovery_clock if settings.early_recovery_enabled else None,
+        recovery_clock=_recovery_clock if (settings.early_recovery_enabled or not settings.bearish_continuation_enabled) else None,
     )
     result: list[CryptoOpportunity] = []
     failure: BaseException | None = None

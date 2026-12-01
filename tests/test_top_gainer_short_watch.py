@@ -233,6 +233,7 @@ async def test_short_decision_journal_and_top_gainer_watch_lifecycle(tmp_path: P
                 taker_buy_sell_ratio=Decimal("0.84"),
                 bid_depth_notional=Decimal("1200000"),
                 ask_depth_notional=Decimal("2800000"),
+                observed_at=now,
             ),
             "FLATUSDT": DerivativesSnapshot(
                 funding_rate=Decimal("0.00010"),
@@ -243,6 +244,7 @@ async def test_short_decision_journal_and_top_gainer_watch_lifecycle(tmp_path: P
                 taker_buy_sell_ratio=Decimal("1.0"),
                 bid_depth_notional=Decimal("500000"),
                 ask_depth_notional=Decimal("500000"),
+                observed_at=now,
             ),
         }
     )
@@ -351,11 +353,13 @@ async def test_short_decision_journal_and_top_gainer_watch_lifecycle(tmp_path: P
     )
     for sym, quote in quotes_map.items():
         quotes_map[sym] = replace(quote, observed_at=now + timedelta(hours=1))
+    deriv._snapshots = {s: replace(d, observed_at=now+timedelta(hours=1)) for s,d in deriv._snapshots.items()}
     await service_reloaded.run_cycle(
         market, derivatives_port=deriv, evaluated_at=now + timedelta(hours=1)
     )
     for sym, quote in quotes_map.items():
         quotes_map[sym] = replace(quote, observed_at=now + timedelta(hours=2))
+    deriv._snapshots = {s: replace(d, observed_at=now+timedelta(hours=2)) for s,d in deriv._snapshots.items()}
     snap3 = await service_reloaded.run_cycle(
         market, derivatives_port=deriv, evaluated_at=now + timedelta(hours=2)
     )

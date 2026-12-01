@@ -33,7 +33,7 @@ from algotrader.domain.crypto_screener_models import (
 from algotrader.domain.errors import ConfigurationError
 from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
 from algotrader.domain.models import Quote
-from algotrader.domain.radar_insights import record_radar_publication
+from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
 from algotrader.domain.radar_lifecycle import (
     RadarLifecycleState,
     same_radar_episode,
@@ -89,7 +89,7 @@ def _get_auto_watchlist_service(runtime: Runtime | None = None) -> AutoWatchlist
     if _auto_watchlist_service is None:
         raw_db_path = getattr(settings, "state_db_path", None)
         db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
-        _auto_watchlist_service = AutoWatchlistService(db_path)
+        _auto_watchlist_service = AutoWatchlistService(db_path, emerging_monitoring=getattr(settings,"emerging_monitoring_enabled",False) is True)
     if not _auto_watchlist_backfilled:
         _auto_watchlist_backfilled = True
         events_dir = Path("data/radar_events")
@@ -694,6 +694,17 @@ async def _do_crypto_screen_locked(
                     with contextlib.suppress(Exception):
                         cur_px = Decimal(str(o.get("current_price") or "0"))
                         for wl_ep in _get_auto_watchlist_service(runtime).list_episodes(days=3, now=datetime.now(UTC)):
+                            if (getattr(runtime.settings,"emerging_monitoring_enabled",False) is True
+                                    and wl_ep.setup_label == "MOMENTUM_EMERGING_LONG"):
+                                from algotrader.domain.requalification import (
+                                    frozen_requalification_candidate,
+                                )
+                                restored = frozen_requalification_candidate(wl_ep, o, datetime.now(UTC))
+                                if restored is not None:
+                                    o.update(restored)
+                                    allow_breakout_grad = True
+                                    break
+                                continue
                             if (
                                 wl_ep.symbol.upper().strip() == sym.upper().strip()
                                 and wl_ep.direction.lower().strip() == direction_key
@@ -736,6 +747,9 @@ async def _do_crypto_screen_locked(
                     o.setdefault("failed_gates", [])
                 deduped_opps.append(o)
 
+        from algotrader.application.opportunity_transition_store import attach_transition_evidence
+        await asyncio.to_thread(attach_transition_evidence,deduped_opps,getattr(settings,"state_db_path",None),
+                                screening_policy_version_for(settings))
         active_policy_ver = screening_policy_version_for(settings)
         cached_prior, prior_policy_ver = _get_prior_episodes_for_reconciliation()
         prior_policy_current = prior_policy_ver == active_policy_ver
@@ -752,7 +766,8 @@ async def _do_crypto_screen_locked(
                 or str(fresh.get("symbol", "")).removesuffix("USDT").removesuffix("USDC")
             )
             prev = prior_by_base.get(base)
-            fresh["first_seen_at"] = fresh.get("evaluated_at")
+            if not fresh.get("requalification_evidence"):
+                fresh["first_seen_at"] = fresh.get("evaluated_at")
             same_active_direction = (
                 v33_kinetic_on
                 and prev is not None
@@ -878,10 +893,16 @@ async def _do_crypto_screen_locked(
                 if base in retained_by_base:
                     final_opps.append(retained_by_base.pop(base))
             else:
-                record_radar_publication(
-                    fresh, publication_quotes.get(str(fresh.get("symbol"))),
-                    datetime.now(UTC), run.receipt.scan_id,
-                )
+                if not fresh.get("requalification_evidence"):
+                    record_radar_publication(
+                        fresh, publication_quotes.get(str(fresh.get("symbol"))),
+                        datetime.now(UTC), run.receipt.scan_id,
+                    )
+                else:
+                    fresh["radar_quote"] = radar_quote_snapshot(
+                        publication_quotes.get(str(fresh.get("symbol"))),
+                        str(fresh.get("symbol")), datetime.now(UTC),
+                    )
                 final_opps.append(fresh)
                 superseded = retained_by_base.pop(base, None)
                 if superseded is not None:
@@ -1288,6 +1309,10 @@ async def _merge_scout_promotions(
     global _screener_cache, _cache_timestamp, _episode_roster
     if not promoted or not _screener_cache:
         return
+    from algotrader.application.opportunity_transition_store import attach_transition_evidence
+    transition_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
+    await asyncio.to_thread(attach_transition_evidence,promoted,getattr(transition_settings,"state_db_path",None),
+                            screening_policy_version_for(transition_settings))
     existing = list(_screener_cache.get("opportunities") or [])
 
     def _base_key(item: dict[str, Any]) -> str:
@@ -1376,6 +1401,7 @@ async def _kinetic_scout_loop() -> None:
                     auto_watchlist=_get_auto_watchlist_service(runtime),
                     scan_lock=_scan_execution_lock,
                     on_promoted=_merge_scout_promotions,
+                    spot_market=runtime.spot_market,
                 )
             await _kinetic_scout_service.run_quarter_hour_tick(now=tick_now)
         except asyncio.CancelledError:

@@ -80,12 +80,14 @@ class AutoWatchlistService:
         db_path: Path | str | None = None,
         *,
         window_hours: int = AUTO_WATCH_WINDOW_HOURS,
+        emerging_monitoring: bool = False,
     ) -> None:
         raw_path = db_path or os.environ.get("ATLAS_STATE_DB_PATH", "atlas_state.sqlite3")
         self._db_path = Path(raw_path)
         if str(self._db_path.parent) not in (".", ""):
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._window_hours = max(1, int(window_hours))
+        self._emerging_monitoring = emerging_monitoring
         self._lock = Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh_at: datetime | None = None
@@ -635,8 +637,11 @@ class AutoWatchlistService:
                 if existing_exact.status is AutoWatchStatus.WATCHLIST and (
                     existing_exact.was_promoted_to_watchlist or existing_exact.graduation_count >= 1
                 ):
-                    return None
-                return existing_exact
+                    from algotrader.domain.requalification import emerging_requalification_allowed
+                    if not (self._emerging_monitoring and emerging_requalification_allowed(existing_exact,candidate,ref_now)):
+                        return None
+                else:
+                    return existing_exact
 
             # Check for any live episode on the same (symbol, direction):
             # - If already demoted to WATCHLIST (`was_promoted_to_watchlist=True`), block ping-pong re-entry!
@@ -653,15 +658,23 @@ class AutoWatchlistService:
             if live_sym_row is not None:
                 live_ep = self._row_to_episode(live_sym_row)
                 if live_ep.status is AutoWatchStatus.WATCHLIST:
+                    graduation_price = ep.signal_price
                     if live_ep.graduation_count >= 1:
                         return None
                     if live_ep.was_promoted_to_watchlist:
+                        if self._emerging_monitoring and live_ep.setup_label == "MOMENTUM_EMERGING_LONG":
+                            from algotrader.domain.requalification import (
+                                emerging_requalification_allowed,
+                            )
+                            if not emerging_requalification_allowed(live_ep,candidate,ref_now):
+                                return None
+                            graduation_price = Decimal(str(candidate["current_price"]))
                         # Block passive ping-pong re-entry, EXCEPT allow a single (graduation_count 0 -> 1)
                         # confirmed trigger-breakout graduation when price crosses trigger_price!
                         crossing_trigger = (
                             live_ep.trigger_price is not None
                             and live_ep.trigger_price > Decimal("0")
-                            and ep.signal_price >= live_ep.trigger_price * Decimal("0.992")
+                            and graduation_price >= live_ep.trigger_price * Decimal("0.992")
                         )
                         if not crossing_trigger:
                             return None
@@ -674,7 +687,7 @@ class AutoWatchlistService:
                         soft_gate_summary=None,
                         checklist=ep.checklist or live_ep.checklist,
                         graduation_count=live_ep.graduation_count + 1,
-                        last_price=ep.signal_price,
+                        last_price=graduation_price,
                         last_checked_at=ref_now,
                     )
                     self._upsert_episode_locked(conn, graduated)
@@ -1285,6 +1298,7 @@ class AutoWatchlistService:
                         ep,
                         candles=candles_by_symbol.get(ep.symbol, ()),
                         candles_4h=candles_4h_by_symbol.get(ep.symbol, ()),
+                        emerging_monitoring=self._emerging_monitoring,
                         live_price=q_pair[0] if q_pair else None,
                         live_observed_at=q_pair[1] if q_pair else None,
                         now=ref_now,

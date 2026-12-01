@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -19,6 +19,8 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class BinanceUsdmAdapter(BinanceMarketDataBase):
@@ -112,18 +114,46 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
         if funding_rate is None:
             has_degraded_telemetry = True
 
-        now_ms = int(datetime.now(UTC).timestamp() * 1000)
-        try:
-            reference_at = int(open_interest.get("time") or premium["time"])
-            provider_clock_fresh = -60_000 <= now_ms - reference_at <= 300_000
-        except (KeyError, TypeError, ValueError):
-            reference_at = now_ms
-            provider_clock_fresh = False
+        received_at = datetime.now(UTC)
+        now_ms = int(received_at.timestamp() * 1000)
+        def component_time(payload: dict[str, Any], key: str) -> datetime | None:
+            try:
+                stamp = int(payload[key])
+                if not -5_000 <= now_ms - stamp <= 300_000:
+                    return None
+                return _EPOCH + timedelta(milliseconds=stamp)
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                return None
+
+        component_times = {
+            "premium": component_time(premium, "time"),
+            "open_interest": component_time(open_interest, "time"),
+            "depth": component_time(depth, "T"),
+        }
+        depth_event_time = component_time(depth, "E")
+        component_times["depth_event"] = depth_event_time
+        oi_at = component_times["open_interest"]
+        provider_clock_fresh = oi_at is not None
+        if any(at is None for at in component_times.values()):
+            has_degraded_telemetry = True
+        reference_at = int(oi_at.timestamp() * 1000) if oi_at is not None else now_ms
         if not provider_clock_fresh:
             has_degraded_telemetry = True
 
-        mark = Decimal(str(premium.get("markPrice", "0")))
-        index = Decimal(str(premium.get("indexPrice", "0")))
+        def positive_number(value: Any) -> Decimal:
+            nonlocal has_degraded_telemetry
+            try:
+                number = Decimal(str(value))
+                if number.is_finite() and number > 0:
+                    return number
+            except (InvalidOperation, ValueError, TypeError):
+                pass
+            has_degraded_telemetry = True
+            return Decimal("0")
+
+        mark = positive_number(premium.get("markPrice"))
+        index = positive_number(premium.get("indexPrice"))
+        oi_quantity = positive_number(open_interest.get("openInterest"))
         basis = (mark - index) / index if index > 0 else Decimal("0")
 
         oi_samples: dict[int, Decimal] = {}
@@ -211,16 +241,30 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             has_degraded_telemetry = True
 
         def depth_notional(side: object) -> Decimal:
-            if not isinstance(side, list):
+            nonlocal has_degraded_telemetry
+            if not isinstance(side, list) or not side:
+                has_degraded_telemetry = True
                 return Decimal("0")
-            return sum(
-                (
-                    Decimal(str(level[0])) * Decimal(str(level[1]))
-                    for level in side
-                    if isinstance(level, list) and len(level) >= 2
-                ),
-                Decimal("0"),
-            )
+            total = Decimal("0")
+            for level in side:
+                if not isinstance(level, list) or len(level) < 2:
+                    has_degraded_telemetry = True
+                    return Decimal("0")
+                total += positive_number(level[0]) * positive_number(level[1])
+            return total
+
+        bid_depth = depth_notional(depth.get("bids"))
+        ask_depth = depth_notional(depth.get("asks"))
+        if not has_degraded_telemetry:
+            bids, asks = depth["bids"], depth["asks"]
+            bid_prices = [Decimal(str(level[0])) for level in bids]
+            ask_prices = [Decimal(str(level[0])) for level in asks]
+            if (bid_prices != sorted(bid_prices, reverse=True)
+                    or ask_prices != sorted(ask_prices)
+                    or len(set(bid_prices)) != len(bid_prices)
+                    or len(set(ask_prices)) != len(ask_prices)
+                    or bid_prices[0] >= ask_prices[0]):
+                has_degraded_telemetry = True
 
         observed = datetime.now(UTC)
         continuation = aligned_inputs(oi_samples, taker_samples, premium, reference_at, observed)
@@ -228,11 +272,11 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
         return DerivativesSnapshot(
             funding_rate=funding_rate,
             basis_rate=basis,
-            open_interest=Decimal(str(open_interest.get("openInterest", "0"))),
+            open_interest=oi_quantity,
             open_interest_change_1h=oi_change_1h,
             taker_buy_sell_ratio=taker_ratio_1h,
-            bid_depth_notional=depth_notional(depth.get("bids")),
-            ask_depth_notional=depth_notional(depth.get("asks")),
+            bid_depth_notional=bid_depth,
+            ask_depth_notional=ask_depth,
             open_interest_change_4h=oi_change_4h,
             open_interest_change_24h=oi_change_24h,
             open_interest_change_7d=oi_change_7d,
@@ -241,6 +285,7 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             degraded_telemetry=has_degraded_telemetry,
             continuation_inputs=continuation,
             observed_at=observed,
+            component_observed_at=component_times,
         )
 
     async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Quote]:

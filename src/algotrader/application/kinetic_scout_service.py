@@ -6,8 +6,8 @@ Design & Binance Rate-Limit Guarantees:
 2. Scouts up to `48` symbols (`15m` klines `limit=96`, weight `1` per symbol) prioritizing
    staged `WATCHLIST` pre-ignition coils plus `scout_selection` `$500k+` activity movers.
 3. Caps full Stage-1 + Stage-2 derivatives enrichment at `MAX_IGNITION_ENRICHMENTS = 6` symbols
-   per quarter-hour tick (`<= 254 / 2,400` `/fapi/v1` weight and `<= 36 / 1,000` `/futures/data/*`
-   requests per 5m).
+   per quarter-hour tick. Base-path weight plus bounded stale-quote refreshes are
+   metered separately; the existing client pacing still applies.
 4. Fail-closed: degraded or timed-out derivatives leave `WATCHLIST` coils untouched (neither
    promoted to `ON_RADAR` nor falsely invalidated).
 """
@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -26,11 +26,13 @@ from algotrader.application.crypto_screener import CryptoOpportunityScreener
 from algotrader.application.scan_recording import MacroContextSource
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchStatus
+from algotrader.domain.coil_graduation import confirmed_coil_cross
 from algotrader.domain.crypto_screener_models import ScreenerMode
 from algotrader.domain.discovery_selection import scout_features, scout_selection
 from algotrader.domain.models import Candle, Direction, Instrument, Quote, Venue
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
-from algotrader.domain.radar_insights import record_radar_publication
+from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
+from algotrader.domain.spot_lead import SpotLeadEvidence, assess_spot_lead
 
 SCOUT_MAX_SYMBOLS = 48
 MAX_IGNITION_ENRICHMENTS = 6
@@ -77,6 +79,7 @@ class KineticScoutService:
         auto_watchlist: AutoWatchlistService,
         scan_lock: asyncio.Lock,
         on_promoted: Callable[[list[dict[str, Any]], datetime, str], Awaitable[None]] | None = None,
+        spot_market: MarketDataPort | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
@@ -86,6 +89,9 @@ class KineticScoutService:
         self._scan_lock = scan_lock
         self._on_promoted = on_promoted
         self._seen_at: dict[str, datetime] = {}
+        self._spot_market = spot_market
+        self._spot_instruments: dict[str, Instrument] = {}
+        self._spot_registry_at: datetime | None = None
 
     async def run_quarter_hour_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         ref_now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -147,6 +153,7 @@ class KineticScoutService:
             blocked = self._auto_watchlist.blocked_from_radar_symbols(now=ref_now, cooldown_hours=12.0)
             episodes = self._auto_watchlist.list_episodes(days=3, now=ref_now)
             coil_symbols: list[str] = []
+            coil_triggers: dict[str, Decimal] = {}
             for ep in episodes:
                 if (
                     ep.status is not AutoWatchStatus.WATCHLIST
@@ -166,6 +173,9 @@ class KineticScoutService:
                         coil_symbols.append(ep.symbol)
                 elif near_or_above_trigger:
                     coil_symbols.append(ep.symbol)
+                if ep.symbol in coil_symbols and ep.trigger_price is not None:
+                    coil_triggers.setdefault(ep.symbol, ep.trigger_price)
+            coil_symbols.sort(key=lambda symbol: (self._seen_at.get(symbol, datetime.min.replace(tzinfo=UTC)), symbol))
             chosen_insts: list[Instrument] = []
             seen_ids: set[str] = {"BTCUSDT"}
             for sym in coil_symbols[:SCOUT_MAX_SYMBOLS]:
@@ -189,6 +199,7 @@ class KineticScoutService:
             # 2. Fetch 97 x 15m candles (weight = 1 per symbol since limit < 100) and slice 96 closed bars
             sem_15m = asyncio.Semaphore(10)
             ignited_candidates: list[tuple[Decimal, Decimal, Instrument]] = []
+            trigger_bars: dict[str, Sequence[Candle]] = {}
 
             async def _check_15m(inst: Instrument) -> None:
                 nonlocal est_weight
@@ -206,15 +217,47 @@ class KineticScoutService:
                         rel_6h = Decimal(str(feats["relative_6h_pp"]))
                         accel = Decimal(str(feats["turnover_acceleration"]))
                         ret24 = Decimal(str(feats["return_24h_pct"]))
+                        trigger = coil_triggers.get(inst.id.symbol)
+                        crossed = bool(self._settings.coil_trigger_15m_enabled and trigger is not None
+                                       and confirmed_coil_cross(bars, trigger, now=ref_now))
+                        if crossed:
+                            trigger_bars[inst.id.symbol] = bars
                         is_staged_coil = inst.id.symbol in coil_symbols
                         min_rel = Decimal("1.0") if is_staged_coil else Decimal("1.8")
                         min_acc = Decimal("1.35") if is_staged_coil else Decimal("1.55")
-                        if rel_6h >= min_rel and accel >= min_acc and Decimal("-2.0") <= ret24 <= Decimal("18.0"):
+                        if (crossed or (rel_6h >= min_rel and accel >= min_acc)) and Decimal("-2.0") <= ret24 <= Decimal("18.0"):
                             ignited_candidates.append((rel_6h, accel, inst))
 
             await asyncio.gather(*(_check_15m(i) for i in chosen_insts))
-            ignited_candidates.sort(key=lambda item: (-item[0], -item[1], item[2].id.symbol))
+            ignited_candidates.sort(key=lambda item: (item[2].id.symbol not in trigger_bars, -item[0], -item[1], item[2].id.symbol))
             top_ignited = [inst for _, _, inst in ignited_candidates[:MAX_IGNITION_ENRICHMENTS]]
+            spot_weight = 0
+            trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence, Decimal]] = {}
+            if self._settings.coil_trigger_15m_enabled and self._spot_market is not None and top_ignited:
+                spot_market = self._spot_market
+                if self._spot_registry_at is None or ref_now-self._spot_registry_at >= timedelta(hours=1):
+                    # Public Spot exchangeInfo; no alias guessing for scaled/futures-only contracts.
+                    with contextlib.suppress(Exception):
+                        spot_weight += 20
+                        spot_insts = await asyncio.wait_for(spot_market.instruments(), timeout=6)
+                        self._spot_instruments = {i.id.symbol:i for i in spot_insts if i.trading}
+                        self._spot_registry_at = ref_now
+                async def spot_context(inst: Instrument) -> None:
+                    nonlocal spot_weight
+                    if inst.id.symbol not in trigger_bars:
+                        return
+                    spot_inst = self._spot_instruments.get(inst.id.symbol)
+                    if (spot_inst is None or spot_inst.base_asset != inst.base_asset
+                            or spot_inst.quote_asset != inst.quote_asset):
+                        return
+                    with contextlib.suppress(Exception):
+                        spot_weight += 2
+                        raw = await asyncio.wait_for(spot_market.candles(spot_inst,"15m",97),timeout=5)
+                        # Deliberately exclude the still-open bar; its future closing time is not evidence.
+                        evidence = assess_spot_lead([b for b in raw if b.closed],trigger_bars[inst.id.symbol],now=ref_now)
+                        if evidence.supportive:
+                            trigger_context[inst.id.symbol] = (trigger_bars[inst.id.symbol],evidence,coil_triggers[inst.id.symbol])
+                await asyncio.gather(*(spot_context(i) for i in top_ignited))
 
             if not top_ignited or self._derivatives is None:
                 return {
@@ -225,17 +268,35 @@ class KineticScoutService:
                     "promoted_count": 0,
                     "estimated_fapi_weight": est_weight,
                     "futures_data_calls": 0,
+                    "estimated_spot_weight": spot_weight,
+                    "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
 
             # 3. Evaluate ONLY the <= 6 ignited symbols + BTC through full 5/5 Stage-1 + Stage-2 Screener
             subset_insts = [btc_inst, *top_ignited]
+            decision_now = ref_now
+            if self._settings.coil_trigger_15m_enabled:
+                # The 48-symbol prefilter may take time; re-check public quotes for the bounded deep pool.
+                est_weight += 55
+                refreshed = await asyncio.wait_for(self._market.quotes(subset_insts),timeout=6)
+                quotes_by_sym.update({q.instrument_id.symbol:q for q in refreshed})
+                decision_now = datetime.now(UTC)
             subset_market = _SubsetScoutMarket(self._market, subset_insts, quotes_by_sym)
-            v33_settings = self._settings.model_copy(update={"kinetic_ignition_v33_enabled": True})
+            v33_settings = self._settings.model_copy(update={
+                "kinetic_ignition_v33_enabled": True,
+                # BTC is fetched as a benchmark, never an extra seventh deep candidate.
+                "excluded_base_assets": tuple(sorted(set(self._settings.excluded_base_assets) | {"BTC"})),
+            })
+            async def decision_clock(_instrument: Instrument | None) -> datetime:
+                return datetime.now(UTC)
+
             screener = CryptoOpportunityScreener(
                 v33_settings,
                 self._macro_provider,
-                evaluated_at=ref_now,
+                evaluated_at=decision_now,
                 feature_contract="discovery_v2",
+                coil_trigger_context=trigger_context,
+                recovery_clock=decision_clock,
             )
             ranked_24h = sorted(
                 (
@@ -258,20 +319,42 @@ class KineticScoutService:
             )
             s2_cnt = int(screener.scan_counts.get("stage2_derivatives_attempted", len(top_ignited)))
             est_weight += len(top_ignited) * 5 + 2 + s2_cnt * 4
+            est_weight += int(screener.scan_counts.get("stage2_quote_refresh_requests",0)) * 55
             futures_data_calls += s2_cnt * 2
 
             promoted_dicts: list[dict[str, Any]] = []
             scan_id = f"scout-{uuid4()}"
+            published_at = datetime.now(UTC) if self._settings.coil_trigger_15m_enabled else ref_now
             for opp in opps:
                 if opp.publication_lane != "ON_RADAR":
                     continue
                 if len(opp.checklist) != 5 or not all(item[1] is True for item in opp.checklist):
                     continue
                 d = dict(opp.as_dict())
+                if self._settings.emerging_monitoring_enabled:
+                    from algotrader.domain.requalification import frozen_requalification_candidate
+
+                    demoted = next((ep for ep in episodes
+                        if ep.symbol == opp.instrument.id.symbol
+                        and ep.direction == "long"
+                        and ep.setup_label == "MOMENTUM_EMERGING_LONG"
+                        and ep.was_promoted_to_watchlist
+                        and ep.status is AutoWatchStatus.WATCHLIST), None)
+                    if demoted is not None:
+                        restored = frozen_requalification_candidate(demoted, d, published_at)
+                        if restored is None:
+                            continue
+                        d = restored
                 d["radar_origin"] = "fresh"
-                d["origin_scan_id"] = scan_id
-                d["first_seen_at"] = ref_now.isoformat()
-                d["discovery_price"] = d.get("current_price")
+                if not d.get("requalification_evidence"):
+                    d["origin_scan_id"] = scan_id
+                    d["first_seen_at"] = published_at.isoformat()
+                if opp.instrument.id.symbol in trigger_context:
+                    bars, evidence, trigger = trigger_context[opp.instrument.id.symbol]
+                    d["spot_flow_evidence"] = evidence.as_dict()
+                    d["coil_trigger_evidence"] = {"trigger":str(trigger),"closed_at":bars[-1].closed_at.isoformat(),
+                                                  "semantics":"Closed 15m confirmation; not an executed fill"}
+                d.setdefault("discovery_price", d.get("current_price"))
                 d["radar_status"] = "FRESH_COIL"
                 d["radar_status_label"] = "KINETIC BREAKOUT"
                 d["gates_passed"] = 5
@@ -279,14 +362,21 @@ class KineticScoutService:
                 d["failed_gates"] = []
                 # ALFA v3.7 (P1-4): Record publication metadata + pre-fetch 1H chart candles so
                 # scout promotions never show legacy-episode warnings or empty charts in the UI.
-                record_radar_publication(
-                    d,
-                    quotes_by_sym.get(opp.instrument.id.symbol),
-                    ref_now,
-                    scan_id,
-                )
+                if not d.get("requalification_evidence"):
+                    record_radar_publication(
+                        d,
+                        quotes_by_sym.get(opp.instrument.id.symbol),
+                        published_at,
+                        scan_id,
+                    )
+                else:
+                    d["radar_quote"] = radar_quote_snapshot(
+                        quotes_by_sym.get(opp.instrument.id.symbol), opp.instrument.id.symbol,
+                        published_at,
+                    )
                 if not d.get("candles"):
                     with contextlib.suppress(Exception):
+                        est_weight += 2
                         raw_1h = await asyncio.wait_for(
                             self._market.candles(opp.instrument, "1h", 250),
                             timeout=3.0,
@@ -310,12 +400,12 @@ class KineticScoutService:
                     self._auto_watchlist.sync_from_scan,
                     published_opportunities=promoted_dicts,
                     radar_events=[],
-                    now=ref_now,
+                    now=published_at,
                     scan_id=scan_id,
                     incremental=True,
                 )
                 if self._on_promoted is not None:
-                    await self._on_promoted(promoted_dicts, ref_now, scan_id)
+                    await self._on_promoted(promoted_dicts, published_at, scan_id)
 
             return {
                 "status": "ok",
@@ -326,4 +416,7 @@ class KineticScoutService:
                 "promoted_symbols": [str(p["symbol"]) for p in promoted_dicts],
                 "estimated_fapi_weight": est_weight,
                 "futures_data_calls": futures_data_calls,
+                "estimated_spot_weight": spot_weight,
+                "confirmed_trigger_contexts": len(trigger_context),
+                "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
             }

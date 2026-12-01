@@ -334,6 +334,22 @@ class DerivativesSnapshot:
     observed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     degraded_telemetry: bool = False
     continuation_inputs: dict[str, Any] | None = None
+    # None preserves legacy archive semantics; live adapters supply every component.
+    component_observed_at: dict[str, datetime | None] | None = None
+
+    def is_fresh_at(self, reference: datetime) -> bool:
+        if reference.tzinfo is None or getattr(self, "degraded_telemetry", False):
+            return False
+        times = [self.observed_at]
+        components = getattr(self, "component_observed_at", None)
+        if components is not None:
+            required = ("premium", "open_interest", "depth", "depth_event")
+            for name in required:
+                at = components.get(name)
+                if at is None:
+                    return False
+                times.append(at)
+        return all(at.tzinfo is not None and -5 <= (reference - at).total_seconds() <= 300 for at in times)
 
     @property
     def depth_imbalance(self) -> Decimal:

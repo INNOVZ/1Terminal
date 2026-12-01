@@ -187,6 +187,8 @@ class CryptoOpportunity:
     bracket_context: BracketContext | None = None
     publication_lane: str = "ON_RADAR"
     kinetic_reason: str | None = None
+    transition_snapshot: dict[str, Any] | None = None
+    activation_evidence: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, object]:
         tick = self.instrument.price_tick
@@ -297,6 +299,10 @@ class CryptoOpportunity:
             )
         if self.research_policy_version is not None:
             result["research_policy_version"] = self.research_policy_version
+        if self.transition_snapshot is not None:
+            result["transition_snapshot"] = self.transition_snapshot
+        if self.activation_evidence is not None:
+            result["activation_evidence"] = self.activation_evidence
         return result
 
 

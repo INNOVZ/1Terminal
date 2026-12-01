@@ -525,7 +525,7 @@ async def test_concurrent_live_transport_rank_recovery_and_reporting(tmp_path, s
                 for i in range(26)
             ]
         elif path.endswith("depth"):
-            value = {"bids": [["100.49", "10000"]], "asks": [["100.51", "10000"]]}
+            value = {"E": now_ms, "T": now_ms, "bids": [["100.49", "10000"]], "asks": [["100.51", "10000"]]}
         else:
             pytest.fail(f"unexpected path {path}")
         return httpx.Response(200, json=value)

@@ -1,6 +1,7 @@
 "use client";
 
 import { bookEventQuote, bookQuote } from "./lib/radarInsights";
+import { policyLabel } from "./lib/policyLabel";
 
 import { useEffect, useState, useMemo, useCallback, useRef, Suspense } from "react";
 import dynamic from "next/dynamic";
@@ -369,7 +370,7 @@ function RadarPageContent() {
   const [operatorAuthOpen, setOperatorAuthOpen] = useState(false);
   const [operatorAuthActionLabel, setOperatorAuthActionLabel] = useState("manual universe rescan");
   const pendingOperatorActionRef = useRef<(() => void) | null>(null);
-  const [policyVersion, setPolicyVersion] = useState<string>("atlas-v3.1-discovery-guards-1");
+  const [policyVersion, setPolicyVersion] = useState<string>("");
   const fetchInFlightRef = useRef(false);
   const fetchScreenerRef = useRef<((isLiveRefresh?: boolean, scope?: "core" | "full") => Promise<void>) | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2033,7 +2034,7 @@ function RadarPageContent() {
                 }}
               >
                 <Zap size={11} />
-                <span>{policyVersion?.startsWith("alfa-v3.3") ? "ALFA v3.7.1" : "ALFA v3.2"}</span>
+                <span>{policyLabel(policyVersion)}</span>
               </div>
             </div>
           )}

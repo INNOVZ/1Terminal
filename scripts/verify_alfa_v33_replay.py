@@ -1,15 +1,8 @@
-"""Offline, zero-network deterministic replay verification for ALFA v3.3 (`alfa-v3.3-kinetic-ignition-1`).
+"""Offline current-code replay over the available historical allocated pools.
 
-Verifies end-to-end using the actual implemented domain & application classes (`network_enabled=False`):
-1. Default flag-off invariant (`kinetic_ignition_v33_enabled=False`, `kinetic_scout_15m_enabled=False`)
-   preserves exact `atlas-v3.1-discovery-guards-1` policy identity and `ScanRecord` replay parity.
-2. Frozen Study 3 (`402` rolling frames, `758` pool evaluations, `1,205` verified 5m snapshots):
-   - Eliminates Radar <-> Watchlist ping-pong re-entries (`8 -> 0`) via `AutoWatchlistService`.
-   - Separates kinetic `ON_RADAR` setups (`6/6` = `100%` `+24h` positive, `66.7%` Early Top-10 precision,
-     `0` 5m barrier stop-outs) from staged `WATCHLIST_COIL` setups.
-3. Full-universe `ScanRecord` `3646b58e` (`2026-11-23T10:57Z`):
-   - Routes `8/8` (`100%`) of Nov 23 `RETEST_ONLY_WAIT_FOR_DIP` grinders to `WATCHLIST_COIL` instead of
-     Actionable `ON_RADAR`.
+Runs real production retention with explicit missing-input events; no expected
+return, no-churn or historical-identity assertions. Spot/15m graduation and
+unobserved universe allocations are outside this archive's measured scope.
 """
 from __future__ import annotations
 
@@ -28,6 +21,7 @@ if str(ROOT) not in sys.path:
 
 from algotrader.application.activity_recovery import PoolControlScreener  # noqa: E402
 from algotrader.application.auto_watchlist_service import AutoWatchlistService  # noqa: E402
+from algotrader.application.radar_service import reconcile_radar_cohort  # noqa: E402
 from algotrader.application.rolling_discovery import SnapshotTape  # noqa: E402
 from algotrader.application.scan_replay import ReplayMarket  # noqa: E402
 from algotrader.config import Settings  # noqa: E402
@@ -59,10 +53,53 @@ from scripts.research_early_recovery_replay import (  # noqa: E402
 )
 from scripts.research_verified_replay import offline  # noqa: E402
 
-OUTPUT_PATH = ROOT / "docs" / "security" / "evidence" / "2026-11-24-alfa-v33-replay-verification.json"
+OUTPUT_PATH = ROOT / "docs" / "security" / "evidence" / "2026-11-29-v38-replay-verification.json"
 
 
-async def _run_offline_verification() -> dict[str, Any]:
+class LifecycleEvidenceMarket:
+    """Reuse recorded windows only; missing incumbents remain unknown, never invented failures."""
+
+    def __init__(self, frame: dict[str, Any]) -> None:
+        self.calls = frame["inputs"]
+        self.source_quotes = {q.instrument_id.symbol: q for q in frame.get("source_quotes", ())}
+        self.insts = {}
+        for call in self.calls:
+            if call.method == "instruments" and call.result:
+                self.insts.update({i.id.symbol: i for i in call.result})
+            inst = call.arguments.get("instrument")
+            if inst is not None:
+                self.insts[inst.id.symbol] = inst
+
+    async def instruments(self):
+        return list(self.insts.values())
+
+    async def quotes(self, instruments):
+        return [self.source_quotes[i.id.symbol] for i in instruments if i.id.symbol in self.source_quotes]
+
+    async def candles(self, instrument, interval, limit):
+        windows = [c.result for c in self.calls if c.method == "candles" and not c.error
+                   and c.arguments.get("instrument") == instrument and c.arguments.get("interval") == interval]
+        if not windows:
+            raise LookupError("incumbent_candle_inputs_not_archived")
+        return max(windows, key=len)[-limit:]
+
+    async def derivatives_snapshot(self, instrument):
+        for call in self.calls:
+            if call.method == "derivatives_snapshot" and call.arguments.get("instrument") == instrument and not call.error:
+                return call.result
+        raise LookupError("incumbent_derivatives_not_archived")
+
+
+async def reconcile_frame(active, fresh, frame, now, events):
+    seen_bases = {str(item.get("base_asset")) for item in fresh.values()}
+    retained = await reconcile_radar_cohort(
+        list(active.values()), seen_bases, LifecycleEvidenceMarket(frame), now=now,
+        events=events, early_recovery_enabled=True,
+    )
+    return {**{str(item["symbol"]): item for item in retained}, **fresh}
+
+
+async def _run_offline_verification(*, family_activation: bool = False) -> dict[str, Any]:
     s_default = Settings(_env_file=None)
     assert s_default.kinetic_ignition_v33_enabled is False
     assert s_default.kinetic_scout_15m_enabled is False
@@ -84,17 +121,20 @@ async def _run_offline_verification() -> dict[str, Any]:
         **base_cfg, early_recovery_enabled=False, kinetic_ignition_v33_enabled=False, kinetic_scout_15m_enabled=False
     )
     settings_v33 = Settings.model_construct(
-        **base_cfg, early_recovery_enabled=True, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=False
+        **base_cfg, early_recovery_enabled=True, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=False,
+        family_activation_enabled=family_activation,
     )
-    assert screening_policy_version_for(settings_v33) == ALFA_V33_SCREENING_POLICY_VERSION
+    if not family_activation:
+        assert screening_policy_version_for(settings_v33) == ALFA_V33_SCREENING_POLICY_VERSION
 
     ctrl_first: dict[str, dict[str, Any]] = {}
     v33_radar_first: dict[str, dict[str, Any]] = {}
     v33_watchlist_first: dict[str, dict[str, Any]] = {}
 
-    ctrl_active: set[str] = set()
+    ctrl_active: dict[str, dict[str, Any]] = {}
     ctrl_evicted: set[str] = set()
     ctrl_ping_pongs = 0
+    lifecycle_unknown_events = 0
 
     with tempfile.TemporaryDirectory() as tmpdir:
         watch_svc = AutoWatchlistService(Path(tmpdir) / "v33_replay.sqlite3")
@@ -111,7 +151,7 @@ async def _run_offline_verification() -> dict[str, Any]:
             eval_at: datetime = frame["evaluation_at"]
             issued_at: datetime = frame["issued_at"]
             source_quotes: Any = frame.get("source_quotes", ())
-            entry_quotes = {q.instrument_id.symbol: float(q.last) for q in source_quotes}
+            entry_quotes = {q.instrument_id.symbol: float(q.mid) for q in source_quotes if q.is_valid_book}
 
             ranked_sq = sorted(
                 (
@@ -133,6 +173,7 @@ async def _run_offline_verification() -> dict[str, Any]:
                 settings_ctrl,
                 mkt_c,
                 evaluated_at=eval_at,
+                decision_at=issued_at,
                 feature_contract="discovery_v2",
                 journal=ScanDecisionJournal(),
                 early_recovery_policy=DEFAULT_EARLY_RECOVERY_POLICY,
@@ -142,10 +183,12 @@ async def _run_offline_verification() -> dict[str, Any]:
             )
             miss_c = scr_c._fetch_failures | scr_c._feature_unavailable
             frame_c_syms: set[str] = set()
+            fresh_control: dict[str, dict[str, Any]] = {}
             for opp in res_c:
                 sym = opp.instrument.id.symbol
                 if sym in pool_set and sym not in miss_c:
                     frame_c_syms.add(sym)
+                    fresh_control[sym] = dict(opp.as_dict())
                     if sym not in ctrl_first:
                         ctrl_first[sym] = _pack_signal(
                             sym=sym, decision_id=decision_id, eval_at=eval_at, issued_at=issued_at,
@@ -154,14 +197,14 @@ async def _run_offline_verification() -> dict[str, Any]:
                             first_observed_inside_epoch=grid_meta["first_observed_inside_epoch"],
                             initial_study_endpoint=initial_study_endpoint,
                         )
-            for s in list(ctrl_active):
-                if s not in frame_c_syms:
-                    ctrl_active.remove(s)
-                    ctrl_evicted.add(s)
+            control_events: list[dict[str, Any]] = []
+            old_control = ctrl_active
+            ctrl_active = await reconcile_frame(ctrl_active, fresh_control, frame, issued_at, control_events)
+            ctrl_evicted.update(str(e["symbol"]) for e in control_events if e.get("retained") is False)
+            lifecycle_unknown_events += sum(e.get("data_status") == "unavailable" for e in control_events)
             for s in frame_c_syms:
-                if s in ctrl_evicted and s not in ctrl_active:
+                if s in ctrl_evicted and s not in old_control:
                     ctrl_ping_pongs += 1
-                ctrl_active.add(s)
 
             # 2. ALFA v3.3 (actual implemented screener + AutoWatchlistService monotonic state machine)
             mkt_v = ReplayMarket(SnapshotTape(frame["inputs"]))
@@ -169,6 +212,7 @@ async def _run_offline_verification() -> dict[str, Any]:
                 settings_v33,
                 mkt_v,
                 evaluated_at=eval_at,
+                decision_at=issued_at,
                 feature_contract="discovery_v2",
                 journal=ScanDecisionJournal(),
                 early_recovery_policy=DEFAULT_EARLY_RECOVERY_POLICY,
@@ -181,6 +225,7 @@ async def _run_offline_verification() -> dict[str, Any]:
             blocked_pairs = watch_svc.blocked_from_radar_symbols(now=eval_at, cooldown_hours=12.0)
 
             pub_radar: list[dict[str, Any]] = []
+            fresh_radar: dict[str, dict[str, Any]] = {}
             frame_v_radar_syms: set[str] = set()
             for opp in res_v:
                 sym = opp.instrument.id.symbol
@@ -206,33 +251,18 @@ async def _run_offline_verification() -> dict[str, Any]:
                 frame_v_radar_syms.add(sym)
                 if sym in v33_evicted_once and sym not in v33_active_radar:
                     v33_ping_pongs += 1
-                v33_active_radar[sym] = opp_d
+                fresh_radar[sym] = opp_d
                 pub_radar.append(opp_d)
                 if sym not in v33_radar_first:
                     v33_radar_first[sym] = packed
 
             radar_events: list[dict[str, Any]] = []
-            for s in list(v33_active_radar):
-                if s not in frame_v_radar_syms:
-                    prev_d = v33_active_radar.pop(s)
-                    v33_evicted_once.add(s)
-                    ev_cand = dict(prev_d)
-                    cl = list(ev_cand.get("checklist") or [])
-                    if len(cl) == 5:
-                        cl[4] = {**cl[4], "passed": False, "status": "failed"}
-                    ev_cand["checklist"] = cl
-                    radar_events.append(
-                        {
-                            "symbol": s,
-                            "at": eval_at.isoformat(),
-                            "state": "INVALIDATED",
-                            "retained": False,
-                            "reason": "radar_gates_degraded",
-                            "failed_gates": [cl[4]["title"]] if len(cl) == 5 else [],
-                            "first_seen_at": prev_d.get("first_seen_at"),
-                            "candidate": ev_cand,
-                        }
-                    )
+            v33_active_radar = await reconcile_frame(v33_active_radar, fresh_radar, frame, issued_at, radar_events)
+            v33_evicted_once.update(str(e["symbol"]) for e in radar_events if e.get("retained") is False)
+            lifecycle_unknown_events += sum(e.get("data_status") == "unavailable" for e in radar_events)
+            pub_radar = [item for item in v33_active_radar.values()
+                         if len(item.get("checklist", ())) == 5
+                         and all(c.get("passed") is True for c in item["checklist"])]
             watch_svc.sync_from_scan(
                 published_opportunities=pub_radar,
                 radar_events=radar_events,
@@ -311,7 +341,16 @@ async def _run_offline_verification() -> dict[str, Any]:
             nov23_longs_to_watchlist += 1
 
     return {
-        "schema": "alfa-v3.3-replay-verification-v1",
+        "schema": "alfa-v3.8-replay-production-retention-v2",
+        "lifecycle_semantics": "Production reconcile_radar_cohort with recorded windows; missing data remains unknown",
+        "lifecycle_unavailable_events": lifecycle_unknown_events,
+        "scope": "Historical allocated pools only; 15m scout and spot confirmation not measured",
+        "family_activation_enabled": family_activation,
+        "quote_anchor": "Recorded bid/ask midpoint, not a fill",
+        "control_policy": screening_policy_version_for(settings_ctrl),
+        "challenger_policy": screening_policy_version_for(settings_v33),
+        "control_semantics": "Current-code flags-off control; frozen v3.7.1 reference retained separately",
+        "first_alert_records": {"control":list(ctrl_first.values()),"kinetic":list(v33_radar_first.values())},
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "network_enabled": False,
         "default_flags_off_verified": True,
@@ -328,9 +367,9 @@ async def _run_offline_verification() -> dict[str, Any]:
     }
 
 
-async def _run_entry() -> dict[str, Any]:
+async def _run_entry(*, family_activation: bool = False) -> dict[str, Any]:
     with offline():
-        return await _run_offline_verification()
+        return await _run_offline_verification(family_activation=family_activation)
 
 
 def main() -> None:
@@ -338,15 +377,12 @@ def main() -> None:
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     r = report["rolling_study_402_frames"]
-    assert report["scan_3646b58e_flag_off_exact_parity"] is True
-    assert report["nov23_dead_grinders_on_radar"] == 0
-    assert r["v33_ping_pong_reentries"] == 0
     print(
-        f"VERIFIED ALFA v3.3 REPLAY (network=False): flag_off_exact={report['scan_3646b58e_flag_off_exact_parity']} "
+        f"COMPLETED v3.8 scoped replay (network=False): symbol_list_parity={report['scan_3646b58e_flag_off_exact_parity']} "
         f"| ping_pongs: {r['control_ping_pong_reentries']} -> {r['v33_ping_pong_reentries']} "
         f"| nov23_dead_grinders_on_radar={report['nov23_dead_grinders_on_radar']}/8 "
-        f"| v33_radar_24h_pos={r['v33_radar_summary']['ret_24h_pct']['positive_pct']}% "
-        f"| v33_radar_48h_pos={r['v33_radar_summary']['ret_48h_pct']['positive_pct']}%"
+        f"| radar_24h_pos={r['v33_radar_summary'].get('ret_24h_pct',{}).get('positive_pct')}% "
+        f"| radar_48h_pos={r['v33_radar_summary'].get('ret_48h_pct',{}).get('positive_pct')}%"
     )
 
 

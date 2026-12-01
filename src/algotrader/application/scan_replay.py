@@ -117,7 +117,7 @@ async def replay_scan(record: ScanRecord) -> ReplayReport:
         journal=journal,
         feature_contract=feature_contract,
         continuation_context=context,
-        recovery_clock=_replay_recovery_clock if settings.early_recovery_enabled else None,
+        recovery_clock=_replay_recovery_clock if (settings.early_recovery_enabled or not settings.bearish_continuation_enabled) else None,
     )
     enabled = arguments.pop("derivatives_enabled")
     result = await screener.screen(market, derivatives_port=market if enabled else None, **arguments)

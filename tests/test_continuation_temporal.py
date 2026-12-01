@@ -345,7 +345,7 @@ async def test_real_adapter_adds_aligned_evidence_without_extra_endpoints(monkey
                     {"timestamp": ms - i * HOUR_MS, "buyVol": "80", "sellVol": "100"}
                     for i in range(1, 27)
                 ],
-                "/fapi/v1/depth": {"bids": [["100", "1000"]], "asks": [["101", "1000"]]},
+                "/fapi/v1/depth": {"E": ms, "T": ms, "bids": [["100", "1000"]], "asks": [["101", "1000"]]},
             }[path]
 
     monkeypatch.setattr(futures, "datetime", Clock)

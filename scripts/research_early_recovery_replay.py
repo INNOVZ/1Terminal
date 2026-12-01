@@ -155,8 +155,9 @@ def simulate_5m_barriers(
         "BREAKDOWN_EXPANSION",
     }
 
-    active = False
-    triggered_at_ep: float | None = None
+    # Immediate-entry labels must not silently use retest-touch semantics.
+    active = execution_mode == "EXECUTABLE"
+    triggered_at_ep: float | None = t0_ep if active else None
     cost_r = (entry * 0.0020) / risk  # 20 bps round-trip friction assumption
 
     for idx, (t, p) in enumerate(future):

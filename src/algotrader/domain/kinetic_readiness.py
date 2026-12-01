@@ -405,6 +405,8 @@ def evaluate_v33_local_base_or_flag(
         return None
     if not quote.is_valid_book:
         return None
+    if not quote.is_fresh_at(evaluated_at, max_age_seconds=60, max_future_seconds=5):
+        return None
 
     c1h = list(closed_1h)
     c4h = list(closed_4h)
@@ -557,7 +559,7 @@ def evaluate_v33_local_base_or_flag(
             on_stage1_ready(inst.id.symbol)
         return None
 
-    if derivatives.degraded_telemetry:
+    if not derivatives.is_fresh_at(evaluated_at):
         return None
     oi_1h = derivatives.open_interest_change_1h
     oi_4h = derivatives.open_interest_change_4h
@@ -671,26 +673,21 @@ def evaluate_v33_local_base_or_flag(
         overhead_shelves=shelves,
         tick_size=inst.price_tick,
     )
+    # Candle structure cannot authorize chasing an already advanced live market.
+    # Quotes anchor new plans; published episodes keep their original frozen plan.
+    live_entry = quote.mid
+    if (
+        abs(live_entry - close) > min(close * Decimal("0.02"), snap_1h.atr14 * Decimal("0.50"))
+        or not stop < live_entry < t1
+        or (t2 - live_entry) / (live_entry - stop) < Decimal("1.50")
+    ):
+        return None
+    close = live_entry
+    risk = close - stop
     r_t1 = ((t1 - close) / risk).quantize(Decimal("0.01"))
     r_t2 = ((t2 - close) / risk).quantize(Decimal("0.01"))
     r_t3 = ((t3 - close) / risk).quantize(Decimal("0.01"))
     lbl = SetupLabel.BREAKOUT_LONG if flag_cont_ok else SetupLabel.MOMENTUM_EMERGING_LONG
-    raw_score = Decimal("85.0") if rs_only else Decimal("84.0")
-    final_score = min(Decimal("100.0"), (raw_score * macro_multiplier).quantize(Decimal("0.1")))
-    chk_ver = ChecklistVerification(True, True, True, True, True)
-    p_win, conv = compute_p_win_and_conviction(
-        direction=Direction.LONG,
-        archetype=lbl,
-        quantitative_score=final_score,
-        checklist_passed=5,
-    )
-    ev_r = compute_3tier_ev_r(
-        p_win=p_win,
-        r_t1=r_t1,
-        r_t2=r_t2,
-        r_t3=r_t3,
-        spaced_t1_calibration=True,
-    )
     assert tkr_4h is not None
     p_trend = min(Decimal("98.0"), max(Decimal("68.0"), Decimal("76.0") + rs6_pp * Decimal("1.8"))).quantize(Decimal("0.1"))
     p_vol = min(Decimal("96.0"), max(Decimal("62.0"), Decimal("65.0") + (va6 - Decimal("1.0")) * Decimal("12.0"))).quantize(Decimal("0.1"))
@@ -698,11 +695,28 @@ def evaluate_v33_local_base_or_flag(
     p_deriv = min(Decimal("98.0"), max(Decimal("66.0"), Decimal("72.0") + ((oi_4h or Decimal("0")) * Decimal("400.0")))).quantize(Decimal("0.1"))
     p_alpha = min(Decimal("98.0"), max(Decimal("65.0"), Decimal("72.0") + rs6_pp * Decimal("2.2"))).quantize(Decimal("0.1"))
     p_struct = min(Decimal("96.0"), max(Decimal("68.0"), Decimal("70.0") + r_t2 * Decimal("8.0"))).quantize(Decimal("0.1"))
+    # Fixed, documented ranking weights; these are not fitted win probabilities.
+    raw_score = (p_trend * Decimal("0.20") + p_mom * Decimal("0.20")
+                 + p_deriv * Decimal("0.20") + p_alpha * Decimal("0.15")
+                 + p_vol * Decimal("0.10") + p_struct * Decimal("0.15"))
+    final_score = min(Decimal("100"), raw_score * macro_multiplier).quantize(Decimal("0.1"))
+    chk_ver = ChecklistVerification(
+        value_acceptance=close >= vp.poc_price,
+        volatility_structure=sqz_4h or bbw_4h <= Decimal("0.14"),
+        momentum_alignment=close >= ema50_4h and rsi_4h >= Decimal("50"),
+        volume_microstructure=va6 >= Decimal("1.35") or (candle_tk1 is not None and candle_tk1 >= Decimal("1.35")),
+        derivatives_positioning=bool(flow_ok),
+    )
+    p_win, conv = compute_p_win_and_conviction(
+        direction=Direction.LONG, archetype=lbl, quantitative_score=final_score,
+        checklist_passed=chk_ver.passed_count,
+    )
+    ev_r = compute_3tier_ev_r(p_win=p_win, r_t1=r_t1, r_t2=r_t2, r_t3=r_t3, spaced_t1_calibration=True)
     checklist = (
         ("Trend Baseline", True, f"RS-Ignition leader (+{float(rs6_pp):.1f}pp vs BTC) holding EMA structure" if rs_only else "Local 72h base / HTF flag accepted"),
         ("Anti-Chasing Validated", True, f"Controlled extension (24h {float(ret_24h * 100):+.1f}%)"),
         ("Value Acceptance", True, "Spaced structural overhead shelves verified" if rs_only else "Overhead clearance >= 1.60R"),
-        ("Volatility Compression", True, f"VA6 {float(va6):.2f}x kinetic expansion"),
+        ("Kinetic Participation", True, f"VA6 {float(va6):.2f}x; structural ignition family passed"),
         ("Smart Money Absorption", True, f"Taker 4H {float(tkr_4h):.2f}, 4H OI {float((oi_4h or Decimal('0')) * 100):+.1f}%"),
     )
     return CryptoOpportunity(
@@ -713,14 +727,9 @@ def evaluate_v33_local_base_or_flag(
         setup_label=lbl,
         score=final_score,
         score_breakdown=CryptoScreenerScoreBreakdown(
-            p_trend,
-            p_vol,
-            p_mom,
-            p_deriv,
-            p_alpha,
-            p_struct,
-            macro_multiplier.quantize(Decimal("0.01")),
-            final_score,
+            trend_score=p_trend, momentum_score=p_mom, derivatives_score=p_deriv,
+            alpha_score=p_alpha, volume_score=p_vol, structure_score=p_struct,
+            macro_multiplier=macro_multiplier.quantize(Decimal("0.01")), final_composite_score=final_score,
         ),
         current_price=close,
         atr14=snap_1h.atr14,
@@ -748,7 +757,7 @@ def evaluate_v33_local_base_or_flag(
         val_price=vp.val_price,
         rationale=(
             f"Archetype: {lbl.value} | Conviction: {float(conv):.1f} | Grade: {OpportunityGrade.GRADE_B.value}",
-            f"Execution Mode: EXECUTABLE | Kinetic Velocity VA6={float(va6):.2f}x (BREAKOUT_CONFIRMED)",
+            f"Execution Mode: EXECUTABLE | Kinetic Velocity VA6={float(va6):.2f}x (KINETIC_READY; trigger not observed)",
         ),
         macro_narrative=macro_narrative,
         checklist=checklist,
@@ -757,7 +766,7 @@ def evaluate_v33_local_base_or_flag(
         expected_value_r=ev_r,
         grade=OpportunityGrade.GRADE_B.value,
         execution_mode="EXECUTABLE",
-        breakout_readiness_status="BREAKOUT_CONFIRMED",
+        breakout_readiness_status="KINETIC_READY",
         is_discovery_tier=is_discovery_tier,
         publication_lane="ON_RADAR",
         kinetic_reason=f"v36_rs_ignition(rs6={float(rs6_pp):+.1f}pp,va6={va6})" if rs_only else f"v33_kinetic_path(va6={va6})",

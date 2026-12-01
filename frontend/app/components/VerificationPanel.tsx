@@ -222,6 +222,7 @@ function VerificationPanel({
   const isShort = opportunity?.direction?.toLowerCase() === "short";
   const isContinuation = opportunity?.setup_label === "BREAKDOWN_RETEST_SHORT";
   const isEarlyRecovery = opportunity?.setup_label === "RECOVERY_RECLAIM_LONG";
+  const isKineticReady = opportunity?.breakout_readiness_status === "KINETIC_READY";
   const isFrozenFamilyPlan = isContinuation || isEarlyRecovery;
 
   // Memoize bracket calculations with locked trigger references and dynamic tick precision
@@ -446,7 +447,7 @@ function VerificationPanel({
           {isHighRejection
             ? "GRADE B (RETEST ONLY)"
             : isGradeAPlus
-              ? `GRADE A+ (${passCount}/${totalCount} PASS)`
+              ? `${passCount}/${totalCount} SELECTION CHECKS`
               : `⚠️ ${passCount}/${totalCount} GATES PASS`}
         </span>
       </div>
@@ -622,6 +623,8 @@ function VerificationPanel({
               ? "EXPERIMENTAL SHORT — AWAIT DOWNSIDE TRIGGER"
               : isEarlyRecovery
                 ? "EARLY RECOVERY — AWAIT PIVOT BREAKOUT TRIGGER (UNCALIBRATED)"
+                : isKineticReady
+                  ? "KINETIC READY — TRIGGER / FILL NOT ESTABLISHED"
                 : opportunity.breakout_readiness_status === "BREAKOUT_CONFIRMED"
               ? "BREAKOUT CONFIRMED (ABSORPTION HIGH)"
               : opportunity.breakout_readiness_status === "HIGH_REJECTION_RISK"
@@ -840,6 +843,12 @@ function VerificationPanel({
                 on the <strong>POC/EMA50 resistance ceiling</strong>, or place a{" "}
                 <strong>Breakdown Trigger</strong> below the compression floor
                 to ride downside momentum into Target 1.
+              </>
+            ) : isKineticReady ? (
+              <>
+                Current participation and structural checks passed. The displayed entry is a
+                quote reference; readiness does not establish a filled trade or a calibrated
+                win rate. Check the recorded trigger, stop and remaining target distance.
               </>
             ) : opportunity.breakout_readiness_status ===
               "BREAKOUT_CONFIRMED" ? (

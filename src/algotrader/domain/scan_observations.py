@@ -101,8 +101,10 @@ def _sorted_field_names(cls: type) -> tuple[str, ...]:
 def _wire_field_names(value: Any) -> tuple[str, ...]:
     names = _sorted_field_names(type(value))
     # Additive optional evidence must not change old archive canonical bytes.
-    if isinstance(value, DerivativesSnapshot) and value.continuation_inputs is None:
-        return tuple(name for name in names if name != "continuation_inputs")
+    if isinstance(value, DerivativesSnapshot):
+        return tuple(name for name in names if not (
+            name in ("continuation_inputs", "component_observed_at") and getattr(value, name) is None
+        ))
     if isinstance(value, Quote):
         omit = set()
         if value.exchange_observed_at is None:

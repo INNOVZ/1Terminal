@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     early_recovery_enabled: bool = False
     kinetic_ignition_v33_enabled: bool = False
     kinetic_scout_15m_enabled: bool = False
+    coil_trigger_15m_enabled: bool = False
+    emerging_monitoring_enabled: bool = False
+    family_activation_enabled: bool = False
     bearish_continuation_enabled: bool = False
     bearish_continuation_canary_enabled: bool = False
     continuation_canary_max_symbols: int = Field(default=30, ge=1, le=100)
@@ -282,6 +285,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_research_parameters(self) -> Settings:
+        if self.family_activation_enabled and not self.kinetic_ignition_v33_enabled:
+            raise ValueError("family activation requires kinetic publication routing")
+        if self.emerging_monitoring_enabled and not self.kinetic_ignition_v33_enabled:
+            raise ValueError("emerging monitoring requires kinetic publication routing")
+        if self.coil_trigger_15m_enabled and not (self.kinetic_ignition_v33_enabled and self.kinetic_scout_15m_enabled):
+            raise ValueError("spot-confirmed coil graduation requires kinetic ignition and the 15m scout")
         if self.bearish_continuation_enabled and self.bearish_continuation_canary_enabled:
             raise ValueError("continuation publication and private canary are mutually exclusive")
         if self.max_structural_stop_distance_atr < self.atr_stop_multiple:
