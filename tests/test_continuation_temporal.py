@@ -126,11 +126,14 @@ async def test_live_delayed_enrichment_uses_recorded_decision_and_replays_offlin
     macro.get_context.return_value = _macro(NOW)
 
     class CaptureClock:
-        ticks = iter((NOW, NOW + timedelta(seconds=30)))
+        reads = 0
 
         @classmethod
         def now(cls, tz):
-            return next(cls.ticks)
+            cls.reads += 1
+            if cls.reads == 1:
+                return NOW
+            return NOW + timedelta(seconds=15 if DecisionClock.reads <= 3 else publication_delay)
 
     class DecisionClock:
         reads = 0

@@ -1674,8 +1674,16 @@ class CryptoOpportunityScreener:
                 deriv_res = await asyncio.wait_for(
                     derivatives_port.derivatives_snapshot(inst), timeout=4.0
                 )
+                # Acquisition can finish well after the scan's feature anchor.
+                # Replays inject a recorded clock; direct live callers use wall time.
+                decision_at = (
+                    await self._recovery_clock(inst)
+                    if self._recovery_clock is not None
+                    else self._decision_at or datetime.now(UTC)
+                )
+                self._recovery_decision_at[inst.id.symbol] = decision_at
                 if isinstance(deriv_res, DerivativesSnapshot) and deriv_res.is_fresh_at(
-                    self._evaluated_at or datetime.now(UTC)
+                    decision_at
                 ):
                     derivatives = deriv_res
             except Exception:

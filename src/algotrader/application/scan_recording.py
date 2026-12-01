@@ -196,6 +196,7 @@ async def capture_scan(
     context = ContinuationContext(market, tape) if settings.bearish_continuation_enabled else None
 
     async def _recovery_clock(instrument: Instrument | None) -> datetime:
+        # Legacy tape names; acquisition/decision clocks apply to every strategy.
         async def _read_now() -> datetime:
             return datetime.now(UTC)
 
@@ -213,7 +214,7 @@ async def capture_scan(
         journal=journal,
         feature_contract=feature_contract,
         continuation_context=context,
-        recovery_clock=_recovery_clock if (settings.early_recovery_enabled or not settings.bearish_continuation_enabled) else None,
+        recovery_clock=_recovery_clock,
     )
     result: list[CryptoOpportunity] = []
     failure: BaseException | None = None
