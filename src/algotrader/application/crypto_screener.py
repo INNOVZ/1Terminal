@@ -716,7 +716,12 @@ class CryptoOpportunityScreener:
                 else:
                     probe_class = 0
                 vvi_within_boost = Decimal("500") if in_vvi else ZERO
-                raw_within_score = vvi_within_boost + funding_signal * Decimal("100000") + basis_signal * Decimal("10000") + additional_priority
+                raw_within_score = (
+                    vvi_within_boost
+                    + funding_signal * Decimal("100000")
+                    + basis_signal * Decimal("10000")
+                    + additional_priority
+                )
                 within_class_score = min(Decimal("999999"), raw_within_score) if raw_within_score.is_finite() else ZERO
                 ranked_probes.append(((probe_class, within_class_score, q.quote_volume_24h, inst.id.symbol), inst))
             ranked_probes.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[0][3]))
@@ -1266,6 +1271,8 @@ class CryptoOpportunityScreener:
                                 now=decision_at,
                                 evidence=spot_flow,
                                 require_hold=True,
+                                use_breakout_shelf_stop=self._settings.coil_trigger_15m_shelf_stop_enabled,
+                                include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
                             )
                             is not None
                         )
@@ -1867,6 +1874,8 @@ class CryptoOpportunityScreener:
                         now=decision_at,
                         evidence=spot_evidence,
                         require_hold=True,
+                        use_breakout_shelf_stop=self._settings.coil_trigger_15m_shelf_stop_enabled,
+                        include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
                     )
                 elif self._settings.coil_trigger_15m_enabled and spot_evidence is not None:
                     graduated = graduate_coil(

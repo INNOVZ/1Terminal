@@ -1,6 +1,8 @@
 """Bounded graduation of previously qualified coils using closed 15m evidence.
 
 A newly issued plan uses the observed quote; an earlier trigger crossing is never a fill.
+A tighter breakout stop MUST sit beyond a real structural invalidation shelf; if no real
+shelf sits inside the allowed risk band, promotion is withheld rather than clamped.
 """
 
 from __future__ import annotations
@@ -9,14 +11,30 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
-from algotrader.domain.crypto_screener_models import CryptoOpportunity, SetupLabel
-from algotrader.domain.models import Candle, Direction, Quote
+from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
+from algotrader.domain.crypto_screener_models import (
+    ChecklistVerification,
+    CoilGraduationEvidence,
+    CryptoMarketRegime,
+    CryptoOpportunity,
+    CryptoScreenerScoreBreakdown,
+    SetupLabel,
+)
+from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Instrument, Quote
+from algotrader.domain.precision import floor_to_increment
 from algotrader.domain.scoring import classify_opportunity_grade, compute_3tier_ev_r
 from algotrader.domain.spot_lead import SpotLeadEvidence
 
 D = Decimal
 MAX_HOLD_EXTENSION_RATIO = D("1.025")
+MIN_BREAKOUT_RISK_PCT = D("0.015")
+MAX_BREAKOUT_RISK_PCT = D("0.055")
+SHELF_STOP_BUFFER_PCT = D("0.005")
+MIN_GRADUATION_NET_RR_T2 = D("1.50")
+GRADUATION_FRICTION_RATIO = D("0.002")
+
 COIL_FAMILIES = frozenset(
     (
         SetupLabel.COIL_SPRING_LONG,
@@ -29,6 +47,9 @@ EXTENDED_COIL_FAMILIES = COIL_FAMILIES | frozenset(
         SetupLabel.RANGE_BOTTOM_ACCUMULATION_LONG,
         SetupLabel.OI_ACCUMULATION_LONG,
     )
+)
+RECOVERY_GRADUATION_FAMILIES = EXTENDED_COIL_FAMILIES | frozenset(
+    (SetupLabel.RECOVERY_RECLAIM_LONG,)
 )
 
 
@@ -60,6 +81,100 @@ def confirmed_coil_cross(bars: Sequence[Candle], trigger: Decimal, *, now: datet
     )
 
 
+def resolve_breakout_shelf_stop(
+    bars: Sequence[Candle],
+    *,
+    entry: Decimal,
+    tick_size: Decimal,
+    fallback_stop: Decimal,
+    min_risk_pct: Decimal = MIN_BREAKOUT_RISK_PCT,
+    max_risk_pct: Decimal = MAX_BREAKOUT_RISK_PCT,
+) -> tuple[Decimal, Literal["15m_breakout_shelf", "frozen_breakout_stop"], Decimal] | None:
+    """Resolve an honest invalidation stop strictly beyond a real structural shelf.
+
+    Never clamps a stop up through a real invalidation shelf: if a real shelf sits
+    wider than `max_risk_pct`, promotion is withheld (`None`).
+    """
+    if not entry.is_finite() or entry <= 0 or not tick_size.is_finite() or tick_size <= 0:
+        return None
+    closed = sorted((b for b in bars if b.closed), key=lambda b: b.opened_at)
+    if len(closed) < 3:
+        return None
+
+    prev_bar, cross_bar, _hold_bar = closed[-3], closed[-2], closed[-1]
+    immediate_shelf = min(prev_bar.low, cross_bar.low)
+    if not immediate_shelf.is_finite() or immediate_shelf <= 0:
+        return None
+
+    def _buffered(low: Decimal) -> Decimal:
+        buf = max(tick_size, low * SHELF_STOP_BUFFER_PCT)
+        stop_px = floor_to_increment(low - buf, tick_size)
+        if stop_px >= low:
+            stop_px = floor_to_increment(low - tick_size, tick_size)
+        return stop_px
+
+    def _in_band(stop_px: Decimal) -> bool:
+        if not stop_px.is_finite() or stop_px <= 0 or stop_px >= entry:
+            return False
+        risk_pct = (entry - stop_px) / entry
+        return min_risk_pct <= risk_pct <= max_risk_pct
+
+    # 1. Immediate 15m cross-sequence shelf (prev_bar / cross_bar low minus buffer)
+    imm_stop = _buffered(immediate_shelf)
+    if imm_stop < entry:
+        imm_risk_pct = (entry - imm_stop) / entry
+        if imm_risk_pct > max_risk_pct:
+            # Real shelf exceeds allowed risk budget -> withhold rather than clamp through shelf.
+            return None
+        if imm_risk_pct >= min_risk_pct:
+            return imm_stop, "15m_breakout_shelf", immediate_shelf
+
+    # 2. If immediate shelf is ultra-tight (< min_risk_pct), inspect deeper 6-bar 15m swing shelf
+    lookback_bars = closed[-6:-1] if len(closed) >= 6 else closed[:-1]
+    deeper_shelf = min(b.low for b in lookback_bars)
+    if deeper_shelf.is_finite() and deeper_shelf > 0:
+        deeper_stop = _buffered(deeper_shelf)
+        if _in_band(deeper_stop):
+            return deeper_stop, "15m_breakout_shelf", deeper_shelf
+
+    # 3. Fallback to frozen plan stop ONLY if it honestly sits inside [min_risk_pct, max_risk_pct]
+    if _in_band(fallback_stop):
+        return fallback_stop, "frozen_breakout_stop", fallback_stop
+
+    return None
+
+
+def has_verified_coil_graduation(opportunity: CryptoOpportunity) -> bool:
+    """Return True iff `opportunity` carries structurally valid, typed 15m graduation proof."""
+    ev = opportunity.coil_graduation_evidence
+    if ev is None or not isinstance(ev, CoilGraduationEvidence) or ev.verified is not True:
+        return False
+    if opportunity.direction is not Direction.LONG or opportunity.publication_lane != "ON_RADAR":
+        return False
+    if (
+        not ev.net_rr_t2.is_finite()
+        or ev.net_rr_t2 < MIN_GRADUATION_NET_RR_T2
+        or not ev.gross_rr_t2.is_finite()
+        or ev.gross_rr_t2 <= 0
+    ):
+        return False
+    if (
+        len(opportunity.suggested_targets) < 2
+        or opportunity.suggested_entry != ev.entry_price
+        or opportunity.suggested_stop != ev.breakout_stop
+        or opportunity.suggested_targets[0] != ev.target_1
+        or opportunity.suggested_targets[1] != ev.target_2
+    ):
+        return False
+    if not (ev.breakout_stop < ev.entry_price < ev.target_1 < ev.target_2):
+        return False
+    friction = ev.entry_price * GRADUATION_FRICTION_RATIO
+    recomputed_net = (ev.target_2 - ev.entry_price - friction) / (
+        ev.entry_price - ev.breakout_stop + friction
+    )
+    return recomputed_net >= MIN_GRADUATION_NET_RR_T2
+
+
 def graduate_coil(
     opp: CryptoOpportunity,
     quote: Quote,
@@ -68,6 +183,7 @@ def graduate_coil(
     *,
     frozen_trigger: Decimal,
     now: datetime,
+    staging_episode_id: str | None = None,
 ) -> CryptoOpportunity | None:
     if (
         opp.direction is not Direction.LONG
@@ -98,10 +214,12 @@ def graduate_coil(
         or not all(a < b for a, b in zip(targets, targets[1:], strict=False))
     ):
         return None
-    friction = entry * D(".002")
-    if (targets[1] - entry - friction) / (entry - stop + friction) < D("1.50"):
+    friction = entry * GRADUATION_FRICTION_RATIO
+    net_rr_t2 = ((targets[1] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
+    if net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
         return None
     risk = entry - stop
+    gross_rr_t2 = ((targets[1] - entry) / risk).quantize(D(".01"))
     r1, r2, r3 = ((targets[min(i, len(targets) - 1)] - entry) / risk for i in range(3))
     ev = compute_3tier_ev_r(
         p_win=opp.estimated_win_rate_pct / D(100),
@@ -118,6 +236,24 @@ def graduate_coil(
         if opp.checklist_verification
         else None,
     )
+    closed_bars = sorted((b for b in bars if b.closed), key=lambda b: b.opened_at)
+    grad_evidence = CoilGraduationEvidence(
+        verified=True,
+        mode="spot_cross",
+        require_hold=False,
+        frozen_trigger=frozen_trigger,
+        entry_price=entry,
+        breakout_stop=stop,
+        stop_anchor="frozen_breakout_stop",
+        shelf_low=stop,
+        target_1=targets[0],
+        target_2=targets[1],
+        net_rr_t2=net_rr_t2,
+        gross_rr_t2=gross_rr_t2,
+        spot_aligned=True,
+        confirmed_at=closed_bars[-1].closed_at,
+        staging_episode_id=staging_episode_id,
+    )
     return replace(
         opp,
         current_price=entry,
@@ -128,10 +264,11 @@ def graduate_coil(
         publication_lane="ON_RADAR",
         execution_mode="EXECUTABLE",
         breakout_readiness_status="KINETIC_READY",
-        risk_reward_ratio=((targets[1] - entry) / (entry - stop)).quantize(D(".01")),
+        risk_reward_ratio=gross_rr_t2,
         expected_value_r=ev,
         grade=grade.value,
         kinetic_reason="confirmed_15m_coil_cross_with_aligned_spot_flow",
+        coil_graduation_evidence=grad_evidence,
     )
 
 
@@ -177,11 +314,17 @@ def graduate_coil_futures(
     now: datetime,
     evidence: SpotLeadEvidence | None = None,
     require_hold: bool = True,
+    use_breakout_shelf_stop: bool = False,
+    include_recovery_family: bool = False,
+    staging_episode_id: str | None = None,
 ) -> CryptoOpportunity | None:
     """Futures-native bounded 15m coil graduation with optional Spot corroboration."""
+    allowed_families = (
+        RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES
+    )
     if (
         opp.direction is not Direction.LONG
-        or opp.setup_label not in EXTENDED_COIL_FAMILIES
+        or opp.setup_label not in allowed_families
         or len(opp.checklist) != 5
         or not all(c[1] is True for c in opp.checklist)
         or not bars
@@ -207,19 +350,36 @@ def graduate_coil_futures(
         and (now - evidence.observed_at).total_seconds() <= 300
     )
     entry = quote.mid
-    stop = opp.breakout_stop or opp.suggested_stop
+    fallback_stop = opp.breakout_stop or opp.suggested_stop
+    stop_anchor: Literal["15m_breakout_shelf", "frozen_breakout_stop"] = "frozen_breakout_stop"
+    shelf_low = fallback_stop
+    if use_breakout_shelf_stop:
+        resolved = resolve_breakout_shelf_stop(
+            bars,
+            entry=entry,
+            tick_size=opp.instrument.price_tick,
+            fallback_stop=fallback_stop,
+        )
+        if resolved is None:
+            return None
+        stop, stop_anchor, shelf_low = resolved
+    else:
+        stop = fallback_stop
+
     targets = opp.suggested_targets
     if (
-        not frozen_trigger <= entry <= frozen_trigger * D("1.025")
+        not frozen_trigger <= entry <= frozen_trigger * MAX_HOLD_EXTENSION_RATIO
         or len(targets) < 2
         or not stop < entry < targets[0]
         or not all(a < b for a, b in zip(targets, targets[1:], strict=False))
     ):
         return None
-    friction = entry * D(".002")
-    if (targets[1] - entry - friction) / (entry - stop + friction) < D("1.50"):
+    friction = entry * GRADUATION_FRICTION_RATIO
+    net_rr_t2 = ((targets[1] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
+    if net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
         return None
     risk = entry - stop
+    gross_rr_t2 = ((targets[1] - entry) / risk).quantize(D(".01"))
     r1, r2, r3 = ((targets[min(i, len(targets) - 1)] - entry) / risk for i in range(3))
     ev = compute_3tier_ev_r(
         p_win=opp.estimated_win_rate_pct / D(100),
@@ -243,6 +403,24 @@ def graduate_coil_futures(
         if require_hold
         else "confirmed_15m_cross_futures"
     )
+    closed_bars = sorted((b for b in bars if b.closed), key=lambda b: b.opened_at)
+    grad_evidence = CoilGraduationEvidence(
+        verified=True,
+        mode="futures_hold",
+        require_hold=require_hold,
+        frozen_trigger=frozen_trigger,
+        entry_price=entry,
+        breakout_stop=stop,
+        stop_anchor=stop_anchor,
+        shelf_low=shelf_low,
+        target_1=targets[0],
+        target_2=targets[1],
+        net_rr_t2=net_rr_t2,
+        gross_rr_t2=gross_rr_t2,
+        spot_aligned=spot_aligned,
+        confirmed_at=closed_bars[-1].closed_at,
+        staging_episode_id=staging_episode_id,
+    )
     return replace(
         opp,
         current_price=entry,
@@ -254,8 +432,228 @@ def graduate_coil_futures(
         execution_mode="EXECUTABLE",
         breakout_readiness_status="KINETIC_READY",
         resistance_state="HOLDING_ABOVE_RESISTANCE" if require_hold else "BREAK_OBSERVED",
-        risk_reward_ratio=((targets[1] - entry) / (entry - stop)).quantize(D(".01")),
+        risk_reward_ratio=gross_rr_t2,
         expected_value_r=ev,
         grade=grade.value,
         kinetic_reason=reason,
+        coil_graduation_evidence=grad_evidence,
+    )
+
+
+def graduate_staged_episode_futures(
+    episode: AutoWatchEpisode,
+    inst: Instrument,
+    quote: Quote,
+    bars: Sequence[Candle],
+    derivatives: DerivativesSnapshot | None,
+    *,
+    now: datetime,
+    evidence: SpotLeadEvidence | None = None,
+    top_gainer_symbols: frozenset[str] = frozenset(),
+    use_breakout_shelf_stop: bool = True,
+    include_recovery_family: bool = False,
+) -> CryptoOpportunity | None:
+    """Fresh, fail-closed breakout qualification of a frozen WATCHLIST episode.
+
+    Preserves `episode` and its original bracket completely untouched for audit.
+    Rejects expired episodes, breached stops, T1 already touched prior to or at
+    confirmation, stale/degraded derivatives, crowded funding, acute OI flushes,
+    or breakout shelves outside the honest risk band.
+    """
+    if now.tzinfo is None:
+        return None
+    if (
+        episode.status is not AutoWatchStatus.WATCHLIST
+        or episode.graduation_count >= 1
+        or episode.direction != "long"
+        or episode.expires_at <= now
+        or len(episode.checklist) != 5
+        or not all(
+            item.get("passed") is True and item.get("status") == "passed"
+            for item in episode.checklist
+        )
+    ):
+        return None
+    if inst.id.symbol in top_gainer_symbols:
+        return None
+    try:
+        setup_label = SetupLabel(episode.setup_label)
+    except ValueError:
+        return None
+    allowed_families = (
+        RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES
+    )
+    if setup_label not in allowed_families:
+        return None
+
+    trig = episode.trigger_price
+    orig_stop = episode.stop_price
+    t1 = episode.target_1
+    t2 = episode.target_2
+    t3 = episode.target_3
+    if (
+        trig is None
+        or orig_stop is None
+        or t1 is None
+        or t2 is None
+        or not all(v.is_finite() and v > 0 for v in (trig, orig_stop, t1, t2))
+        or not (orig_stop < trig < t1 < t2)
+    ):
+        return None
+
+    # Require fresh valid quote and fresh non-degraded derivatives
+    if (
+        not quote.is_valid_book
+        or not quote.is_fresh_at(now, max_age_seconds=60, max_future_seconds=5)
+        or quote.quote_volume_24h < D("500000")
+        or quote.spread_bps > D("25")
+        or quote.last <= orig_stop
+        or quote.mid >= t1
+    ):
+        return None
+    if (
+        derivatives is None
+        or derivatives.degraded_telemetry
+        or derivatives.observed_at.tzinfo is None
+        or not -5.0 <= (now - derivatives.observed_at).total_seconds() <= 300.0
+    ):
+        return None
+    # Require component-level freshness when component timestamps are reported (reject stale components)
+    comp_ts = derivatives.component_observed_at
+    if comp_ts:
+        for req_key in ("premium", "open_interest"):
+            if req_key not in comp_ts:
+                return None
+        for ts in comp_ts.values():
+            if ts is None or ts.tzinfo is None or not -5.0 <= (now - ts).total_seconds() <= 300.0:
+                return None
+    # Fail closed on missing/unknown 1h OI or funding rate (never treat None as safe!)
+    if (
+        derivatives.open_interest_change_1h is None
+        or not derivatives.open_interest_change_1h.is_finite()
+        or derivatives.open_interest_change_1h < D("-0.025")
+    ):
+        return None
+    if (
+        derivatives.funding_rate is None
+        or not derivatives.funding_rate.is_finite()
+        or derivatives.funding_rate > D("0.00025")
+    ):
+        return None
+    if (
+        derivatives.bid_depth_notional is None
+        or not derivatives.bid_depth_notional.is_finite()
+        or derivatives.bid_depth_notional < D("10000")
+    ) or (
+        derivatives.ask_depth_notional is None
+        or not derivatives.ask_depth_notional.is_finite()
+        or derivatives.ask_depth_notional < D("10000")
+    ):
+        return None
+
+    # Require strict contiguous 15m bar coverage from episode.published_at through confirmation!
+    # Reject missing barrier history AND reject any cross-and-hold completed before staging.
+    closed_all = sorted((b for b in bars if b.closed and b.closed_at <= now), key=lambda b: b.opened_at)
+    if len(closed_all) < 3:
+        return None
+    _prev_bar, cross_bar, hold_bar = closed_all[-3], closed_all[-2], closed_all[-1]
+    if cross_bar.opened_at < episode.published_at:
+        return None
+
+    post_pub_bars = [b for b in closed_all if b.closed_at > episode.published_at]
+    if not post_pub_bars:
+        return None
+    # Coverage must reach back to episode.published_at without gaps (first post-pub bar opens <= published_at + 15m)
+    if (post_pub_bars[0].opened_at - episode.published_at).total_seconds() > 900.0:
+        return None
+    if any(
+        abs((b.opened_at - a.opened_at).total_seconds() - 900.0) > 1.0
+        for a, b in zip(post_pub_bars, post_pub_bars[1:], strict=False)
+    ):
+        return None
+    if post_pub_bars[-1].closed_at != hold_bar.closed_at:
+        return None
+
+    # Audit every contiguous closed 15m bar after publication: stop must NOT have breached
+    # and T1 must NOT have been touched prior to or during confirmation!
+    if any(b.low <= orig_stop or b.high >= t1 for b in post_pub_bars):
+        return None
+
+    if not confirmed_coil_cross_and_hold(closed_all, trig, now=now):
+        return None
+
+    targets: tuple[Decimal, ...] = (t1, t2, t3) if (t3 is not None and t3 > t2) else (t1, t2)
+    checklist_tuples = tuple(
+        (str(item["title"]), True, str(item.get("detail") or "Verified at staging"))
+        for item in episode.checklist
+    )
+    score = episode.score if episode.score is not None else D("80.0")
+    breakdown = CryptoScreenerScoreBreakdown(
+        trend_score=score,
+        momentum_score=score,
+        derivatives_score=score,
+        alpha_score=score,
+        volume_score=score,
+        structure_score=score,
+        macro_multiplier=D("1.00"),
+        final_composite_score=score,
+    )
+    is_recovery = setup_label is SetupLabel.RECOVERY_RECLAIM_LONG
+    est_wr = D("50.0") if is_recovery else D("62.0")
+    base_opp = CryptoOpportunity(
+        instrument=inst,
+        direction=Direction.LONG,
+        regime=CryptoMarketRegime.EMERGING_TREND_UP if is_recovery else CryptoMarketRegime.VOLATILITY_SQUEEZE,
+        setup_label=setup_label,
+        score=score,
+        conviction=score,
+        score_breakdown=breakdown,
+        current_price=quote.mid,
+        atr14=max((t1 - trig) / D("2"), inst.price_tick),
+        suggested_entry=episode.entry_price,
+        pullback_entry=episode.entry_price,
+        breakout_trigger=trig,
+        suggested_stop=orig_stop,
+        retest_stop=orig_stop,
+        breakout_stop=orig_stop,
+        suggested_targets=targets,
+        risk_reward_ratio=((t2 - episode.entry_price) / max(episode.entry_price - orig_stop, inst.price_tick)).quantize(D(".01")),
+        risk_reward_target_index=2,
+        btc_beta=D("1.00"),
+        residual_return_24h=D("0"),
+        funding_rate=derivatives.funding_rate,
+        oi_change_1h=derivatives.open_interest_change_1h,
+        oi_change_4h=derivatives.open_interest_change_4h,
+        oi_change_7d=derivatives.open_interest_change_7d,
+        taker_ratio=derivatives.taker_buy_sell_ratio_4h or derivatives.taker_buy_sell_ratio,
+        taker_ratio_1h=derivatives.taker_buy_sell_ratio,
+        taker_ratio_4h=derivatives.taker_buy_sell_ratio_4h,
+        rationale=(f"Graduated from verified 5/5 Watchlist episode {episode.episode_id}",),
+        macro_narrative="Graduated breakout confirmation",
+        poc_price=episode.poc_price,
+        vah_price=episode.vah_price,
+        val_price=episode.val_price,
+        checklist=checklist_tuples,
+        checklist_verification=None if is_recovery else ChecklistVerification(True, True, True, True, True),
+        evaluated_at=now,
+        estimated_win_rate_pct=est_wr,
+        expected_value_r=D("0.50"),
+        publication_lane="WATCHLIST_COIL",
+        recovery_evidence=(
+            {"policy_version": "early-recovery-radar-v1", "derivatives_confirmed": True, "family_policy_mode": "family_v1"}
+            if is_recovery
+            else None
+        ),
+    )
+    return graduate_coil_futures(
+        base_opp,
+        quote,
+        bars,
+        frozen_trigger=trig,
+        now=now,
+        evidence=evidence,
+        require_hold=True,
+        use_breakout_shelf_stop=use_breakout_shelf_stop,
+        include_recovery_family=include_recovery_family,
+        staging_episode_id=episode.episode_id,
     )

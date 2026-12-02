@@ -87,10 +87,14 @@ class Settings(BaseSettings):
     kinetic_scout_15m_enabled: bool = False
     coil_trigger_15m_enabled: bool = False
     coil_trigger_15m_futures_hold_enabled: bool = False
+    coil_trigger_15m_shelf_stop_enabled: bool = False
+    coil_trigger_15m_recovery_graduation_enabled: bool = False
     emerging_monitoring_enabled: bool = False
     family_activation_enabled: bool = False
     bearish_continuation_enabled: bool = False
     bearish_continuation_canary_enabled: bool = False
+    post_blowoff_unwind_watch_enabled: bool = False
+    watchlist_unknown_telemetry_grace_cycles: int = Field(default=0, ge=0, le=3)
     continuation_canary_max_symbols: int = Field(default=30, ge=1, le=100)
     continuation_canary_seconds: float = Field(default=10.0, gt=0, le=30)
     continuation_canary_reports: int = Field(default=48, ge=1, le=168)
@@ -299,6 +303,10 @@ class Settings(BaseSettings):
             self.kinetic_ignition_v33_enabled and self.kinetic_scout_15m_enabled
         ):
             raise ValueError("futures-native coil hold graduation requires kinetic ignition and the 15m scout")
+        if self.coil_trigger_15m_shelf_stop_enabled and not self.coil_trigger_15m_futures_hold_enabled:
+            raise ValueError("breakout-shelf stop graduation requires futures-native coil hold graduation")
+        if self.coil_trigger_15m_recovery_graduation_enabled and not self.coil_trigger_15m_futures_hold_enabled:
+            raise ValueError("recovery-family coil graduation requires futures-native coil hold graduation")
         if self.bearish_continuation_enabled and self.bearish_continuation_canary_enabled:
             raise ValueError("continuation publication and private canary are mutually exclusive")
         if self.max_structural_stop_distance_atr < self.atr_stop_multiple:

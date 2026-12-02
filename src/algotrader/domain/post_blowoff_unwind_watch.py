@@ -1,0 +1,1549 @@
+"""Pure domain policy, 3-track post-gainer confirmation engine, and state machine for Shadow PBU Watch.
+
+Implements the complete empirically validated Post-Gainer -> Top-Loser confirmation funnel:
+  - Stage 0 (`EARLY_WATCH`): Liquid (>=$20M) top gainers (>=+25% prior pump or >=40% 48h range).
+  - Stage 1 (`EXHAUSTION_STAGING`): >=4h off peak, -10% to -20% drawdown, below 1H EMA20 & 24h VWAP.
+  - Stage 2 (`CONFIRMED_SHORT`, shadow-only):
+      * Track 1 (`fast_blowoff_failure`): 1-7h off peak, dd [-35%, -12%], < 1H EMA20 & < Peak-AVWAP, ret4<0, ret1<0.
+      * Track 2 (`failed_lh_12h_breakdown`): >=8h off peak, dd [-40%, -15%], 4h high <= -5% below peak, < 1H EMA50, broke prior 12h low.
+      * Track 3 (`pbu_v6_highvol40`): 48h range >= 40%, dd [-50%, -15%], pos48 <= 0.35, < 24h SMA, ret4<0, ret1<0.
+  - Stage 3 (Risk & Exit): 3.5x 1H ATR stop (clamped 4%-15%), 2.0R target, 24h max horizon.
+
+Strictly isolated shadow research lane: never publishes to live 5/5 ON_RADAR and never modifies
+long/buy or upper-range distribution screening rules.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any
+from uuid import uuid4
+
+from algotrader.domain.execution_brackets import valid_execution_prices
+from algotrader.domain.indicators import atr, ema, macd, rsi
+from algotrader.domain.models import Candle, Direction, Instrument, MarketKind, Quote, Venue
+from algotrader.domain.precision import ceil_to_increment, floor_to_increment
+
+ZERO = Decimal("0")
+HUNDRED = Decimal("100")
+POLICY_VERSION = "pbu-shadow-watch-v4-ordered-retest-tiered"
+
+
+class PbuWatchState(StrEnum):
+    WATCHING = "watching"
+    TARGET_REACHED = "target_reached"
+    STOP_BREACHED = "stop_breached"
+    EXPIRED_24H = "expired_24h"
+    INVALIDATED = "invalidated"
+
+
+class PbuTrack(StrEnum):
+    HTF_DOWNTREND_FAILED_RETEST = "htf_downtrend_failed_retest"
+    FAST_BLOWOFF_FAILURE = "fast_blowoff_failure"
+    FAILED_LH_12H_BREAKDOWN = "failed_lh_12h_breakdown"
+    PBU_V6_HIGHVOL40 = "pbu_v6_highvol40"
+
+
+class PbuFunnelStage(StrEnum):
+    UNQUALIFIED = "unqualified"
+    EARLY_WATCH = "early_watch"
+    EXHAUSTION_STAGING = "exhaustion_staging"
+    CONFIRMED_SHORT = "confirmed_short"
+
+
+TERMINAL_PBU_STATES = frozenset(
+    {
+        PbuWatchState.TARGET_REACHED,
+        PbuWatchState.STOP_BREACHED,
+        PbuWatchState.EXPIRED_24H,
+        PbuWatchState.INVALIDATED,
+    }
+)
+
+
+@dataclass(frozen=True)
+class PbuWatchPolicy:
+    """Versioned parameters for the Shadow Short Watchlist -> Confirmed Short funnel (`v3`)."""
+
+    version: str = POLICY_VERSION
+    confirmation_mode: str = "htf_failed_retest"  # "htf_failed_retest" (v3) or "legacy_pbu_3track" (v2)
+    min_quote_volume_24h: Decimal = Decimal("20000000")
+    max_spread_bps: Decimal = Decimal("50")
+    # v3/v4 Watchlist -> Confirmed Short (HTF Downtrend + Ordered Green-Bounce 1H EMA20 Retest)
+    retest_min_range_48h_pct: Decimal = Decimal("20.0")
+    retest_min_rsi_1h: Decimal = Decimal("30.0")
+    retest_ema20_tolerance: Decimal = Decimal("0.99")
+    require_ordered_green_ema20_touch: bool = True
+    require_known_market_breadth: bool = True
+    max_market_breadth_24h_pct: Decimal = Decimal("65.0")
+    # Tier-A conviction telemetry thresholds (shadow-tracked alongside Tier-B)
+    tier_a_max_volume_decay: Decimal = Decimal("0.70")
+    be_shadow_trigger_r: Decimal = Decimal("0.75")
+    # Prior gainer / blow-off regime thresholds (Stage 0 early watch & legacy v2 tracks)
+    min_prior_pump_pct: Decimal = Decimal("25.0")
+    min_range_48h_pct: Decimal = Decimal("40.0")
+    # Legacy Track 1: Fast Blow-Off Failure (1-7h off peak, Peak-AVWAP & 1H EMA20 lost)
+    track1_min_hours_since_peak: int = 1
+    track1_max_hours_since_peak: int = 7
+    track1_min_drawdown_pct: Decimal = Decimal("-35.0")
+    track1_max_drawdown_pct: Decimal = Decimal("-12.0")
+    # Legacy Track 2: Failed Lower-High + 12h Swing-Low Breakdown (>=8h off peak, < 1H EMA50)
+    track2_min_hours_since_peak: int = 8
+    track2_min_drawdown_pct: Decimal = Decimal("-40.0")
+    track2_max_drawdown_pct: Decimal = Decimal("-15.0")
+    track2_max_lh_vs_peak_pct: Decimal = Decimal("-5.0")
+    track2_swing_low_lookback_hours: int = 12
+    # Legacy Track 3: Lower-Range Second-Leg Unwind (V6_HighVol40)
+    min_drawdown_from_peak_pct: Decimal = Decimal("-50.0")
+    max_drawdown_from_peak_pct: Decimal = Decimal("-15.0")
+    max_pos_in_range_48h: Decimal = Decimal("0.35")
+    # Stage-1 Exhaustion Staging diagnostic bounds (Watchlist only)
+    staging_min_hours_since_peak: int = 4
+    staging_min_drawdown_pct: Decimal = Decimal("-20.0")
+    staging_max_drawdown_pct: Decimal = Decimal("-10.0")
+    # Optional 1H MACD falling gate (default False: logged as telemetry after multi-window audit)
+    require_macd_1h_falling: bool = False
+    # ATR-scaled risk bracket & horizon
+    atr_period: int = 14
+    atr_stop_multiplier: Decimal = Decimal("3.5")
+    min_stop_pct: Decimal = Decimal("0.04")
+    max_stop_pct: Decimal = Decimal("0.15")
+    target_rr_multiple: Decimal = Decimal("2.0")
+    friction_fraction: Decimal = Decimal("0.002")
+    horizon_hours: int = 24
+    cooldown_hours: int = 48
+    # Bounded capacities
+    max_active_watches: int = 20
+    max_candidates_per_cycle: int = 40
+    stage0_loser_slots: int = 25
+    stage0_gainer_slots: int = 10
+    stage0_gainer_min_24h_pct: Decimal = Decimal("10.0")
+    min_closed_1h_bars: int = 50
+    quote_max_age_seconds: float = 300.0
+    quote_max_future_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.confirmation_mode not in ("htf_failed_retest", "legacy_pbu_3track"):
+            raise ValueError("confirmation_mode must be 'htf_failed_retest' or 'legacy_pbu_3track'")
+        if self.min_quote_volume_24h <= ZERO:
+            raise ValueError("min_quote_volume_24h must be positive")
+        if self.min_range_48h_pct <= ZERO or self.min_prior_pump_pct <= ZERO or self.retest_min_range_48h_pct <= ZERO:
+            raise ValueError("volatility/pump thresholds must be positive")
+        if not (self.min_drawdown_from_peak_pct < self.max_drawdown_from_peak_pct < ZERO):
+            raise ValueError("invalid drawdown_from_peak_pct bounds")
+        if not (ZERO < self.max_pos_in_range_48h <= Decimal("1")):
+            raise ValueError("max_pos_in_range_48h must be in (0, 1]")
+        if not (ZERO < self.min_stop_pct <= self.max_stop_pct < Decimal("0.5")):
+            raise ValueError("invalid ATR stop bounds")
+        if self.target_rr_multiple <= ZERO:
+            raise ValueError("target_rr_multiple must be positive")
+        if self.horizon_hours < 1 or self.cooldown_hours < 1:
+            raise ValueError("horizon_hours and cooldown_hours must be positive")
+        if self.max_active_watches < 1 or self.max_candidates_per_cycle < 1:
+            raise ValueError("watch capacities must be positive")
+        if self.min_closed_1h_bars < 50:
+            raise ValueError("min_closed_1h_bars must be at least 50 for 1H EMA50 warmup")
+
+
+DEFAULT_PBU_POLICY = PbuWatchPolicy()
+
+
+@dataclass(frozen=True)
+class PbuBracket:
+    entry_price: Decimal
+    stop_price: Decimal
+    target_price: Decimal
+    atr_1h: Decimal
+    risk_fraction: Decimal
+
+
+@dataclass(frozen=True)
+class PbuEvaluation:
+    symbol: str
+    qualified: bool
+    reason: str
+    stage: PbuFunnelStage = PbuFunnelStage.UNQUALIFIED
+    track: PbuTrack | None = None
+    bracket: PbuBracket | None = None
+    peak_price: Decimal | None = None
+    hours_since_peak: int | None = None
+    pre_peak_pump_pct: Decimal | None = None
+    range_48h_pct: Decimal | None = None
+    drawdown_from_peak_pct: Decimal | None = None
+    pos_in_range_48h: Decimal | None = None
+    ret_1h_pct: Decimal | None = None
+    ret_4h_pct: Decimal | None = None
+    sma_24h: Decimal | None = None
+    ema20_1h: Decimal | None = None
+    ema50_1h: Decimal | None = None
+    ema80_1h: Decimal | None = None
+    peak_avwap: Decimal | None = None
+    vwap_24h: Decimal | None = None
+    quote_volume_24h: Decimal | None = None
+    breakdown_rvol_12h: Decimal | None = None
+    volume_decay_ratio: Decimal | None = None
+    rsi_1h: Decimal | None = None
+    rsi_drop_from_peak_48h: Decimal | None = None
+    macd_hist_1h: Decimal | None = None
+    macd_1h_falling: bool | None = None
+    rel_ret_6h_vs_btc: Decimal | None = None
+    conviction_tier: str | None = None
+
+    def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "base_asset": base_asset,
+            "stage": self.stage.value,
+            "reason": self.reason,
+            "conviction_tier": self.conviction_tier,
+            "last_price": float(last_price),
+            "peak_price": float(self.peak_price) if self.peak_price is not None else None,
+            "hours_since_peak": self.hours_since_peak,
+            "pre_peak_pump_pct": (
+                round(float(self.pre_peak_pump_pct), 2) if self.pre_peak_pump_pct is not None else None
+            ),
+            "range_48h_pct": (
+                round(float(self.range_48h_pct), 2) if self.range_48h_pct is not None else None
+            ),
+            "drawdown_from_peak_pct": (
+                round(float(self.drawdown_from_peak_pct), 2)
+                if self.drawdown_from_peak_pct is not None
+                else None
+            ),
+            "pos_in_range_48h": (
+                round(float(self.pos_in_range_48h), 4) if self.pos_in_range_48h is not None else None
+            ),
+            "quote_volume_24h": (
+                float(self.quote_volume_24h) if self.quote_volume_24h is not None else None
+            ),
+            "breakdown_rvol_12h": (
+                round(float(self.breakdown_rvol_12h), 3)
+                if self.breakdown_rvol_12h is not None
+                else None
+            ),
+            "volume_decay_ratio": (
+                round(float(self.volume_decay_ratio), 3)
+                if self.volume_decay_ratio is not None
+                else None
+            ),
+            "rsi_1h": round(float(self.rsi_1h), 2) if self.rsi_1h is not None else None,
+            "rsi_drop_from_peak_48h": (
+                round(float(self.rsi_drop_from_peak_48h), 2)
+                if self.rsi_drop_from_peak_48h is not None
+                else None
+            ),
+            "macd_1h_falling": self.macd_1h_falling,
+            "rel_ret_6h_vs_btc": (
+                round(float(self.rel_ret_6h_vs_btc), 2)
+                if self.rel_ret_6h_vs_btc is not None
+                else None
+            ),
+            "below_ema80": (
+                bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class PbuWatchEpisode:
+    """One shadow-tracked 24h Post-Gainer confirmed short episode with immutable frozen bracket."""
+
+    episode_id: str
+    symbol: str
+    base_asset: str
+    state: PbuWatchState
+    enrolled_at: datetime
+    expires_at: datetime
+    updated_at: datetime
+    entry_price: Decimal
+    stop_price: Decimal
+    target_price: Decimal
+    atr_1h: Decimal
+    risk_fraction: Decimal
+    range_48h_pct: Decimal
+    drawdown_from_peak_pct: Decimal
+    pos_in_range_48h: Decimal
+    quote_volume_24h: Decimal
+    latest_price: Decimal
+    track: PbuTrack = PbuTrack.PBU_V6_HIGHVOL40
+    peak_price: Decimal = ZERO
+    hours_since_peak: int = 0
+    pre_peak_pump_pct: Decimal = ZERO
+    breakdown_rvol_12h: Decimal | None = None
+    volume_decay_ratio: Decimal | None = None
+    rsi_1h: Decimal | None = None
+    rsi_drop_from_peak_48h: Decimal | None = None
+    macd_hist_1h: Decimal | None = None
+    conviction_tier: str = "tier_b"
+    rel_ret_6h_vs_btc: Decimal | None = None
+    below_ema80: bool | None = None
+    prior_staging_cycles: int = 0
+    be_stop_armed: bool = False
+    be_simulated_r: Decimal | None = None
+    current_return_pct: Decimal = ZERO
+    peak_mfe_pct: Decimal = ZERO
+    worst_mae_pct: Decimal = ZERO
+    resolved_at: datetime | None = None
+    resolved_price: Decimal | None = None
+    resolved_return_pct: Decimal | None = None
+    realized_r: Decimal | None = None
+    resolution_reason: str | None = None
+    coverage_complete: bool = True
+    coverage_gap_reason: str | None = None
+    evaluation_count: int = 1
+    policy_version: str = POLICY_VERSION
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "episode_id": self.episode_id,
+            "symbol": self.symbol,
+            "base_asset": self.base_asset,
+            "direction": "short",
+            "shadow_only": True,
+            "track": self.track.value,
+            "state": self.state.value,
+            "enrolled_at": self.enrolled_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "entry_price": float(self.entry_price),
+            "stop_price": float(self.stop_price),
+            "target_price": float(self.target_price),
+            "atr_1h": float(self.atr_1h),
+            "risk_pct": round(float(self.risk_fraction * HUNDRED), 2),
+            "peak_price": float(self.peak_price),
+            "hours_since_peak": self.hours_since_peak,
+            "pre_peak_pump_pct": round(float(self.pre_peak_pump_pct), 2),
+            "breakdown_rvol_12h": (
+                round(float(self.breakdown_rvol_12h), 3)
+                if self.breakdown_rvol_12h is not None
+                else None
+            ),
+            "volume_decay_ratio": (
+                round(float(self.volume_decay_ratio), 3)
+                if self.volume_decay_ratio is not None
+                else None
+            ),
+            "rsi_1h": round(float(self.rsi_1h), 2) if self.rsi_1h is not None else None,
+            "rsi_drop_from_peak_48h": (
+                round(float(self.rsi_drop_from_peak_48h), 2)
+                if self.rsi_drop_from_peak_48h is not None
+                else None
+            ),
+            "macd_hist_1h": float(self.macd_hist_1h) if self.macd_hist_1h is not None else None,
+            "conviction_tier": self.conviction_tier,
+            "rel_ret_6h_vs_btc": (
+                round(float(self.rel_ret_6h_vs_btc), 2)
+                if self.rel_ret_6h_vs_btc is not None
+                else None
+            ),
+            "below_ema80": self.below_ema80,
+            "prior_staging_cycles": self.prior_staging_cycles,
+            "be_stop_armed": self.be_stop_armed,
+            "be_simulated_r": (
+                round(float(self.be_simulated_r), 3) if self.be_simulated_r is not None else None
+            ),
+            "range_48h_pct": round(float(self.range_48h_pct), 2),
+            "drawdown_from_peak_pct": round(float(self.drawdown_from_peak_pct), 2),
+            "pos_in_range_48h": round(float(self.pos_in_range_48h), 4),
+            "quote_volume_24h": float(self.quote_volume_24h),
+            "latest_price": float(self.latest_price),
+            "current_return_pct": round(float(self.current_return_pct), 2),
+            "peak_mfe_pct": round(float(self.peak_mfe_pct), 2),
+            "worst_mae_pct": round(float(self.worst_mae_pct), 2),
+            "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+            "resolved_price": float(self.resolved_price) if self.resolved_price is not None else None,
+            "resolved_return_pct": (
+                round(float(self.resolved_return_pct), 2)
+                if self.resolved_return_pct is not None
+                else None
+            ),
+            "realized_r": (
+                round(float(self.realized_r), 3) if self.realized_r is not None else None
+            ),
+            "resolution_reason": self.resolution_reason,
+            "coverage_complete": self.coverage_complete,
+            "coverage_gap_reason": self.coverage_gap_reason,
+            "evaluation_count": self.evaluation_count,
+            "policy_version": self.policy_version,
+        }
+
+
+def _short_return_pct(entry: Decimal, price: Decimal) -> Decimal:
+    if entry <= ZERO or price <= ZERO:
+        return ZERO
+    return ((entry - price) / entry * HUNDRED).quantize(Decimal("0.01"))
+
+
+def _compute_vwap(bars: Sequence[Candle]) -> Decimal:
+    """Compute quote-weighted VWAP (falls back to typical-price * volume when quote_volume is 0)."""
+    total_q = ZERO
+    total_v = ZERO
+    three = Decimal("3")
+    for c in bars:
+        if c.volume <= ZERO:
+            continue
+        q = c.quote_volume if c.quote_volume > ZERO else ((c.high + c.low + c.close) / three) * c.volume
+        total_q += q
+        total_v += c.volume
+    if total_v <= ZERO:
+        return bars[-1].close if bars else ZERO
+    return total_q / total_v
+
+
+def _validated_closed_1h_bars(raw: Sequence[Candle], now: datetime) -> list[Candle]:
+    """Keep strictly closed, contiguous, finite, UTC-aware 1H bars up to `now`."""
+    bars = sorted(
+        (
+            c
+            for c in raw
+            if c.closed
+            and c.opened_at.tzinfo is not None
+            and c.closed_at.tzinfo is not None
+            and c.closed_at.astimezone(UTC) <= now
+        ),
+        key=lambda c: c.closed_at,
+    )
+    if not bars:
+        return []
+    if not timedelta(0) <= now - bars[-1].closed_at.astimezone(UTC) <= timedelta(seconds=3900):
+        return []
+    for c in bars:
+        if (
+            not all(x.is_finite() for x in (c.open, c.high, c.low, c.close, c.volume))
+            or not ZERO < c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high
+            or c.volume < ZERO
+            or abs((c.closed_at - c.opened_at).total_seconds() - 3600) > 2
+        ):
+            return []
+    if any(
+        abs((b.opened_at - a.opened_at).total_seconds() - 3600) > 2
+        for a, b in zip(bars, bars[1:], strict=False)
+    ):
+        return []
+    return bars
+
+
+def _is_fresh_liquid_quote(quote: Quote | None, now: datetime, policy: PbuWatchPolicy) -> bool:
+    if quote is None:
+        return False
+    if quote.observed_at.tzinfo is None or not quote.is_valid_book:
+        return False
+    if not quote.is_fresh_at(
+        now,
+        max_age_seconds=policy.quote_max_age_seconds,
+        max_future_seconds=policy.quote_max_future_seconds,
+    ):
+        return False
+    return (
+        quote.last.is_finite()
+        and quote.last > ZERO
+        and quote.quote_volume_24h.is_finite()
+        and quote.quote_volume_24h >= policy.min_quote_volume_24h
+        and quote.spread_bps.is_finite()
+        and quote.spread_bps <= policy.max_spread_bps
+    )
+
+
+def select_pbu_stage0_instruments(
+    instruments: Sequence[Instrument],
+    quotes: Mapping[str, Quote],
+    policy: PbuWatchPolicy,
+    *,
+    now: datetime,
+    pinned_symbols: Sequence[str] = (),
+    handoff_symbols: Sequence[str] = (),
+) -> tuple[Instrument, ...]:
+    """Deterministically select bounded liquid USD-M candidates across BOTH losers and top gainers.
+
+    Priority order:
+      1. Active PBU shadow episodes (`pinned_symbols`).
+      2. Active `$20M+` watched top gainers handed off from TopGainerShortWatch (`handoff_symbols`).
+      3. Balanced top-loser slots (`stage0_loser_slots`, for Track 2/3 unwinds) and top-gainer slots
+         (`stage0_gainer_slots` with `chg >= +10%`, for Track 1 fast blow-off failures & staging).
+      4. Remaining slots filled by highest `abs(chg_24h)` then volume up to `max_candidates_per_cycle`.
+    """
+    if policy.max_candidates_per_cycle <= 0:
+        return ()
+    ref_now = now.astimezone(UTC)
+    best_by_base: dict[str, tuple[Decimal, int, Instrument]] = {}
+    for inst in instruments:
+        if (
+            not inst.trading
+            or inst.market_kind != MarketKind.FUTURES
+            or inst.id.venue != Venue.BINANCE_USDM
+            or inst.quote_asset not in ("USDT", "USDC")
+            or inst.base_asset in ("BTC", "ETH", "USDT", "USDC", "FDUSD", "BUSD")
+        ):
+            continue
+        q = quotes.get(inst.id.symbol)
+        if not _is_fresh_liquid_quote(q, ref_now, policy):
+            continue
+        assert q is not None
+        pref = 1 if inst.quote_asset == "USDT" else 0
+        existing = best_by_base.get(inst.base_asset)
+        if existing is None or (q.quote_volume_24h, pref) > (existing[0], existing[1]):
+            best_by_base[inst.base_asset] = (q.quote_volume_24h, pref, inst)
+
+    eligible_by_symbol = {item[2].id.symbol: item[2] for item in best_by_base.values()}
+    selected: list[Instrument] = []
+    seen_symbols: set[str] = set()
+    seen_bases: set[str] = set()
+
+    def _try_add(candidate_inst: Instrument | None) -> bool:
+        if (
+            candidate_inst is None
+            or candidate_inst.id.symbol in seen_symbols
+            or candidate_inst.base_asset in seen_bases
+            or len(selected) >= policy.max_candidates_per_cycle
+        ):
+            return False
+        selected.append(candidate_inst)
+        seen_symbols.add(candidate_inst.id.symbol)
+        seen_bases.add(candidate_inst.base_asset)
+        return True
+
+    for sym in pinned_symbols:
+        _try_add(eligible_by_symbol.get(sym))
+        if len(selected) >= policy.max_candidates_per_cycle:
+            return tuple(selected)
+
+    # Reserve dedicated capacity for fresh 24h losers so high active-episode + handoff counts
+    # can never starve fresh breakdown discovery out of the bounded Stage-0 budget.
+    remaining_after_pins = max(0, policy.max_candidates_per_cycle - len(selected))
+    reserved_loser_slots = min(
+        policy.stage0_loser_slots,
+        max(1, (remaining_after_pins * 3) // 5) if remaining_after_pins >= 2 else remaining_after_pins,
+    )
+    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots)
+    added_handoffs = 0
+    for sym in handoff_symbols:
+        if added_handoffs >= max_handoff_adds or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(eligible_by_symbol.get(sym)):
+            added_handoffs += 1
+
+    losers: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    gainers: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    movers: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    for sym, inst in eligible_by_symbol.items():
+        if sym in seen_symbols or inst.base_asset in seen_bases:
+            continue
+        q = quotes[sym]
+        chg = q.price_change_pct_24h
+        if chg is None or not chg.is_finite():
+            continue
+        losers.append((-chg, q.quote_volume_24h, sym, inst))
+        if chg >= policy.stage0_gainer_min_24h_pct:
+            gainers.append((chg, q.quote_volume_24h, sym, inst))
+        movers.append((abs(chg), q.quote_volume_24h, sym, inst))
+
+    losers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    gainers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    movers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+
+    added_losers = 0
+    for _, _, _, inst in losers:
+        if added_losers >= policy.stage0_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(inst):
+            added_losers += 1
+
+    added_gainers = 0
+    for _, _, _, inst in gainers:
+        if added_gainers >= policy.stage0_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(inst):
+            added_gainers += 1
+
+    for _, _, _, inst in movers:
+        if len(selected) >= policy.max_candidates_per_cycle:
+            break
+        _try_add(inst)
+
+    return tuple(selected)
+
+
+def _build_pbu_bracket(
+    *,
+    bars: Sequence[Candle],
+    quote: Quote,
+    tick_size: Decimal,
+    policy: PbuWatchPolicy,
+) -> tuple[PbuBracket | None, str | None]:
+    atr_series = atr(bars, policy.atr_period)
+    atr_1h = atr_series[-1] if atr_series else ZERO
+    if not atr_1h.is_finite() or atr_1h <= ZERO:
+        return None, "atr_unavailable"
+    entry = floor_to_increment(quote.last, tick_size)
+    if entry <= ZERO:
+        return None, "invalid_entry_price"
+    raw_risk = policy.atr_stop_multiplier * atr_1h / entry
+    risk_fraction = min(policy.max_stop_pct, max(policy.min_stop_pct, raw_risk))
+    stop_price = ceil_to_increment(entry * (Decimal("1") + risk_fraction), tick_size)
+    target_price = floor_to_increment(
+        entry * (Decimal("1") - policy.target_rr_multiple * risk_fraction), tick_size
+    )
+    if not valid_execution_prices(Direction.SHORT, entry, stop_price, (target_price,)):
+        return None, "invalid_execution_bracket"
+    actual_risk = (stop_price - entry) / entry
+    if actual_risk <= ZERO:
+        return None, "invalid_execution_bracket"
+    return (
+        PbuBracket(
+            entry_price=entry,
+            stop_price=stop_price,
+            target_price=target_price,
+            atr_1h=atr_1h,
+            risk_fraction=actual_risk,
+        ),
+        None,
+    )
+
+
+def compute_market_breadth_24h_pct(quotes: Mapping[str, Quote]) -> Decimal | None:
+    """Compute the percentage of fresh USD-M quotes that are positive over the last 24 hours."""
+    total = 0
+    up = 0
+    for q in quotes.values():
+        chg = q.price_change_pct_24h
+        if chg is None or not chg.is_finite():
+            continue
+        total += 1
+        if chg > ZERO:
+            up += 1
+    if total == 0:
+        return None
+    return (Decimal(str(up)) / Decimal(str(total)) * HUNDRED).quantize(Decimal("0.1"))
+
+
+def evaluate_pbu_candidate(
+    symbol: str,
+    candles_1h: Sequence[Candle],
+    *,
+    now: datetime,
+    quote: Quote | None,
+    tick_size: Decimal,
+    policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
+    market_breadth_24h_pct: Decimal | None = None,
+    btc_ret_6h_pct: Decimal | None = None,
+) -> PbuEvaluation:
+    """Evaluate causal Short Watchlist -> Confirmed Short funnel (`v4` Ordered Retest or legacy `v2`)."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        return PbuEvaluation(symbol=symbol, qualified=False, reason="naive_evaluation_time")
+    ref_now = now.astimezone(UTC)
+    if not tick_size.is_finite() or tick_size <= ZERO:
+        return PbuEvaluation(symbol=symbol, qualified=False, reason="invalid_tick_size")
+    if not _is_fresh_liquid_quote(quote, ref_now, policy):
+        return PbuEvaluation(symbol=symbol, qualified=False, reason="quote_unavailable_or_illiquid")
+    assert quote is not None
+
+    bars = _validated_closed_1h_bars(candles_1h, ref_now)
+    if len(bars) < policy.min_closed_1h_bars:
+        return PbuEvaluation(symbol=symbol, qualified=False, reason="insufficient_1h_history")
+
+    win48 = bars[-48:]
+    peak_offset = max(range(len(win48)), key=lambda idx: win48[idx].high)
+    h48 = win48[peak_offset].high
+    l48 = min(c.low for c in win48)
+    close_now = bars[-1].close
+    if l48 <= ZERO or h48 <= l48 or close_now <= ZERO:
+        return PbuEvaluation(symbol=symbol, qualified=False, reason="degenerate_48h_range")
+
+    hours_since_peak = (len(win48) - 1) - peak_offset
+    # Measure prior pump into the 48h peak using up to 72h lookback ending at the peak bar.
+    peak_global_idx = len(bars) - 48 + peak_offset
+    pre_start = max(0, len(bars) - 72)
+    pre_peak_bars = bars[pre_start : peak_global_idx + 1]
+    pre_peak_low = min((c.low for c in pre_peak_bars), default=l48)
+    pre_peak_pump_pct = (
+        (h48 / pre_peak_low - Decimal("1")) * HUNDRED if pre_peak_low > ZERO else ZERO
+    )
+
+    range_48h_pct = (h48 / l48 - Decimal("1")) * HUNDRED
+    drawdown_pct = (close_now / h48 - Decimal("1")) * HUNDRED
+    pos_48h = (close_now - l48) / (h48 - l48)
+    sma_24h = sum((c.close for c in bars[-24:]), ZERO) / Decimal("24")
+    ret_1h_pct = (close_now / bars[-2].close - Decimal("1")) * HUNDRED
+    ret_4h_pct = (close_now / bars[-5].close - Decimal("1")) * HUNDRED
+
+    closes = [c.close for c in bars]
+    ema20_series = ema(closes, 20)
+    ema20_1h = ema20_series[-1]
+    ema50_1h = ema(closes, 50)[-1]
+    ema80_1h = ema(closes, 80)[-1] if len(closes) >= 80 else None
+    peak_avwap = _compute_vwap(win48[peak_offset:])
+    vwap_24h = _compute_vwap(bars[-24:])
+    ret_6h_pct = (
+        (close_now / bars[-7].close - Decimal("1")) * HUNDRED
+        if len(bars) >= 7 and bars[-7].close > ZERO
+        else None
+    )
+    rel_ret_6h_vs_btc = (
+        ret_6h_pct - btc_ret_6h_pct
+        if ret_6h_pct is not None and btc_ret_6h_pct is not None
+        else None
+    )
+
+    # Momentum & volume-dynamics telemetry (and 1H MACD falling confirmation gate)
+    _, _, macd_hist_series = macd(closes)
+    macd_hist_1h = macd_hist_series[-1]
+    macd_hist_1h_prev = macd_hist_series[-2]
+    macd_1h_falling = macd_hist_1h < macd_hist_1h_prev
+
+    rsi_series = rsi(closes, 14)
+    rsi_1h = rsi_series[-1]
+    rsi_peak_48h = max(rsi_series[-48:])
+    rsi_drop_from_peak_48h = rsi_1h - rsi_peak_48h
+
+    def _bar_turnover(bar: Candle) -> Decimal:
+        return bar.quote_volume if bar.quote_volume > ZERO else bar.volume * bar.close
+
+    prev_12h_turn = sum((_bar_turnover(c) for c in bars[-13:-1]), ZERO) / Decimal("12")
+    breakdown_rvol_12h = (
+        _bar_turnover(bars[-1]) / prev_12h_turn if prev_12h_turn > ZERO else Decimal("1")
+    )
+    pk_vol_win = win48[max(0, peak_offset - 1) : min(len(win48), peak_offset + 3)]
+    pk_avg_turn = (
+        sum((_bar_turnover(c) for c in pk_vol_win), ZERO) / Decimal(str(len(pk_vol_win)))
+        if pk_vol_win
+        else ZERO
+    )
+    rec4_avg_turn = sum((_bar_turnover(c) for c in bars[-4:]), ZERO) / Decimal("4")
+    volume_decay_ratio = rec4_avg_turn / pk_avg_turn if pk_avg_turn > ZERO else Decimal("1")
+
+    # Track-2 structural signals: failed 4h lower high & 12h swing-low breakdown
+    h4_recent = max(c.high for c in bars[-4:])
+    lh_vs_peak_pct = (h4_recent / h48 - Decimal("1")) * HUNDRED
+    prior_12h_bars = bars[-(policy.track2_swing_low_lookback_hours + 1) : -1]
+    prior_12h_low = min(c.low for c in prior_12h_bars)
+    broke_12h_low = close_now < prior_12h_low
+
+    has_prior_pump = pre_peak_pump_pct >= policy.min_prior_pump_pct
+    has_high_vol_range = range_48h_pct >= policy.min_range_48h_pct
+
+    base_kwargs: dict[str, Any] = {
+        "symbol": symbol,
+        "peak_price": h48,
+        "hours_since_peak": hours_since_peak,
+        "pre_peak_pump_pct": pre_peak_pump_pct,
+        "range_48h_pct": range_48h_pct,
+        "drawdown_from_peak_pct": drawdown_pct,
+        "pos_in_range_48h": pos_48h,
+        "ret_1h_pct": ret_1h_pct,
+        "ret_4h_pct": ret_4h_pct,
+        "sma_24h": sma_24h,
+        "ema20_1h": ema20_1h,
+        "ema50_1h": ema50_1h,
+        "ema80_1h": ema80_1h,
+        "peak_avwap": peak_avwap,
+        "vwap_24h": vwap_24h,
+        "quote_volume_24h": quote.quote_volume_24h,
+        "breakdown_rvol_12h": breakdown_rvol_12h,
+        "volume_decay_ratio": volume_decay_ratio,
+        "rsi_1h": rsi_1h,
+        "rsi_drop_from_peak_48h": rsi_drop_from_peak_48h,
+        "macd_hist_1h": macd_hist_1h,
+        "macd_1h_falling": macd_1h_falling,
+        "rel_ret_6h_vs_btc": rel_ret_6h_vs_btc,
+    }
+
+    # Evaluate confirmation according to `policy.confirmation_mode`.
+    if policy.confirmation_mode == "htf_failed_retest":
+        ret_24h_pct = (
+            (close_now / bars[-25].close - Decimal("1")) * HUNDRED
+            if len(bars) >= 25 and bars[-25].close > ZERO
+            else ZERO
+        )
+        htf_bearish_stack = close_now < ema20_1h < ema50_1h
+        below_vwap_24h = close_now < vwap_24h
+        has_retest_volatility = range_48h_pct >= policy.retest_min_range_48h_pct
+
+        if htf_bearish_stack and below_vwap_24h and ret_24h_pct < ZERO and has_retest_volatility:
+            if rsi_1h < policy.retest_min_rsi_1h:
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    reason="oversold_awaiting_bounce",
+                    **base_kwargs,
+                )
+            if policy.require_known_market_breadth and market_breadth_24h_pct is None:
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    reason="market_breadth_unavailable",
+                    **base_kwargs,
+                )
+            if (
+                market_breadth_24h_pct is not None
+                and market_breadth_24h_pct > policy.max_market_breadth_24h_pct
+            ):
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    reason="broad_market_rally_guard",
+                    **base_kwargs,
+                )
+
+            rejected_red = bars[-1].close < bars[-1].open and close_now < bars[-2].close
+            if policy.require_ordered_green_ema20_touch:
+                # Causal ordered retest: the SAME prior green candle (t-3..t-1) must touch its
+                # contemporaneous 1H EMA20 before the red rejection bar t.
+                ordered_green_touch = any(
+                    bars[idx].close > bars[idx].open
+                    and bars[idx].high >= ema20_series[idx] * policy.retest_ema20_tolerance
+                    for idx in range(len(bars) - 4, len(bars) - 1)
+                )
+                retest_ok = ordered_green_touch and rejected_red
+                fail_retest_reason = "awaiting_ordered_ema20_retest"
+            else:
+                recent_high_3h = max(c.high for c in bars[-3:])
+                touched_ema20 = recent_high_3h >= ema20_1h * policy.retest_ema20_tolerance
+                had_green_bounce = any(c.close > c.open for c in bars[-4:-1])
+                retest_ok = touched_ema20 and had_green_bounce and rejected_red
+                fail_retest_reason = "awaiting_failed_ema20_retest"
+
+            if not retest_ok:
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    reason=fail_retest_reason,
+                    **base_kwargs,
+                )
+            if policy.require_macd_1h_falling and not macd_1h_falling:
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+                    reason="macd_1h_not_falling",
+                    **base_kwargs,
+                )
+            bracket, err = _build_pbu_bracket(
+                bars=bars, quote=quote, tick_size=tick_size, policy=policy
+            )
+            if bracket is None:
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+                    reason=err or "invalid_execution_bracket",
+                    **base_kwargs,
+                )
+            is_tier_a = (
+                ema80_1h is not None
+                and close_now < ema80_1h
+                and volume_decay_ratio <= policy.tier_a_max_volume_decay
+            )
+            return PbuEvaluation(
+                qualified=True,
+                stage=PbuFunnelStage.CONFIRMED_SHORT,
+                track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+                reason=f"qualified_{PbuTrack.HTF_DOWNTREND_FAILED_RETEST.value}",
+                bracket=bracket,
+                conviction_tier="tier_a" if is_tier_a else "tier_b",
+                **base_kwargs,
+            )
+
+        # Not in Stage-1 bearish HTF stack: classify Early Watch (prior gainers/volatile) vs Unqualified.
+        if not has_retest_volatility and not has_prior_pump:
+            return PbuEvaluation(
+                qualified=False,
+                stage=PbuFunnelStage.UNQUALIFIED,
+                reason="range_48h_below_min_volatility",
+                **base_kwargs,
+            )
+        if has_prior_pump or has_high_vol_range:
+            return PbuEvaluation(
+                qualified=False,
+                stage=PbuFunnelStage.EARLY_WATCH,
+                reason=(
+                    "early_watch_above_htf_trend"
+                    if not htf_bearish_stack
+                    else "early_watch_awaiting_24h_red_and_vwap"
+                ),
+                **base_kwargs,
+            )
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.UNQUALIFIED,
+            reason="htf_trend_not_bearish",
+            **base_kwargs,
+        )
+
+    # Legacy v2/v2.1 3-track mode (retained for A/B replay comparisons).
+    matched_track: PbuTrack | None = None
+    if (
+        has_prior_pump
+        and policy.track1_min_hours_since_peak <= hours_since_peak <= policy.track1_max_hours_since_peak
+        and policy.track1_min_drawdown_pct <= drawdown_pct <= policy.track1_max_drawdown_pct
+        and close_now < ema20_1h
+        and close_now < peak_avwap
+        and ret_4h_pct < ZERO
+        and ret_1h_pct < ZERO
+    ):
+        matched_track = PbuTrack.FAST_BLOWOFF_FAILURE
+    elif (
+        has_prior_pump
+        and hours_since_peak >= policy.track2_min_hours_since_peak
+        and policy.track2_min_drawdown_pct <= drawdown_pct <= policy.track2_max_drawdown_pct
+        and lh_vs_peak_pct <= policy.track2_max_lh_vs_peak_pct
+        and close_now < ema50_1h
+        and broke_12h_low
+    ):
+        matched_track = PbuTrack.FAILED_LH_12H_BREAKDOWN
+    elif (
+        has_high_vol_range
+        and policy.min_drawdown_from_peak_pct <= drawdown_pct <= policy.max_drawdown_from_peak_pct
+        and pos_48h <= policy.max_pos_in_range_48h
+        and close_now < sma_24h
+        and ret_4h_pct < ZERO
+        and ret_1h_pct < ZERO
+    ):
+        matched_track = PbuTrack.PBU_V6_HIGHVOL40
+
+    if matched_track is not None:
+        if policy.require_macd_1h_falling and not macd_1h_falling:
+            return PbuEvaluation(
+                qualified=False,
+                stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                track=matched_track,
+                reason="macd_1h_not_falling",
+                **base_kwargs,
+            )
+        bracket, err = _build_pbu_bracket(
+            bars=bars, quote=quote, tick_size=tick_size, policy=policy
+        )
+        if bracket is None:
+            return PbuEvaluation(
+                qualified=False,
+                stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                track=matched_track,
+                reason=err or "invalid_execution_bracket",
+                **base_kwargs,
+            )
+        return PbuEvaluation(
+            qualified=True,
+            stage=PbuFunnelStage.CONFIRMED_SHORT,
+            track=matched_track,
+            reason=f"qualified_{matched_track.value}",
+            bracket=bracket,
+            **base_kwargs,
+        )
+
+    # Not confirmed: classify Watchlist Funnel stage cleanly so callers see exact progress.
+    if not has_prior_pump and not has_high_vol_range:
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.UNQUALIFIED,
+            reason="range_48h_below_40pct",
+            **base_kwargs,
+        )
+    if drawdown_pct < policy.min_drawdown_from_peak_pct:
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.UNQUALIFIED,
+            reason="overextended_capitulation_floor",
+            **base_kwargs,
+        )
+    if (
+        has_prior_pump
+        and hours_since_peak >= policy.staging_min_hours_since_peak
+        and policy.staging_min_drawdown_pct <= drawdown_pct <= policy.staging_max_drawdown_pct
+        and close_now < ema20_1h
+        and close_now < vwap_24h
+    ):
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.EXHAUSTION_STAGING,
+            reason="staging_below_vwap24_and_ema20",
+            **base_kwargs,
+        )
+    if drawdown_pct > policy.track1_max_drawdown_pct:
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.EARLY_WATCH,
+            reason="drawdown_not_confirmed",
+            **base_kwargs,
+        )
+    if ret_4h_pct >= ZERO or ret_1h_pct >= ZERO:
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.EARLY_WATCH,
+            reason="momentum_not_rolling_over",
+            **base_kwargs,
+        )
+    if pos_48h > policy.max_pos_in_range_48h:
+        return PbuEvaluation(
+            qualified=False,
+            stage=PbuFunnelStage.EARLY_WATCH,
+            reason="awaiting_breakdown_confirmation",
+            **base_kwargs,
+        )
+    return PbuEvaluation(
+        qualified=False,
+        stage=PbuFunnelStage.EARLY_WATCH,
+        reason="above_24h_sma",
+        **base_kwargs,
+    )
+
+
+def create_pbu_episode(
+    *,
+    symbol: str,
+    base_asset: str,
+    evaluation: PbuEvaluation,
+    now: datetime,
+    policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
+    prior_staging_cycles: int = 0,
+) -> PbuWatchEpisode:
+    """Create a fresh shadow PBU watch episode from a qualified multi-track evaluation."""
+    if not evaluation.qualified or evaluation.bracket is None or evaluation.track is None:
+        raise ValueError("cannot create PBU episode from unqualified evaluation")
+    ref_now = now.astimezone(UTC)
+    br = evaluation.bracket
+    below_ema80 = (
+        bool(br.entry_price < evaluation.ema80_1h) if evaluation.ema80_1h is not None else None
+    )
+    return PbuWatchEpisode(
+        episode_id=str(uuid4()),
+        symbol=symbol,
+        base_asset=base_asset,
+        state=PbuWatchState.WATCHING,
+        enrolled_at=ref_now,
+        expires_at=ref_now + timedelta(hours=policy.horizon_hours),
+        updated_at=ref_now,
+        entry_price=br.entry_price,
+        stop_price=br.stop_price,
+        target_price=br.target_price,
+        atr_1h=br.atr_1h,
+        risk_fraction=br.risk_fraction,
+        range_48h_pct=evaluation.range_48h_pct or ZERO,
+        drawdown_from_peak_pct=evaluation.drawdown_from_peak_pct or ZERO,
+        pos_in_range_48h=evaluation.pos_in_range_48h or ZERO,
+        quote_volume_24h=evaluation.quote_volume_24h or ZERO,
+        latest_price=br.entry_price,
+        track=evaluation.track,
+        peak_price=evaluation.peak_price or ZERO,
+        hours_since_peak=evaluation.hours_since_peak or 0,
+        pre_peak_pump_pct=evaluation.pre_peak_pump_pct or ZERO,
+        breakdown_rvol_12h=evaluation.breakdown_rvol_12h,
+        volume_decay_ratio=evaluation.volume_decay_ratio,
+        rsi_1h=evaluation.rsi_1h,
+        rsi_drop_from_peak_48h=evaluation.rsi_drop_from_peak_48h,
+        macd_hist_1h=evaluation.macd_hist_1h,
+        conviction_tier=evaluation.conviction_tier or "tier_b",
+        rel_ret_6h_vs_btc=evaluation.rel_ret_6h_vs_btc,
+        below_ema80=below_ema80,
+        prior_staging_cycles=max(0, int(prior_staging_cycles)),
+        current_return_pct=ZERO,
+        peak_mfe_pct=ZERO,
+        worst_mae_pct=ZERO,
+        evaluation_count=1,
+        policy_version=policy.version,
+    )
+
+
+def _realized_r(
+    *,
+    entry: Decimal,
+    exit_price: Decimal,
+    risk_fraction: Decimal,
+    friction_fraction: Decimal,
+) -> Decimal:
+    if entry <= ZERO or risk_fraction <= ZERO:
+        return ZERO
+    raw_r = (entry - exit_price) / (entry * risk_fraction)
+    fee_r = friction_fraction / risk_fraction
+    return (raw_r - fee_r).quantize(Decimal("0.001"))
+
+
+def advance_pbu_episode(
+    episode: PbuWatchEpisode,
+    *,
+    now: datetime,
+    quote: Quote | None,
+    closed_1h_bars: Sequence[Candle] = (),
+    policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
+) -> PbuWatchEpisode:
+    """Advance an active shadow PBU episode using intervening closed 1H bars and fresh quote.
+
+    Conservative barrier ordering: if a single bar touches both stop and target, STOP wins.
+    The original frozen bracket (entry/stop/target) is never mutated.
+    """
+    if episode.state in TERMINAL_PBU_STATES:
+        return episode
+    ref_now = now.astimezone(UTC)
+    enrolled_utc = episode.enrolled_at.astimezone(UTC)
+    cutoff = min(ref_now, episode.expires_at)
+
+    # First full 1H candle boundary at or after enrollment.
+    if enrolled_utc.minute == 0 and enrolled_utc.second == 0 and enrolled_utc.microsecond == 0:
+        expected_first_open = enrolled_utc
+    else:
+        expected_first_open = enrolled_utc.replace(minute=0, second=0, microsecond=0) + timedelta(
+            hours=1
+        )
+
+    valid_closed = sorted(
+        (
+            c
+            for c in closed_1h_bars
+            if c.closed
+            and c.opened_at.tzinfo is not None
+            and c.closed_at.tzinfo is not None
+            and c.high.is_finite()
+            and c.low.is_finite()
+            and c.close.is_finite()
+            and c.low > ZERO
+            and abs((c.closed_at - c.opened_at).total_seconds() - 3600) <= 2
+        ),
+        key=lambda c: c.closed_at,
+    )
+
+    coverage_complete = episode.coverage_complete
+    coverage_gap_reason = episode.coverage_gap_reason
+
+    # Off-hour enrollment: once the entry-spanning hour has closed (`cutoff >= expected_first_open`),
+    # require that closed bar to be present and unambiguous (1H bars cannot prove whether a stop or
+    # target touch inside the entry-spanning hour occurred before or after entry).
+    if enrolled_utc < expected_first_open and cutoff >= expected_first_open:
+        span_open = expected_first_open - timedelta(hours=1)
+        spanning_bar = next(
+            (
+                bar
+                for bar in valid_closed
+                if abs((bar.opened_at.astimezone(UTC) - span_open).total_seconds()) <= 2
+            ),
+            None,
+        )
+        if spanning_bar is None:
+            coverage_complete = False
+            coverage_gap_reason = coverage_gap_reason or "missing_entry_spanning_1h_bar"
+        elif (
+            spanning_bar.high >= episode.stop_price
+            or spanning_bar.low <= episode.target_price
+        ):
+            coverage_complete = False
+            coverage_gap_reason = coverage_gap_reason or "entry_hour_barrier_ambiguous"
+    else:
+        for bar in valid_closed:
+            b_open = bar.opened_at.astimezone(UTC)
+            b_close = bar.closed_at.astimezone(UTC)
+            if b_open < enrolled_utc < b_close and (
+                bar.high >= episode.stop_price or bar.low <= episode.target_price
+            ):
+                coverage_complete = False
+                coverage_gap_reason = coverage_gap_reason or "entry_hour_barrier_ambiguous"
+                break
+
+    raw_post_bars = [
+        c
+        for c in valid_closed
+        if c.opened_at.astimezone(UTC) >= expected_first_open
+        and c.closed_at.astimezone(UTC) <= cutoff
+    ]
+
+    # Enforce strict contiguity from `expected_first_open` so missing earlier hours never allow a
+    # later bar to silently score a target/stop or mask an intervening barrier touch.
+    post_bars: list[Candle] = []
+    if cutoff >= expected_first_open + timedelta(hours=1) - timedelta(seconds=2):
+        if (
+            not raw_post_bars
+            or abs((raw_post_bars[0].opened_at.astimezone(UTC) - expected_first_open).total_seconds()) > 2
+        ):
+            coverage_complete = False
+            coverage_gap_reason = coverage_gap_reason or "missing_initial_1h_bars"
+        else:
+            post_bars.append(raw_post_bars[0])
+            for prev_bar, cur_bar in zip(raw_post_bars, raw_post_bars[1:], strict=False):
+                gap_s = (
+                    cur_bar.opened_at.astimezone(UTC) - prev_bar.opened_at.astimezone(UTC)
+                ).total_seconds()
+                if abs(gap_s - 3600) > 2:
+                    coverage_complete = False
+                    coverage_gap_reason = coverage_gap_reason or "missing_intervening_1h_bars"
+                    break
+                post_bars.append(cur_bar)
+
+    mfe = episode.peak_mfe_pct
+    mae = episode.worst_mae_pct
+    latest_price = episode.latest_price
+    # Replay +0.75R breakeven shadow telemetry idempotently from bar 0 across `post_bars`, while
+    # preserving any terminal quote-triggered BE exit already locked on an earlier cycle.
+    be_simulated_r: Decimal | None = episode.be_simulated_r
+    be_stop_armed = episode.be_stop_armed if be_simulated_r is not None else False
+    be_stop_px = episode.entry_price * (Decimal("1") - policy.friction_fraction)
+
+    for bar in post_bars:
+        bar_mfe = _short_return_pct(episode.entry_price, bar.low)
+        bar_mae = _short_return_pct(episode.entry_price, bar.high)
+        if bar_mfe > mfe:
+            mfe = bar_mfe
+        if bar_mae < mae:
+            mae = bar_mae
+        latest_price = bar.close
+        if not coverage_complete:
+            # Never certify a terminal barrier hit after an earlier unresolvable coverage gap.
+            continue
+
+        # Strictly causal +0.75R breakeven shadow telemetry (never mutates baseline bracket).
+        if be_simulated_r is None:
+            active_be_stop = be_stop_px if be_stop_armed else episode.stop_price
+            if bar.high >= active_be_stop:
+                be_simulated_r = _realized_r(
+                    entry=episode.entry_price,
+                    exit_price=active_be_stop,
+                    risk_fraction=episode.risk_fraction,
+                    friction_fraction=policy.friction_fraction,
+                )
+            elif bar.low <= episode.target_price:
+                be_simulated_r = _realized_r(
+                    entry=episode.entry_price,
+                    exit_price=episode.target_price,
+                    risk_fraction=episode.risk_fraction,
+                    friction_fraction=policy.friction_fraction,
+                )
+            elif (
+                not be_stop_armed
+                and episode.entry_price > ZERO
+                and episode.risk_fraction > ZERO
+                and (episode.entry_price - bar.low) / (episode.entry_price * episode.risk_fraction)
+                >= policy.be_shadow_trigger_r
+            ):
+                be_stop_armed = True
+
+        bar_ts = bar.closed_at.astimezone(UTC)
+        hit_stop = bar.high >= episode.stop_price
+        hit_target = bar.low <= episode.target_price
+        if hit_stop:
+            ret = _short_return_pct(episode.entry_price, episode.stop_price)
+            res_r = _realized_r(
+                entry=episode.entry_price,
+                exit_price=episode.stop_price,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+            )
+            return replace(
+                episode,
+                state=PbuWatchState.STOP_BREACHED,
+                updated_at=ref_now,
+                latest_price=episode.stop_price,
+                current_return_pct=ret,
+                peak_mfe_pct=mfe,
+                worst_mae_pct=min(mae, ret),
+                resolved_at=bar_ts,
+                resolved_price=episode.stop_price,
+                resolved_return_pct=ret,
+                realized_r=res_r,
+                resolution_reason=(
+                    "stop_and_target_same_bar_conservative_stop"
+                    if hit_target
+                    else "short_stop_breached_bar"
+                ),
+                coverage_complete=coverage_complete,
+                coverage_gap_reason=coverage_gap_reason,
+                be_stop_armed=be_stop_armed,
+                be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                evaluation_count=episode.evaluation_count + 1,
+            )
+        if hit_target:
+            ret = _short_return_pct(episode.entry_price, episode.target_price)
+            res_r = _realized_r(
+                entry=episode.entry_price,
+                exit_price=episode.target_price,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+            )
+            return replace(
+                episode,
+                state=PbuWatchState.TARGET_REACHED,
+                updated_at=ref_now,
+                latest_price=episode.target_price,
+                current_return_pct=ret,
+                peak_mfe_pct=max(mfe, ret),
+                worst_mae_pct=mae,
+                resolved_at=bar_ts,
+                resolved_price=episode.target_price,
+                resolved_return_pct=ret,
+                realized_r=res_r,
+                resolution_reason="short_target_reached_bar",
+                coverage_complete=coverage_complete,
+                coverage_gap_reason=coverage_gap_reason,
+                be_stop_armed=be_stop_armed,
+                be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                evaluation_count=episode.evaluation_count + 1,
+            )
+
+    expires_utc = episode.expires_at.astimezone(UTC)
+    quote_obs_utc = (
+        quote.observed_at.astimezone(UTC)
+        if quote is not None and quote.observed_at.tzinfo is not None
+        else None
+    )
+    # Active quote evidence must be both fresh relative to `ref_now` AND strictly observed within
+    # the episode's own causal interval `[enrolled_at, expires_at]` (never pre-enrollment or post-expiry).
+    fresh_quote_ok = (
+        quote is not None
+        and quote_obs_utc is not None
+        and enrolled_utc <= quote_obs_utc <= expires_utc
+        and quote.is_valid_book
+        and quote.last.is_finite()
+        and quote.last > ZERO
+        and quote.is_fresh_at(
+            ref_now,
+            max_age_seconds=policy.quote_max_age_seconds,
+            max_future_seconds=policy.quote_max_future_seconds,
+        )
+    )
+
+    # Strict final-hour coverage check: every completed hour boundary up to `cutoff` MUST be
+    # covered by contiguous closed 1H bars (no 3,900s missing-final-hour loophole!).
+    last_bar_close = post_bars[-1].closed_at.astimezone(UTC) if post_bars else None
+    latest_closed_boundary = cutoff.replace(minute=0, second=0, microsecond=0)
+    bars_current_to_now = (
+        latest_closed_boundary <= expected_first_open
+        or (
+            last_bar_close is not None
+            and abs((latest_closed_boundary - last_bar_close).total_seconds()) <= 2
+        )
+    )
+
+    if fresh_quote_ok and quote is not None:
+        latest_price = quote.last
+        q_ret = _short_return_pct(episode.entry_price, latest_price)
+        if q_ret > mfe:
+            mfe = q_ret
+        if q_ret < mae:
+            mae = q_ret
+        if ref_now < episode.expires_at and coverage_complete and bars_current_to_now:
+            # Lock quote-observed breakeven shadow exit immediately if already armed by a prior closed bar.
+            if be_simulated_r is None and be_stop_armed and latest_price >= be_stop_px:
+                be_simulated_r = _realized_r(
+                    entry=episode.entry_price,
+                    exit_price=be_stop_px,
+                    risk_fraction=episode.risk_fraction,
+                    friction_fraction=policy.friction_fraction,
+                )
+            if latest_price >= episode.stop_price:
+                res_r = _realized_r(
+                    entry=episode.entry_price,
+                    exit_price=latest_price,
+                    risk_fraction=episode.risk_fraction,
+                    friction_fraction=policy.friction_fraction,
+                )
+                return replace(
+                    episode,
+                    state=PbuWatchState.STOP_BREACHED,
+                    updated_at=ref_now,
+                    latest_price=latest_price,
+                    current_return_pct=q_ret,
+                    peak_mfe_pct=mfe,
+                    worst_mae_pct=mae,
+                    resolved_at=ref_now,
+                    resolved_price=latest_price,
+                    resolved_return_pct=q_ret,
+                    realized_r=res_r,
+                    resolution_reason="short_stop_breached_quote",
+                    coverage_complete=coverage_complete,
+                    coverage_gap_reason=coverage_gap_reason,
+                    be_stop_armed=be_stop_armed,
+                    be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                    evaluation_count=episode.evaluation_count + 1,
+                )
+            if latest_price <= episode.target_price:
+                res_r = _realized_r(
+                    entry=episode.entry_price,
+                    exit_price=latest_price,
+                    risk_fraction=episode.risk_fraction,
+                    friction_fraction=policy.friction_fraction,
+                )
+                return replace(
+                    episode,
+                    state=PbuWatchState.TARGET_REACHED,
+                    updated_at=ref_now,
+                    latest_price=latest_price,
+                    current_return_pct=q_ret,
+                    peak_mfe_pct=mfe,
+                    worst_mae_pct=mae,
+                    resolved_at=ref_now,
+                    resolved_price=latest_price,
+                    resolved_return_pct=q_ret,
+                    realized_r=res_r,
+                    resolution_reason="short_target_reached_quote",
+                    coverage_complete=coverage_complete,
+                    coverage_gap_reason=coverage_gap_reason,
+                    be_stop_armed=be_stop_armed,
+                    be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                    evaluation_count=episode.evaluation_count + 1,
+                )
+
+    if ref_now >= episode.expires_at:
+        has_fresh_bar_endpoint = (
+            last_bar_close is not None
+            and abs((episode.expires_at - last_bar_close).total_seconds()) <= 2
+        )
+        # Expiry quote evidence must be observed inside `[enrolled_at, expires_at]` and fresh
+        # relative to `episode.expires_at` with zero post-expiry future tolerance (`max_future_seconds=0`).
+        expiry_quote_ok = (
+            quote is not None
+            and quote_obs_utc is not None
+            and enrolled_utc <= quote_obs_utc <= expires_utc
+            and quote.is_valid_book
+            and quote.last.is_finite()
+            and quote.last > ZERO
+            and quote.is_fresh_at(
+                expires_utc,
+                max_age_seconds=policy.quote_max_age_seconds,
+                max_future_seconds=0,
+            )
+        )
+        has_endpoint_evidence = has_fresh_bar_endpoint or (expiry_quote_ok and bars_current_to_now)
+        if not coverage_complete or not has_endpoint_evidence or not bars_current_to_now:
+            fail_reason = (
+                coverage_gap_reason
+                or (
+                    "missing_expiry_market_evidence"
+                    if not has_endpoint_evidence
+                    else "incomplete_bar_coverage"
+                )
+            )
+            return replace(
+                episode,
+                state=PbuWatchState.INVALIDATED,
+                updated_at=ref_now,
+                latest_price=latest_price,
+                current_return_pct=_short_return_pct(episode.entry_price, latest_price),
+                peak_mfe_pct=mfe,
+                worst_mae_pct=mae,
+                resolved_at=episode.expires_at,
+                resolved_price=None,
+                resolved_return_pct=None,
+                realized_r=None,
+                resolution_reason=fail_reason,
+                coverage_complete=False,
+                coverage_gap_reason=fail_reason,
+                be_stop_armed=be_stop_armed,
+                be_simulated_r=None,
+                evaluation_count=episode.evaluation_count + 1,
+            )
+        exit_px = (
+            post_bars[-1].close
+            if has_fresh_bar_endpoint
+            else (quote.last if expiry_quote_ok and quote else latest_price)
+        )
+        ret = _short_return_pct(episode.entry_price, exit_px)
+        res_r = _realized_r(
+            entry=episode.entry_price,
+            exit_price=exit_px,
+            risk_fraction=episode.risk_fraction,
+            friction_fraction=policy.friction_fraction,
+        )
+        if be_simulated_r is None and be_stop_armed and exit_px >= be_stop_px:
+            be_simulated_r = _realized_r(
+                entry=episode.entry_price,
+                exit_price=be_stop_px,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+            )
+        return replace(
+            episode,
+            state=PbuWatchState.EXPIRED_24H,
+            updated_at=ref_now,
+            latest_price=exit_px,
+            current_return_pct=ret,
+            peak_mfe_pct=max(mfe, ret),
+            worst_mae_pct=min(mae, ret),
+            resolved_at=episode.expires_at,
+            resolved_price=exit_px,
+            resolved_return_pct=ret,
+            realized_r=res_r,
+            resolution_reason="horizon_24h_time_exit",
+            coverage_complete=True,
+            coverage_gap_reason=None,
+            be_stop_armed=be_stop_armed,
+            be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+            evaluation_count=episode.evaluation_count + 1,
+        )
+
+    cur_ret = _short_return_pct(episode.entry_price, latest_price)
+    return replace(
+        episode,
+        updated_at=ref_now,
+        latest_price=latest_price,
+        current_return_pct=cur_ret,
+        peak_mfe_pct=mfe,
+        worst_mae_pct=mae,
+        coverage_complete=coverage_complete,
+        coverage_gap_reason=coverage_gap_reason,
+        be_stop_armed=be_stop_armed,
+        be_simulated_r=be_simulated_r,
+        evaluation_count=episode.evaluation_count + 1,
+    )
+
+
+def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
+    active = [e for e in episodes if e.state is PbuWatchState.WATCHING]
+    resolved = [e for e in episodes if e.state in TERMINAL_PBU_STATES]
+    targets = sum(1 for e in resolved if e.state is PbuWatchState.TARGET_REACHED)
+    stops = sum(1 for e in resolved if e.state is PbuWatchState.STOP_BREACHED)
+    expired = sum(1 for e in resolved if e.state is PbuWatchState.EXPIRED_24H)
+    invalidated = sum(1 for e in resolved if e.state is PbuWatchState.INVALIDATED)
+    measured = [e for e in resolved if e.resolved_return_pct is not None and e.realized_r is not None]
+    # Net win rate: strictly positive realized R after policy friction (never gross-only).
+    positive = sum(1 for e in measured if (e.realized_r or ZERO) > ZERO)
+    pos_r = sum((e.realized_r or ZERO for e in measured if (e.realized_r or ZERO) > ZERO), ZERO)
+    neg_r = abs(sum((e.realized_r or ZERO for e in measured if (e.realized_r or ZERO) < ZERO), ZERO))
+    profit_factor = round(float(pos_r / neg_r), 3) if neg_r > ZERO else None
+    mean_ret = (
+        round(float(sum((e.resolved_return_pct or ZERO for e in measured), ZERO) / len(measured)), 2)
+        if measured
+        else None
+    )
+    mean_r = (
+        round(float(sum((e.realized_r or ZERO for e in measured), ZERO) / len(measured)), 3)
+        if measured
+        else None
+    )
+    sum_r = (
+        round(float(sum((e.realized_r or ZERO for e in measured), ZERO)), 3)
+        if measured
+        else 0.0
+    )
+    return {
+        "total_episodes": len(episodes),
+        "active_count": len(active),
+        "resolved_count": len(resolved),
+        "measured_count": len(measured),
+        "target_reached": targets,
+        "stop_breached": stops,
+        "expired_24h": expired,
+        "invalidated": invalidated,
+        "positive_resolved": positive,
+        "positive_rate_pct": round(positive / len(measured) * 100.0, 1) if measured else None,
+        "mean_resolved_return_pct": mean_ret,
+        "mean_realized_r": mean_r,
+        "cumulative_realized_r": sum_r,
+        "profit_factor": profit_factor,
+    }
+
+
+def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
+    """Compute overall, per-track, and per-conviction-tier shadow performance summary."""
+    by_track = {
+        track.value: _summarize_subset([e for e in episodes if e.track is track])
+        for track in PbuTrack
+    }
+    by_tier = {
+        tier: _summarize_subset([e for e in episodes if e.conviction_tier == tier])
+        for tier in ("tier_a", "tier_b")
+    }
+    return {
+        "validation_status": "shadow_research_only",
+        "live_radar_unaffected": True,
+        **_summarize_subset(episodes),
+        "by_track": by_track,
+        "by_tier": by_tier,
+    }

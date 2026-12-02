@@ -6,6 +6,10 @@ from decimal import Decimal
 from typing import Any
 
 from algotrader.domain.bearish_continuation import POLICY_VERSION as CONTINUATION_POLICY_VERSION
+from algotrader.domain.coil_graduation import (
+    MIN_GRADUATION_NET_RR_T2,
+    has_verified_coil_graduation,
+)
 from algotrader.domain.crypto_screener_models import CryptoOpportunity, SetupLabel
 from algotrader.domain.early_recovery import (
     EARLY_RECOVERY_SCREENING_POLICY_VERSION,
@@ -38,12 +42,22 @@ def screening_policy_version_for(settings: Any = None) -> str:
         if settings is not None and getattr(settings, "coil_trigger_15m_futures_hold_enabled", False) is True
         else ""
     )
+    shelf_stop_suffix = (
+        "-shelf-stop"
+        if settings is not None and getattr(settings, "coil_trigger_15m_shelf_stop_enabled", False) is True
+        else ""
+    )
+    recovery_grad_suffix = (
+        "-recovery-grad"
+        if settings is not None and getattr(settings, "coil_trigger_15m_recovery_graduation_enabled", False) is True
+        else ""
+    )
     if settings is not None and getattr(settings, "family_activation_enabled", False) is True:
-        return "alfa-v3.10-family-activation-3" + local_base_suffix + ("-monitor2" if getattr(settings,"emerging_monitoring_enabled",False) else "") + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix
+        return "alfa-v3.10-family-activation-3" + local_base_suffix + ("-monitor2" if getattr(settings,"emerging_monitoring_enabled",False) else "") + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix + shelf_stop_suffix + recovery_grad_suffix
     if settings is not None and getattr(settings, "emerging_monitoring_enabled", False) is True:
-        return "alfa-v3.9-bounded-emerging-requalification-2" + local_base_suffix + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix
+        return "alfa-v3.9-bounded-emerging-requalification-2" + local_base_suffix + ("-spot-coil" if getattr(settings,"coil_trigger_15m_enabled",False) else "") + futures_hold_suffix + shelf_stop_suffix + recovery_grad_suffix
     if settings is not None and getattr(settings, "coil_trigger_15m_futures_hold_enabled", False) is True:
-        return "alfa-v3.8.1-futures-hold-coil-1" + local_base_suffix
+        return "alfa-v3.8.1-futures-hold-coil-1" + local_base_suffix + shelf_stop_suffix + recovery_grad_suffix
     if settings is not None and getattr(settings, "coil_trigger_15m_enabled", False) is True:
         return "alfa-v3.8.1-spot-confirmed-coil-1" + local_base_suffix
     if settings is not None and getattr(settings, "kinetic_ignition_v33_enabled", False) is True:
@@ -229,8 +243,14 @@ def publication_rejection_reasons(
             )
             if not high_oi_override and not emerging_override:
                 reasons.append("checklist_consensus_below_5_of_5")
-    minimum_rr = Decimal("1.50") if opportunity.direction is Direction.SHORT else Decimal("2.00")
-    if opportunity.risk_reward_ratio < minimum_rr:
+    if opportunity.direction is Direction.SHORT:
+        if opportunity.risk_reward_ratio < Decimal("1.50"):
+            reasons.append("reward_risk_floor")
+    elif has_verified_coil_graduation(opportunity):
+        grad_ev = opportunity.coil_graduation_evidence
+        if grad_ev is None or grad_ev.net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
+            reasons.append("reward_risk_floor")
+    elif opportunity.risk_reward_ratio < Decimal("2.00"):
         reasons.append("reward_risk_floor")
     if opportunity.expected_value_r < Decimal("0.20"):
         reasons.append("model_ev_floor")

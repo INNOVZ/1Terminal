@@ -1013,3 +1013,74 @@ def same_radar_episode(previous: Mapping[str, Any], fresh: Mapping[str, Any]) ->
         ):
             return False
     return all(previous.get(k) == fresh.get(k) for k in ("symbol", "direction", "setup_label"))
+
+
+def should_preserve_in_profit_same_direction_thesis(
+    retained: Mapping[str, Any],
+    fresh: Mapping[str, Any],
+    *,
+    min_profit_pct: Decimal = Decimal("2.0"),
+    allowed_directions: tuple[str, ...] = ("short",),
+) -> bool:
+    """Protect an active 5/5 same-direction retained setup already working cleanly in profit.
+
+    Scoped to `short` by default to keep long/buy radar publication untouched, and strictly
+    requires verified `radar_signal` provenance so legacy cache cards without a publication
+    baseline are never preserved over a fresh qualified setup.
+    """
+    ret_sym = str(retained.get("symbol", "")).upper().strip()
+    fresh_sym = str(fresh.get("symbol", "")).upper().strip()
+    ret_dir = str(retained.get("direction", "")).lower().strip()
+    fresh_dir = str(fresh.get("direction", "")).lower().strip()
+    allowed = {d.lower().strip() for d in allowed_directions}
+    if (
+        not ret_sym
+        or ret_sym != fresh_sym
+        or ret_dir not in ("long", "short")
+        or ret_dir != fresh_dir
+        or ret_dir not in allowed
+    ):
+        return False
+
+    if retained.get("radar_data_status") == "unavailable":
+        return False
+    gates_passed = retained.get("gates_passed")
+    gates_total = retained.get("gates_total")
+    failed_gates = retained.get("failed_gates") or ()
+    if gates_passed != 5 or gates_total != 5 or len(failed_gates) > 0:
+        return False
+
+    checklist = retained.get("checklist")
+    if isinstance(checklist, Sequence) and not isinstance(checklist, (str, bytes)):
+        if len(checklist) != 5 or not all(
+            isinstance(item, Mapping)
+            and item.get("passed") is True
+            and item.get("status", "passed") == "passed"
+            for item in checklist
+        ):
+            return False
+
+    radar_sig = retained.get("radar_signal")
+    if not isinstance(radar_sig, Mapping) or not str(radar_sig.get("episode_id") or "").strip():
+        return False
+    anchor_px = _to_dec(radar_sig.get("price")) or _to_dec(radar_sig.get("signal_price"))
+    current_px = _to_dec(fresh.get("current_price")) or _to_dec(retained.get("current_price"))
+    stop_px = _to_dec(retained.get("suggested_stop"))
+    t1_px = _to_dec(retained.get("target_1"))
+    if anchor_px is None or anchor_px <= Decimal("0") or current_px is None or current_px <= Decimal("0"):
+        return False
+
+    if ret_dir == "short":
+        if stop_px is not None and current_px >= stop_px:
+            return False
+        if t1_px is not None and current_px <= t1_px:
+            return False
+        pnl_pct = (anchor_px - current_px) / anchor_px * Decimal("100")
+    else:
+        if stop_px is not None and current_px <= stop_px:
+            return False
+        if t1_px is not None and current_px >= t1_px:
+            return False
+        pnl_pct = (current_px - anchor_px) / anchor_px * Decimal("100")
+
+    return pnl_pct >= min_profit_pct

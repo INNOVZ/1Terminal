@@ -1,0 +1,2075 @@
+"""Unit, integration, ASGI, and performance tests for Shadow PBU Watch and lifecycle hygiene fixes."""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from algotrader.api import portal
+from algotrader.api.portal_app import create_app
+from algotrader.application.auto_watchlist_service import AutoWatchlistService
+from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
+from algotrader.config import Settings
+from algotrader.domain.auto_watchlist import (
+    AutoWatchEpisode,
+    AutoWatchStatus,
+    RadarPresence,
+    classify_radar_eviction,
+    evaluate_auto_watch_episode,
+)
+from algotrader.domain.models import (
+    AssetClass,
+    Candle,
+    Instrument,
+    InstrumentId,
+    MarketKind,
+    Quote,
+    Venue,
+)
+from algotrader.domain.post_blowoff_unwind_watch import (
+    PbuFunnelStage,
+    PbuTrack,
+    PbuWatchPolicy,
+    PbuWatchState,
+    advance_pbu_episode,
+    create_pbu_episode,
+    evaluate_pbu_candidate,
+    select_pbu_stage0_instruments,
+)
+from algotrader.domain.radar_lifecycle import should_preserve_in_profit_same_direction_thesis
+from algotrader.domain.top_gainer_short_watch import TopGainerWatchEpisode, TopGainerWatchState
+from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
+from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
+
+D = Decimal
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+def _inst(symbol: str, base: str | None = None, quote: str = "USDT", tick: str = "0.0001") -> Instrument:
+    base_asset = base or symbol.removesuffix(quote)
+    return Instrument(
+        id=InstrumentId(Venue.BINANCE_USDM, symbol),
+        base_asset=base_asset,
+        quote_asset=quote,
+        asset_class=AssetClass.CRYPTO,
+        market_kind=MarketKind.FUTURES,
+        trading=True,
+        price_tick=D(tick),
+        quantity_step=D("1"),
+        min_quantity=D("1"),
+        min_notional=D("5"),
+    )
+
+
+def _quote(
+    symbol: str,
+    last: str,
+    *,
+    now: datetime = T0,
+    vol_24h: str = "35000000",
+    chg_24h: str = "-18.5",
+    spread_bps: str = "5",
+) -> Quote:
+    px = D(last)
+    half = px * D(spread_bps) / D("20000")
+    return Quote(
+        instrument_id=InstrumentId(Venue.BINANCE_USDM, symbol),
+        bid=px - half,
+        ask=px + half,
+        last=px,
+        quote_volume_24h=D(vol_24h),
+        price_change_pct_24h=D(chg_24h),
+        observed_at=now,
+    )
+
+
+def _blowoff_unwind_candles(
+    now: datetime,
+    *,
+    peak: float = 1.60,
+    low_base: float = 1.00,
+    final_close: float = 1.12,
+    ret4_positive: bool = False,
+    bars_count: int = 56,
+) -> list[Candle]:
+    """Generate contiguous closed 1H candles ending at `now` with a v3 HTF downtrend + failed EMA20 retest.
+
+    Structure (when `ret4_positive=False`):
+      - Early elevated distribution plateau peaking at `peak` (establishes high 1H EMA50 & 24h VWAP)
+      - Controlled stair-step unwind into a bearish stack (`EMA20 < EMA50`, `RSI(14) ~ 38-48`, `ret_24h < 0`)
+      - Dead-cat green bounce in the prior 2 bars tagging `1H EMA20`
+      - Final closed bar rejects red (`close < open`, `close < prev_close`, `< EMA20`, `< 24h VWAP`)
+    """
+    candles: list[Candle] = []
+    start = now - timedelta(hours=bars_count)
+    peak_idx = bars_count - 26  # peaked 25h ago -> inside 48h window, 24h ago close is still elevated
+    for i in range(bars_count):
+        opened = start + timedelta(hours=i)
+        closed = opened + timedelta(hours=1) - timedelta(milliseconds=1)
+        if i < peak_idx:
+            # Elevated base building toward peak so EMA50 stays well above final_close
+            frac = i / max(1, peak_idx)
+            mid = (low_base + peak) * 0.52 + (peak * 0.94 - (low_base + peak) * 0.52) * frac
+            o, c = mid * 0.992, mid * 1.008
+            h, lo = max(o, c) * 1.01, min(o, c) * 0.99
+        elif i == peak_idx:
+            o, c, h, lo = peak * 0.95, peak * 0.97, peak, peak * 0.94
+        elif i < bars_count - 14:
+            # Initial unwind from peak down toward lower shelf
+            steps = max(1, (bars_count - 14) - peak_idx)
+            frac = (i - peak_idx) / steps
+            base_px = peak * 0.93 + (final_close * 1.03 - peak * 0.93) * frac
+            o, c = base_px * 1.01, base_px * 0.992
+            h, lo = max(o, c) * 1.01, min(o, c) * 0.99
+        elif i < bars_count - 4:
+            # Choppy sideways distribution below EMA50 (keeps 1H RSI in 38-48 band, not oversold!)
+            wobble = 1.02 if i % 2 == 0 else 0.99
+            base_px = final_close * 1.01 * wobble
+            if i % 2 == 0:
+                o, c = base_px * 0.985, base_px * 1.012
+            else:
+                o, c = base_px * 1.010, base_px * 0.990
+            h, lo = max(o, c) * 1.01, min(o, c) * 0.99
+        elif i == bars_count - 4:
+            # Pullback base before dead-cat bounce
+            o, c = final_close * 1.01, final_close * 1.00
+            h, lo = o * 1.008, c * 0.992
+        elif i == bars_count - 3:
+            # Green bounce bar #1
+            o, c = final_close * 1.00, final_close * 1.035
+            h, lo = c * 1.012, o * 0.995
+        elif i == bars_count - 2:
+            # Green bounce bar #2 tagging 1H EMA20 resistance (high reaches ~1.12 * final_close)
+            o, c = final_close * 1.035, final_close * 1.06
+            h, lo = final_close * 1.14, o * 0.995
+        else:
+            # Final bar: clean red rejection back below EMA20 & 24h VWAP (or continuing green if ret4_positive)
+            if ret4_positive:
+                o, c = final_close * 0.985, final_close
+                h, lo = c * 1.01, o * 0.995
+            else:
+                o, c = final_close * 1.055, final_close
+                h, lo = final_close * 1.09, final_close * 0.992
+        if i == 10:
+            lo = min(lo, low_base)
+        candles.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=D(f"{o:.6f}"),
+                high=D(f"{h:.6f}"),
+                low=D(f"{lo:.6f}"),
+                close=D(f"{c:.6f}"),
+                volume=D("500000"),
+                closed=True,
+            )
+        )
+    return candles
+
+
+# ---------------------------------------------------------------------------
+# 1. Domain Unit Tests: Shadow Short Watchlist -> Confirmed Short (`v3` & `v2`)
+# ---------------------------------------------------------------------------
+
+
+def test_pbu_candidate_qualifies_and_builds_tick_normalized_wide_atr_bracket() -> None:
+    candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    q = _quote("BLURUSDT", "1.1200", now=T0, vol_24h="45000000")
+    ev = evaluate_pbu_candidate(
+        "BLURUSDT",
+        candles,
+        now=T0,
+        quote=q,
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+        btc_ret_6h_pct=D("1.0"),
+    )
+
+    assert ev.qualified is True
+    assert ev.stage is PbuFunnelStage.CONFIRMED_SHORT
+    assert ev.track is PbuTrack.HTF_DOWNTREND_FAILED_RETEST
+    assert ev.conviction_tier in ("tier_a", "tier_b")
+    assert ev.rel_ret_6h_vs_btc is not None
+    assert ev.bracket is not None
+    assert ev.range_48h_pct is not None and ev.range_48h_pct >= D("20.0")
+    assert ev.rsi_1h is not None and ev.rsi_1h >= D("30.0")
+    assert ev.ema20_1h is not None and ev.ema50_1h is not None and ev.ema20_1h < ev.ema50_1h
+    assert ev.bracket.target_price < ev.bracket.entry_price < ev.bracket.stop_price
+    # Risk clamped between 4% and 15% (+ tick rounding tolerance)
+    assert D("0.04") <= ev.bracket.risk_fraction <= D("0.151")
+
+
+def _custom_series_candles(now: datetime, closes_oh: Sequence[tuple[float, float, float, float]]) -> list[Candle]:
+    start = now - timedelta(hours=len(closes_oh))
+    out: list[Candle] = []
+    for i, (o, h, lo, c) in enumerate(closes_oh):
+        opened = start + timedelta(hours=i)
+        closed = opened + timedelta(hours=1) - timedelta(milliseconds=1)
+        out.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=D(f"{o:.6f}"),
+                high=D(f"{h:.6f}"),
+                low=D(f"{lo:.6f}"),
+                close=D(f"{c:.6f}"),
+                volume=D("500000"),
+                quote_volume=D(f"{c * 500000:.2f}"),
+                closed=True,
+            )
+        )
+    return out
+
+
+def test_pbu_track1_fast_blowoff_failure_and_track2_failed_lh_12h_breakdown_and_staging() -> None:
+    legacy_policy = PbuWatchPolicy(
+        confirmation_mode="legacy_pbu_3track",
+        require_macd_1h_falling=True,
+    )
+    # 1. Track 1 — Fast Blow-Off Failure: pumped 1.00 -> 1.80, peaked 4h ago, snapped -18% below EMA20 & Peak-AVWAP
+    seq_t1: list[tuple[float, float, float, float]] = []
+    for i in range(60):
+        if i < 45:
+            seq_t1.append((1.00, 1.02, 0.99, 1.01))
+        elif i < 55:
+            px = 1.01 + (i - 44) * 0.075
+            seq_t1.append((px - 0.03, px + 0.02, px - 0.04, px))
+        elif i == 55:
+            # Peak 4h ago (idx 55 of 60 -> hours_since_peak = 4)
+            seq_t1.append((1.72, 1.80, 1.70, 1.74))
+        elif i == 56:
+            seq_t1.append((1.74, 1.75, 1.62, 1.64))
+        elif i == 57:
+            seq_t1.append((1.64, 1.65, 1.54, 1.56))
+        elif i == 58:
+            seq_t1.append((1.56, 1.57, 1.48, 1.50))
+        else:
+            seq_t1.append((1.50, 1.51, 1.38, 1.40))  # -22.2% off 1.80 peak, < EMA20 & Peak-AVWAP
+    c_t1 = _custom_series_candles(T0, seq_t1)
+    ev1 = evaluate_pbu_candidate(
+        "FASTUSDT",
+        c_t1,
+        now=T0,
+        quote=_quote("FASTUSDT", "1.4000", chg_24h="38.0"),
+        tick_size=D("0.0001"),
+        policy=legacy_policy,
+    )
+    assert ev1.qualified is True
+    assert ev1.track is PbuTrack.FAST_BLOWOFF_FAILURE
+    assert ev1.stage is PbuFunnelStage.CONFIRMED_SHORT
+    assert ev1.hours_since_peak == 4
+
+    # Under default v3 Watchlist->Retest policy, FASTUSDT (still above EMA50) stays in EARLY_WATCH!
+    ev1_v3 = evaluate_pbu_candidate(
+        "FASTUSDT",
+        c_t1,
+        now=T0,
+        quote=_quote("FASTUSDT", "1.4000", chg_24h="38.0"),
+        tick_size=D("0.0001"),
+    )
+    assert ev1_v3.qualified is False
+    assert ev1_v3.stage is PbuFunnelStage.EARLY_WATCH
+    assert ev1_v3.reason == "early_watch_above_htf_trend"
+
+    # 2. Track 2 — Failed Lower-High + 12h Swing-Low Breakdown (>=8h off peak, < 1H EMA50)
+    seq_t2: list[tuple[float, float, float, float]] = []
+    for i in range(64):
+        if i < 36:
+            seq_t2.append((1.00, 1.02, 0.99, 1.01))
+        elif i < 46:
+            px = 1.02 + (i - 35) * 0.06
+            seq_t2.append((px - 0.02, px + 0.02, px - 0.03, px))
+        elif i == 46:
+            # Peak 17h ago (idx 46 of 64 -> hours_since_peak = 17)
+            seq_t2.append((1.60, 1.70, 1.58, 1.62))
+        elif i < 59:
+            # Pullback & consolidation holding support at 1.24
+            seq_t2.append((1.30, 1.36, 1.24, 1.28))
+        elif i < 63:
+            # Lower-high bounce peaking at 1.38 (-18.8% below 1.70 peak) then rolling
+            seq_t2.append((1.34, 1.38, 1.26, 1.28))
+        else:
+            # Breaks below 12h swing low (1.24) and below 1H EMA50 (~1.23) -> 1.15 (-32.4% off peak)
+            seq_t2.append((1.25, 1.26, 1.14, 1.15))
+    c_t2 = _custom_series_candles(T0, seq_t2)
+    ev2 = evaluate_pbu_candidate(
+        "LHBRKUSDT",
+        c_t2,
+        now=T0,
+        quote=_quote("LHBRKUSDT", "1.1500", chg_24h="-18.0"),
+        tick_size=D("0.0001"),
+        policy=legacy_policy,
+    )
+    assert ev2.qualified is True
+    assert ev2.track is PbuTrack.FAILED_LH_12H_BREAKDOWN
+    assert ev2.stage is PbuFunnelStage.CONFIRMED_SHORT
+    assert ev2.hours_since_peak == 17
+
+    # 3. Stage 1 — EXHAUSTION_STAGING (Watchlist only: >=4h off peak, -13% dd, < EMA20 & 24h VWAP, bouncing slightly so not confirmed)
+    seq_stg: list[tuple[float, float, float, float]] = []
+    for i in range(60):
+        if i < 25:
+            seq_stg.append((1.00, 1.02, 0.99, 1.01))
+        elif i < 36:
+            px = 1.02 + (i - 24) * 0.055
+            seq_stg.append((px - 0.02, px + 0.02, px - 0.03, px))
+        elif i < 50:
+            # Elevated distribution plateau inside 24h window so 24h VWAP ~ 1.56
+            seq_stg.append((1.58, 1.64, 1.54, 1.60))
+        elif i == 50:
+            seq_stg.append((1.62, 1.70, 1.60, 1.64))  # peak 9h ago
+        elif i < 58:
+            seq_stg.append((1.54, 1.56, 1.46, 1.49))
+        elif i == 58:
+            seq_stg.append((1.48, 1.49, 1.44, 1.45))
+        else:
+            # Mild green tick at 1.47 (-13.5% dd, < 24h VWAP & EMA20, still above 12h low 1.44 -> staging only!)
+            seq_stg.append((1.45, 1.48, 1.44, 1.47))
+    c_stg = _custom_series_candles(T0, seq_stg)
+    ev_stg = evaluate_pbu_candidate(
+        "STAGEUSDT",
+        c_stg,
+        now=T0,
+        quote=_quote("STAGEUSDT", "1.4700", chg_24h="22.0"),
+        tick_size=D("0.0001"),
+        policy=legacy_policy,
+    )
+    assert ev_stg.qualified is False
+    assert ev_stg.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_stg.reason == "staging_below_vwap24_and_ema20"
+    assert ev_stg.breakdown_rvol_12h is not None and ev_stg.volume_decay_ratio is not None
+    assert ev_stg.rsi_1h is not None and ev_stg.rsi_drop_from_peak_48h is not None
+
+
+def test_pbu_macd_1h_falling_gate_and_telemetry_persistence(tmp_path: Path) -> None:
+    # Construct a sequence that matches PBU structurally on the final bar, EXCEPT 1H MACD histogram
+    # is rebounding/rising (sharp dump earlier, flattening/slowing deceleration at the end).
+    seq: list[tuple[float, float, float, float]] = []
+    for i in range(60):
+        if i < 30:
+            seq.append((1.00, 1.02, 0.99, 1.01))
+        elif i < 42:
+            px = 1.02 + (i - 29) * 0.06
+            seq.append((px - 0.02, px + 0.02, px - 0.03, px))
+        elif i == 42:
+            seq.append((1.72, 1.80, 1.70, 1.74))  # peak 17h ago
+        elif i < 50:
+            # Steep dump -> deeply negative MACD histogram
+            px = 1.70 - (i - 42) * 0.075
+            seq.append((px + 0.02, px + 0.03, px - 0.02, px))
+        elif i < 55:
+            # Flat pause -> MACD histogram rises toward zero
+            seq.append((1.14, 1.16, 1.12, 1.14))
+        else:
+            # Gentle tiny drift downward (ret4 < 0, ret1 < 0) while MACD hist is still rising!
+            px = 1.135 - (i - 54) * 0.002
+            seq.append((px + 0.002, px + 0.004, px - 0.002, px))
+
+    c_rising_macd = _custom_series_candles(T0, seq)
+    q = _quote("MACDUSDT", f"{seq[-1][3]:.4f}", now=T0, vol_24h="45000000", chg_24h="-22.0")
+
+    # With optional require_macd_1h_falling=True in legacy_pbu_3track -> held in EXHAUSTION_STAGING
+    ev_blocked = evaluate_pbu_candidate(
+        "MACDUSDT",
+        c_rising_macd,
+        now=T0,
+        quote=q,
+        tick_size=D("0.0001"),
+        policy=PbuWatchPolicy(confirmation_mode="legacy_pbu_3track", require_macd_1h_falling=True),
+    )
+    assert ev_blocked.macd_1h_falling is False
+    assert ev_blocked.qualified is False
+    assert ev_blocked.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_blocked.reason == "macd_1h_not_falling"
+
+    # With require_macd_1h_falling=False -> same bar qualifies and populates all 5 telemetry fields
+    ev_open = evaluate_pbu_candidate(
+        "MACDUSDT",
+        c_rising_macd,
+        now=T0,
+        quote=q,
+        tick_size=D("0.0001"),
+        policy=PbuWatchPolicy(confirmation_mode="legacy_pbu_3track", require_macd_1h_falling=False),
+    )
+    assert ev_open.qualified is True
+    ep = create_pbu_episode(
+        symbol="MACDUSDT",
+        base_asset="MACD",
+        evaluation=ev_open,
+        now=T0,
+        policy=PbuWatchPolicy(confirmation_mode="legacy_pbu_3track", require_macd_1h_falling=False),
+    )
+    store = PostBlowoffUnwindWatchStore(tmp_path / "telemetry.sqlite3")
+    store.save_cycle({"cycle_id": "c-tel", "evaluated_at": T0.isoformat(), "status": "ok"}, [ep])
+    reloaded = store.active_episodes()[0]
+    assert reloaded.breakdown_rvol_12h == ep.breakdown_rvol_12h
+    assert reloaded.volume_decay_ratio == ep.volume_decay_ratio
+    assert reloaded.rsi_1h == ep.rsi_1h
+    assert reloaded.rsi_drop_from_peak_48h == ep.rsi_drop_from_peak_48h
+    assert reloaded.macd_hist_1h == ep.macd_hist_1h
+    d_out = reloaded.as_dict()
+    for key in ("breakdown_rvol_12h", "volume_decay_ratio", "rsi_1h", "rsi_drop_from_peak_48h", "macd_hist_1h"):
+        assert d_out[key] is not None
+
+    # Verify backward-compatible deserialization of a legacy v2 SQLite row lacking the 5 telemetry keys
+    import contextlib
+    import json
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(tmp_path / "telemetry.sqlite3")) as conn:
+        row = conn.execute(
+            "SELECT payload FROM pbu_shadow_episodes WHERE episode_id = ?", (ep.episode_id,)
+        ).fetchone()
+        assert row is not None
+        legacy_payload = json.loads(row[0])
+        for key in ("breakdown_rvol_12h", "volume_decay_ratio", "rsi_1h", "rsi_drop_from_peak_48h", "macd_hist_1h"):
+            legacy_payload.pop(key, None)
+        conn.execute(
+            "UPDATE pbu_shadow_episodes SET payload = ? WHERE episode_id = ?",
+            (json.dumps(legacy_payload), ep.episode_id),
+        )
+        conn.commit()
+    legacy_reloaded = store.active_episodes()[0]
+    assert legacy_reloaded.episode_id == ep.episode_id
+    assert legacy_reloaded.breakdown_rvol_12h is None
+    assert legacy_reloaded.volume_decay_ratio is None
+    assert legacy_reloaded.rsi_1h is None
+    assert legacy_reloaded.rsi_drop_from_peak_48h is None
+    assert legacy_reloaded.macd_hist_1h is None
+
+
+def test_pbu_rejects_quiet_range_illiquid_and_non_rolling_setups() -> None:
+    # Quiet 48h range (< 20% under v3)
+    quiet = _blowoff_unwind_candles(T0, peak=1.10, low_base=1.00, final_close=1.03)
+    ev_quiet = evaluate_pbu_candidate(
+        "QUIETUSDT", quiet, now=T0, quote=_quote("QUIETUSDT", "1.03"), tick_size=D("0.0001")
+    )
+    assert not ev_quiet.qualified
+    assert ev_quiet.reason == "range_48h_below_min_volatility"
+
+    # Illiquid (< $20M 24h volume)
+    vol_bars = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    ev_thin = evaluate_pbu_candidate(
+        "THINUSDT",
+        vol_bars,
+        now=T0,
+        quote=_quote("THINUSDT", "1.12", vol_24h="8000000"),
+        tick_size=D("0.0001"),
+    )
+    assert not ev_thin.qualified
+    assert ev_thin.reason == "quote_unavailable_or_illiquid"
+
+    # Unknown market breadth fails closed to EXHAUSTION_STAGING (never silently bypasses guard)
+    ev_unk_breadth = evaluate_pbu_candidate(
+        "BLURUSDT",
+        vol_bars,
+        now=T0,
+        quote=_quote("BLURUSDT", "1.12"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=None,
+    )
+    assert not ev_unk_breadth.qualified
+    assert ev_unk_breadth.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_unk_breadth.reason == "market_breadth_unavailable"
+
+    # Non-rejecting green close stays in EXHAUSTION_STAGING awaiting ordered EMA20 retest
+    bouncing = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12, ret4_positive=True)
+    ev_bounce = evaluate_pbu_candidate(
+        "BOUNCEUSDT",
+        bouncing,
+        now=T0,
+        quote=_quote("BOUNCEUSDT", "1.12"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+    )
+    assert not ev_bounce.qualified
+    assert ev_bounce.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_bounce.reason == "awaiting_ordered_ema20_retest"
+
+    # Unordered retest probe: prior green bar stays below 0.99*EMA20 while final red bar wicks above EMA20 -> rejected!
+    unordered_bars = list(vol_bars)
+    # Lower the highs of the two prior green bounce bars (t-2, t-1) well below EMA20,
+    # while pushing the final red bar's wick high above EMA20.
+    from dataclasses import replace as dc_rep
+
+    unordered_bars[-3] = dc_rep(
+        unordered_bars[-3],
+        open=D("1.0800"),
+        high=D("1.1100"),
+        low=D("1.0750"),
+        close=D("1.1050"),
+    )
+    unordered_bars[-2] = dc_rep(
+        unordered_bars[-2],
+        open=D("1.1050"),
+        high=D("1.1250"),
+        low=D("1.1000"),
+        close=D("1.1220"),
+    )
+    unordered_bars[-1] = dc_rep(
+        unordered_bars[-1],
+        open=D("1.1220"),
+        high=D("1.3000"),
+        low=D("1.1050"),
+        close=D("1.1100"),
+    )
+    ev_unordered = evaluate_pbu_candidate(
+        "UNORDUSDT",
+        unordered_bars,
+        now=T0,
+        quote=_quote("UNORDUSDT", "1.1100"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+    )
+    assert not ev_unordered.qualified
+    assert ev_unordered.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_unordered.reason == "awaiting_ordered_ema20_retest"
+
+    # Broad market squeeze rally (> 65% 24h breadth) holds candidate in EXHAUSTION_STAGING
+    ev_breadth = evaluate_pbu_candidate(
+        "BLURUSDT",
+        vol_bars,
+        now=T0,
+        quote=_quote("BLURUSDT", "1.12"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("72.5"),
+    )
+    assert not ev_breadth.qualified
+    assert ev_breadth.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_breadth.reason == "broad_market_rally_guard"
+
+    # Deeply oversold flush (RSI < 30) stays in EXHAUSTION_STAGING (anti-flush-chasing!)
+    flush_seq: list[tuple[float, float, float, float]] = []
+    for i in range(56):
+        if i < 30:
+            flush_seq.append((1.60, 1.62, 1.58, 1.60))
+        else:
+            px = 1.60 - (i - 29) * 0.024
+            flush_seq.append((px + 0.015, px + 0.018, px - 0.005, px))
+    c_flush = _custom_series_candles(T0, flush_seq)
+    ev_oversold = evaluate_pbu_candidate(
+        "FLUSHUSDT",
+        c_flush,
+        now=T0,
+        quote=_quote("FLUSHUSDT", f"{flush_seq[-1][3]:.4f}"),
+        tick_size=D("0.0001"),
+    )
+    assert not ev_oversold.qualified
+    assert ev_oversold.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_oversold.reason == "oversold_awaiting_bounce"
+
+    # Legacy 3-track overextended capitulation guard (dd < -50%) still enforced
+    crashed = _blowoff_unwind_candles(T0, peak=2.40, low_base=1.00, final_close=1.05)
+    ev_cap = evaluate_pbu_candidate(
+        "CAPUSDT",
+        crashed,
+        now=T0,
+        quote=_quote("CAPUSDT", "1.05"),
+        tick_size=D("0.0001"),
+        policy=PbuWatchPolicy(confirmation_mode="legacy_pbu_3track"),
+    )
+    assert not ev_cap.qualified
+    assert ev_cap.reason == "overextended_capitulation_floor"
+
+
+def test_pbu_advance_conservative_same_bar_stop_target_and_24h_expiry() -> None:
+    candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    ev = evaluate_pbu_candidate(
+        "OUSDT",
+        candles,
+        now=T0,
+        quote=_quote("OUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+    )
+    ep = create_pbu_episode(symbol="OUSDT", base_asset="O", evaluation=ev, now=T0)
+    assert ep.state is PbuWatchState.WATCHING
+    assert ep.expires_at == T0 + timedelta(hours=24)
+
+    # 1. Conservative same-bar rule: if a bar touches BOTH stop and target, STOP wins.
+    both_bar = Candle(
+        opened_at=T0,
+        closed_at=T0 + timedelta(hours=1) - timedelta(milliseconds=1),
+        open=ep.entry_price,
+        high=ep.stop_price + D("0.01"),
+        low=ep.target_price - D("0.01"),
+        close=ep.target_price,
+        volume=D("1000"),
+        closed=True,
+    )
+    stopped = advance_pbu_episode(ep, now=T0 + timedelta(hours=1), quote=None, closed_1h_bars=[both_bar])
+    assert stopped.state is PbuWatchState.STOP_BREACHED
+    assert stopped.resolution_reason == "stop_and_target_same_bar_conservative_stop"
+    assert stopped.realized_r is not None and stopped.realized_r < D("-1.0")
+
+    # 2. Clean TARGET_REACHED bar (valid 1H bar starting at enrollment)
+    win_bar = Candle(
+        opened_at=T0,
+        closed_at=T0 + timedelta(hours=1) - timedelta(milliseconds=1),
+        open=ep.entry_price,
+        high=ep.entry_price,
+        low=ep.target_price - D("0.005"),
+        close=ep.target_price,
+        volume=D("1000"),
+        closed=True,
+    )
+    won = advance_pbu_episode(ep, now=T0 + timedelta(hours=1), quote=None, closed_1h_bars=[win_bar])
+    assert won.state is PbuWatchState.TARGET_REACHED
+    assert won.realized_r is not None and won.realized_r > D("1.8")
+
+    # 3. 24h time exit (EXPIRED_24H) with complete contiguous 24h coverage
+    t24 = T0 + timedelta(hours=24)
+    full_24h_bars = [
+        Candle(
+            opened_at=T0 + timedelta(hours=h),
+            closed_at=T0 + timedelta(hours=h + 1) - timedelta(milliseconds=1),
+            open=ep.entry_price * D("0.98"),
+            high=ep.entry_price * D("0.99"),
+            low=ep.entry_price * D("0.94"),
+            close=ep.entry_price * (D("0.95") if h == 23 else D("0.97")),
+            volume=D("1000"),
+            closed=True,
+        )
+        for h in range(24)
+    ]
+    expired = advance_pbu_episode(ep, now=t24, quote=None, closed_1h_bars=full_24h_bars)
+    assert expired.state is PbuWatchState.EXPIRED_24H
+    assert expired.resolution_reason == "horizon_24h_time_exit"
+    assert expired.coverage_complete is True
+
+    # 4. Audit regression: expiry with zero follow-up evidence fails closed to INVALIDATED (not a fee-only loss)
+    no_data_exp = advance_pbu_episode(ep, now=t24, quote=None, closed_1h_bars=[])
+    assert no_data_exp.state is PbuWatchState.INVALIDATED
+    assert no_data_exp.realized_r is None
+    assert no_data_exp.resolved_return_pct is None
+    assert no_data_exp.coverage_complete is False
+
+    # 5. Audit regression: missing earlier hours cannot be skipped to score a later barrier or expiry
+    late_only_bar = Candle(
+        opened_at=T0 + timedelta(hours=5),
+        closed_at=T0 + timedelta(hours=6) - timedelta(milliseconds=1),
+        open=ep.entry_price,
+        high=ep.entry_price,
+        low=ep.target_price - D("0.01"),
+        close=ep.target_price,
+        volume=D("1000"),
+        closed=True,
+    )
+    gapped = advance_pbu_episode(ep, now=T0 + timedelta(hours=6), quote=None, closed_1h_bars=[late_only_bar])
+    assert gapped.state is PbuWatchState.WATCHING
+    assert gapped.coverage_complete is False
+    assert gapped.coverage_gap_reason == "missing_initial_1h_bars"
+    gapped_exp = advance_pbu_episode(gapped, now=t24, quote=None, closed_1h_bars=full_24h_bars[-2:])
+    assert gapped_exp.state is PbuWatchState.INVALIDATED
+    assert gapped_exp.realized_r is None
+
+    # 6. Audit regression: off-hour enrollment flags intrahour barrier ambiguity on the spanning bar
+    t_off = T0 + timedelta(minutes=10)
+    ep_off = create_pbu_episode(symbol="OUSDT", base_asset="O", evaluation=ev, now=t_off)
+    crossing_bar = Candle(
+        opened_at=T0,
+        closed_at=T0 + timedelta(hours=1) - timedelta(milliseconds=1),
+        open=ep_off.entry_price,
+        high=ep_off.stop_price,
+        low=ep_off.entry_price,
+        close=ep_off.entry_price,
+        volume=D("1000"),
+        closed=True,
+    )
+    ambig = advance_pbu_episode(
+        ep_off, now=t_off + timedelta(hours=1), quote=None, closed_1h_bars=[crossing_bar]
+    )
+    assert ambig.state is PbuWatchState.WATCHING
+    assert ambig.coverage_complete is False
+    assert ambig.coverage_gap_reason == "entry_hour_barrier_ambiguous"
+
+    # 7. Audit v3 probe regression: missing final closed hour MUST block quote target AND fail-close 23/24 expiry
+    # 7a. Missing hour 1 (13:00-14:00) at T0+2h10m -> quote at target MUST NOT score TARGET_REACHED!
+    t2_10 = T0 + timedelta(hours=2, minutes=10)
+    target_quote = _quote("OUSDT", f"{ep.target_price:.4f}", now=t2_10)
+    missing_prev_hr = advance_pbu_episode(
+        ep,
+        now=t2_10,
+        quote=target_quote,
+        closed_1h_bars=[full_24h_bars[0]],  # hour 1 is missing!
+    )
+    assert missing_prev_hr.state is PbuWatchState.WATCHING
+    assert missing_prev_hr.realized_r is None
+
+    # 7b. Only 23 of 24 bars at expiry (hour 23 missing) -> MUST fail closed to INVALIDATED (not EXPIRED_24H)!
+    missing_final_exp = advance_pbu_episode(
+        ep,
+        now=t24,
+        quote=None,
+        closed_1h_bars=full_24h_bars[:23],
+    )
+    assert missing_final_exp.state is PbuWatchState.INVALIDATED
+    assert missing_final_exp.realized_r is None
+    assert missing_final_exp.coverage_complete is False
+
+    # 8. Audit regression: summarize_pbu_episodes positive_rate_pct uses net realized_r > 0 (not gross)
+    from dataclasses import replace as dc_replace
+
+    from algotrader.domain.post_blowoff_unwind_watch import summarize_pbu_episodes
+
+    gross_pos_net_loss = dc_replace(
+        expired,
+        resolved_return_pct=D("0.10"),
+        realized_r=D("-0.010"),
+    )
+    summary = summarize_pbu_episodes([gross_pos_net_loss])
+    assert summary["positive_resolved"] == 0
+    assert summary["positive_rate_pct"] == 0.0
+    assert "by_tier" in summary
+
+    # 9. Causal +0.75R breakeven shadow telemetry arms on MFE>=0.75R and records ~0R on reversal without mutating realized_r
+    be_bars = [
+        Candle(
+            opened_at=T0,
+            closed_at=T0 + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=ep.entry_price,
+            high=ep.entry_price,
+            low=ep.entry_price * (D("1") - ep.risk_fraction * D("0.85")),
+            close=ep.entry_price * (D("1") - ep.risk_fraction * D("0.50")),
+            volume=D("1000"),
+            closed=True,
+        ),
+        Candle(
+            opened_at=T0 + timedelta(hours=1),
+            closed_at=T0 + timedelta(hours=2) - timedelta(milliseconds=1),
+            open=ep.entry_price * (D("1") - ep.risk_fraction * D("0.50")),
+            high=ep.stop_price + D("0.01"),
+            low=ep.entry_price * D("0.98"),
+            close=ep.stop_price,
+            volume=D("1000"),
+            closed=True,
+        ),
+    ]
+    be_stopped = advance_pbu_episode(ep, now=T0 + timedelta(hours=2), quote=None, closed_1h_bars=be_bars)
+    assert be_stopped.state is PbuWatchState.STOP_BREACHED
+    assert be_stopped.realized_r is not None and be_stopped.realized_r < D("-1.0")
+    assert be_stopped.be_stop_armed is True
+    assert be_stopped.be_simulated_r == D("0.000")
+    assert expired.resolved_return_pct == D("5.00")
+
+
+def test_pbu_stage0_selection_balances_pinned_handoffs_losers_and_gainers() -> None:
+    policy = PbuWatchPolicy(
+        max_candidates_per_cycle=4, stage0_loser_slots=1, stage0_gainer_slots=1
+    )
+    insts = [
+        _inst("BTCUSDT", "BTC"),
+        _inst("THINUSDT", "THIN"),
+        _inst("PINNEDUSDT", "PINNED"),
+        _inst("HANDOFFUSDT", "HANDOFF"),
+        _inst("DUMP1USDT", "DUMP1"),
+        _inst("PUMP1USDT", "PUMP1"),
+        _inst("FLATUSDT", "FLAT"),
+    ]
+    quotes = {
+        "BTCUSDT": _quote("BTCUSDT", "90000", vol_24h="5000000000", chg_24h="-5"),
+        "THINUSDT": _quote("THINUSDT", "1.0", vol_24h="5000000", chg_24h="-30"),
+        "PINNEDUSDT": _quote("PINNEDUSDT", "1.0", vol_24h="25000000", chg_24h="+2"),
+        "HANDOFFUSDT": _quote("HANDOFFUSDT", "1.0", vol_24h="30000000", chg_24h="+5"),
+        "DUMP1USDT": _quote("DUMP1USDT", "1.0", vol_24h="40000000", chg_24h="-25"),
+        "PUMP1USDT": _quote("PUMP1USDT", "1.0", vol_24h="50000000", chg_24h="+35"),
+        "FLATUSDT": _quote("FLATUSDT", "1.0", vol_24h="60000000", chg_24h="-2"),
+    }
+    selected = select_pbu_stage0_instruments(
+        insts,
+        quotes,
+        policy,
+        now=T0,
+        pinned_symbols=("PINNEDUSDT",),
+        handoff_symbols=("HANDOFFUSDT",),
+    )
+    assert [i.id.symbol for i in selected] == ["PINNEDUSDT", "HANDOFFUSDT", "DUMP1USDT", "PUMP1USDT"]
+
+
+@pytest.mark.asyncio
+async def test_pbu_service_reads_top_gainer_handoff_and_reports_by_track_summary(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shared_state.sqlite3"
+    tg_store = TopGainerShortWatchStore(db_path)
+    tg_ep = TopGainerWatchEpisode(
+        episode_id="tg-ep-1",
+        symbol="HANDOFFUSDT",
+        base_asset="HANDOFF",
+        state=TopGainerWatchState.WATCHING,
+        enrolled_at=T0 - timedelta(hours=10),
+        updated_at=T0 - timedelta(hours=1),
+        anchor_price=D("1.10"),
+        anchor_24h_pct=D("28.0"),
+        peak_price=D("1.60"),
+        peak_24h_pct=D("45.0"),
+        latest_price=D("1.15"),
+        latest_24h_pct=D("4.0"),
+    )
+    tg_store.save_cycle(
+        {"cycle_id": "tg-c1", "evaluated_at": T0.isoformat(), "status": "ok"}, [tg_ep]
+    )
+
+    pbu_store = PostBlowoffUnwindWatchStore(db_path)
+    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    svc = PostBlowoffUnwindWatchService(
+        pbu_store,
+        settings,
+        policy=PbuWatchPolicy(max_candidates_per_cycle=2, stage0_loser_slots=1, stage0_gainer_slots=1),
+        top_gainer_store=tg_store,
+    )
+    c_unwind = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    market = _FakePbuMarket(
+        [_inst("HANDOFFUSDT"), _inst("OTHER1USDT"), _inst("OTHER2USDT")],
+        [
+            _quote("HANDOFFUSDT", "1.1200", now=T0, vol_24h="30000000", chg_24h="-1.0"),
+            _quote("OTHER1USDT", "1.0400", now=T0, vol_24h="80000000", chg_24h="-18.0"),
+            _quote("OTHER2USDT", "1.0400", now=T0, vol_24h="80000000", chg_24h="+25.0"),
+        ],
+        {"HANDOFFUSDT": c_unwind, "OTHER1USDT": c_unwind[:30], "OTHER2USDT": c_unwind[:30]},
+    )
+    cyc = await svc.run_cycle(market, evaluated_at=T0)
+    assert cyc["handoff_symbols_count"] == 1
+    assert cyc["enrolled_count"] == 1
+    snap = svc.snapshot()
+    assert snap["active"][0]["symbol"] == "HANDOFFUSDT"
+    assert "by_track" in snap["summary"]
+    assert set(snap["summary"]["by_track"].keys()) == {t.value for t in PbuTrack}
+    assert "funnel" in snap and set(snap["funnel"].keys()) == {
+        "early_watch",
+        "exhaustion_staging",
+        "confirmed_active",
+        "resolved",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Lifecycle Hygiene Tests: Thesis Preservation & Transient Unknown Grace
+# ---------------------------------------------------------------------------
+
+
+def _five_pass_checklist() -> list[dict[str, Any]]:
+    return [
+        {"title": t, "passed": True, "status": "passed", "detail": "ok"}
+        for t in (
+            "Trend Baseline",
+            "Anti-Chasing Validated",
+            "Value Acceptance",
+            "Volatility Compression",
+            "Smart Money Absorption",
+        )
+    ]
+
+
+def test_preserve_in_profit_same_direction_thesis_protects_working_short_and_isolates_longs() -> None:
+    retained_short = {
+        "symbol": "TAUSDT",
+        "direction": "short",
+        "setup_label": "UTAD_DIVERGENCE_SHORT",
+        "radar_signal": {"episode_id": "ep-ta-utad-1", "price": "0.11939"},
+        "discovery_price": "0.11939",
+        "current_price": "0.11326",  # +5.13% short profit
+        "suggested_stop": "0.12919",
+        "target_1": "0.10268",
+        "gates_passed": 5,
+        "gates_total": 5,
+        "failed_gates": [],
+        "checklist": _five_pass_checklist(),
+    }
+    fresh_short = {
+        "symbol": "TAUSDT",
+        "direction": "short",
+        "setup_label": "VCP_DISTRIBUTION_SHORT",
+        "current_price": "0.11310",
+    }
+    assert should_preserve_in_profit_same_direction_thesis(retained_short, fresh_short) is True
+
+    # Missing radar_signal provenance (legacy cache) must NOT block replacement
+    no_provenance = {k: v for k, v in retained_short.items() if k != "radar_signal"}
+    assert should_preserve_in_profit_same_direction_thesis(no_provenance, fresh_short) is False
+
+    # Long/buy isolation: default allowed_directions=('short',) leaves long replacements untouched
+    retained_long = {
+        **retained_short,
+        "direction": "long",
+        "setup_label": "COIL_SPRING_LONG",
+        "radar_signal": {"episode_id": "ep-long-1", "price": "1.00"},
+        "current_price": "1.05",
+        "suggested_stop": "0.95",
+        "target_1": "1.15",
+    }
+    fresh_long = {
+        "symbol": "TAUSDT",
+        "direction": "long",
+        "setup_label": "VCP_COMPRESSION_LONG",
+        "current_price": "1.05",
+    }
+    assert should_preserve_in_profit_same_direction_thesis(retained_long, fresh_long) is False
+
+    # Opposite direction must NOT be preserved
+    assert should_preserve_in_profit_same_direction_thesis(retained_short, fresh_long) is False
+
+    # Underwater / < +2% must NOT be preserved
+    flat_short = {**retained_short, "current_price": "0.11850"}
+    fresh_flat = {**fresh_short, "current_price": "0.11850"}
+    assert should_preserve_in_profit_same_direction_thesis(flat_short, fresh_flat) is False
+
+    # Degraded (< 5/5 gates) must NOT be preserved
+    degraded = {**retained_short, "gates_passed": 4, "failed_gates": ["Smart Money Absorption"]}
+    assert should_preserve_in_profit_same_direction_thesis(degraded, fresh_short) is False
+
+
+def test_transient_unknown_telemetry_grace_preserves_5_of_5_radar_and_recovers(tmp_path: Path) -> None:
+    ep = AutoWatchEpisode(
+        episode_id="ep-kgen-1",
+        symbol="KGENUSDT",
+        direction="short",
+        setup_label="DISTRIBUTION_SHORT",
+        execution_mode="RETEST_ACCUMULATION",
+        score=D("80"),
+        tick_size=D("0.0001"),
+        published_at=T0,
+        expires_at=T0 + timedelta(hours=48),
+        signal_price=D("0.08748"),
+        entry_price=D("0.08748"),
+        trigger_price=D("0.07962"),
+        stop_price=D("0.09166"),
+        target_1=D("0.07961"),
+        target_2=None,
+        target_3=None,
+        poc_price=D("0.08600"),
+        vah_price=D("0.09000"),
+        val_price=D("0.08000"),
+        status=AutoWatchStatus.ON_RADAR,
+        radar_presence=RadarPresence.ON_RADAR,
+        checklist=tuple(_five_pass_checklist()),
+        last_price=D("0.08500"),
+        last_observed_price=D("0.08500"),
+    )
+    unk_cl = [
+        {"title": t, "passed": False, "status": "unknown", "detail": "Unavailable"}
+        for t in (
+            "Trend Baseline",
+            "Anti-Chasing Validated",
+            "Value Acceptance",
+            "Volatility Compression",
+            "Smart Money Absorption",
+        )
+    ]
+    unk_event = {
+        "symbol": "KGENUSDT",
+        "state": "EVICTED",
+        "reason": "radar_data_unavailable",
+        "candidate": {"symbol": "KGENUSDT", "current_price": "0.08500", "checklist": unk_cl},
+    }
+
+    # Default grace=0 keeps strict HARD_INVALIDATED backward compatibility
+    st0, reason0, _, _ = classify_radar_eviction(ep, event=unk_event, now=T0 + timedelta(hours=1))
+    assert st0 is AutoWatchStatus.HARD_INVALIDATED
+    assert reason0 == "radar_data_unavailable"
+
+    # With grace=2, private WATCHLIST absorbs up to 2 transient unknown cycles, then invalidates on cycle 3
+    svc = AutoWatchlistService(tmp_path / "watch.sqlite3", unknown_telemetry_grace_cycles=2)
+    ep1 = svc._apply_eviction_to_episode(ep, eviction_event=unk_event, ref_now=T0 + timedelta(hours=1))
+    assert ep1.status is AutoWatchStatus.WATCHLIST
+    assert ep1.radar_presence is RadarPresence.EVICTED_FROM_RADAR  # strictly off public ON_RADAR
+    assert ep1.eviction_reason == "transient_unknown_telemetry_grace"
+    assert ep1.unknown_telemetry_streak == 1
+
+    # Persist through SQLite and confirm streak survives reload
+    with svc._lock, svc._get_connection() as conn:
+        svc._upsert_episode_locked(conn, ep1)
+        row = conn.execute(
+            "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?", (ep1.episode_id,)
+        ).fetchone()
+    reloaded = svc._row_to_episode(row)
+    assert reloaded.unknown_telemetry_streak == 1
+
+    ep2 = svc._apply_eviction_to_episode(
+        reloaded, eviction_event=unk_event, ref_now=T0 + timedelta(hours=2)
+    )
+    assert ep2.status is AutoWatchStatus.WATCHLIST
+    assert ep2.unknown_telemetry_streak == 2
+
+    ep3 = svc._apply_eviction_to_episode(
+        ep2, eviction_event=unk_event, ref_now=T0 + timedelta(hours=3)
+    )
+    assert ep3.status is AutoWatchStatus.HARD_INVALIDATED
+    assert ep3.eviction_reason == "unknown_telemetry_at_eviction"
+
+    # Recovery with a fresh live quote resets unknown_telemetry_streak to 0
+    recovered = evaluate_auto_watch_episode(
+        ep2,
+        candles=(),
+        live_price=D("0.08400"),
+        live_observed_at=T0 + timedelta(hours=2, minutes=15),
+        now=T0 + timedelta(hours=2, minutes=16),
+    )
+    assert recovered.status is AutoWatchStatus.WATCHLIST
+    assert recovered.unknown_telemetry_streak == 0
+
+    # Explicit structural failure alongside unknown item NEVER gets grace
+    mixed_cl = [
+        {"title": "Trend Baseline", "passed": False, "status": "failed", "detail": "Reclaimed EMA50"},
+        *unk_cl[1:],
+    ]
+    mixed_event = {
+        **unk_event,
+        "reason": "radar_gates_degraded",
+        "candidate": {"symbol": "KGENUSDT", "current_price": "0.08500", "checklist": mixed_cl},
+    }
+    st_mix, _, _, _ = classify_radar_eviction(
+        ep, event=mixed_event, now=T0 + timedelta(hours=1), unknown_telemetry_grace_cycles=2
+    )
+    assert st_mix is AutoWatchStatus.HARD_INVALIDATED
+
+    # Audit regression: sync_from_scan must NOT double-apply the same episode eviction in one scan.
+    ep_matched_event = {
+        "symbol": "KGENUSDT",
+        "state": "DATA_UNAVAILABLE",
+        "reason": "radar_gates_unverified",
+        "retained": False,
+        "candidate": {
+            "symbol": "KGENUSDT",
+            "radar_signal": {"episode_id": ep.episode_id},
+            "current_price": "0.08500",
+            "checklist": unk_cl,
+        },
+    }
+    for grace_limit in (1, 2):
+        svc_scan = AutoWatchlistService(
+            tmp_path / f"scan-grace-{grace_limit}.sqlite3",
+            unknown_telemetry_grace_cycles=grace_limit,
+        )
+        with svc_scan._lock, svc_scan._get_connection() as conn:
+            svc_scan._upsert_episode_locked(conn, ep)
+        svc_scan.sync_from_scan(
+            published_opportunities=[],
+            radar_events=[ep_matched_event],
+            now=T0 + timedelta(hours=1),
+        )
+        with svc_scan._get_connection() as conn:
+            row_after_1 = conn.execute(
+                "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?", (ep.episode_id,)
+            ).fetchone()
+        saved_1 = svc_scan._row_to_episode(row_after_1)
+        assert saved_1.status is AutoWatchStatus.WATCHLIST
+        assert saved_1.unknown_telemetry_streak == 1
+
+        # Second consecutive unknown-telemetry scan invalidates grace=1, preserves grace=2 at streak=2
+        svc_scan.sync_from_scan(
+            published_opportunities=[],
+            radar_events=[ep_matched_event],
+            now=T0 + timedelta(hours=2),
+        )
+        with svc_scan._get_connection() as conn:
+            row_after_2 = conn.execute(
+                "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?", (ep.episode_id,)
+            ).fetchone()
+        saved_2 = svc_scan._row_to_episode(row_after_2)
+        if grace_limit == 1:
+            assert saved_2.status is AutoWatchStatus.HARD_INVALIDATED
+        else:
+            assert saved_2.status is AutoWatchStatus.WATCHLIST
+            assert saved_2.unknown_telemetry_streak == 2
+
+
+@pytest.mark.asyncio
+async def test_pbu_service_marks_empty_quote_outage_degraded(tmp_path: Path) -> None:
+    """Audit regression: empty quote outage must report status='degraded', never 'ok'."""
+    db_path = tmp_path / "outage.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db_path)
+    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    svc = PostBlowoffUnwindWatchService(store, settings)
+    empty_market = _FakePbuMarket([_inst("BLURUSDT")], [], {})
+    cyc = await svc.run_cycle(empty_market, evaluated_at=T0)
+    assert cyc["fresh_quotes"] == 0
+    assert cyc["status"] == "degraded"
+
+
+# ---------------------------------------------------------------------------
+# 3. Integration Tests: SQLite Store, Service Multi-Cycle & FastAPI ASGI Portal
+# ---------------------------------------------------------------------------
+
+
+class _FakePbuMarket:
+    def __init__(
+        self,
+        instruments: Sequence[Instrument],
+        quotes: Sequence[Quote],
+        candles_map: dict[str, list[Candle]],
+    ) -> None:
+        self._instruments = list(instruments)
+        self._quotes = list(quotes)
+        self._candles = candles_map
+        self.candle_calls = 0
+
+    async def instruments(self) -> Sequence[Instrument]:
+        return self._instruments
+
+    async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Quote]:
+        wanted = {i.id.symbol for i in instruments}
+        return [q for q in self._quotes if q.instrument_id.symbol in wanted]
+
+    async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+        self.candle_calls += 1
+        return self._candles.get(instrument.id.symbol, [])[-limit:]
+
+
+@pytest.mark.asyncio
+async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(tmp_path: Path) -> None:
+    db_path = tmp_path / "pbu_state.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db_path)
+    assert (os.stat(db_path).st_mode & 0o777) == 0o600
+    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    service = PostBlowoffUnwindWatchService(store, settings)
+
+    # Cycle 1: BLURUSDT qualifies, QUIETUSDT fails range, THINUSDT fails $20M vol
+    insts = [_inst("BLURUSDT"), _inst("QUIETUSDT"), _inst("THINUSDT")]
+    q1 = [
+        _quote("BLURUSDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-20"),
+        _quote("QUIETUSDT", "1.0400", now=T0, vol_24h="40000000", chg_24h="-10"),
+        _quote("THINUSDT", "1.1200", now=T0, vol_24h="5000000", chg_24h="-25"),
+    ]
+    c_blur = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    c_quiet = _blowoff_unwind_candles(T0, peak=1.15, low_base=1.00, final_close=1.04)
+    market1 = _FakePbuMarket(insts, q1, {"BLURUSDT": c_blur, "QUIETUSDT": c_quiet, "THINUSDT": c_blur})
+
+    cyc1 = await service.run_cycle(market1, evaluated_at=T0)
+    assert cyc1["status"] == "ok"
+    assert cyc1["enrolled_count"] == 1
+    assert cyc1["active_count"] == 1
+    assert cyc1["shadow_only"] is True
+    assert cyc1["live_radar_unaffected"] is True
+    assert market1.candle_calls == 2  # THINUSDT excluded in Stage 0!
+
+    snap1 = service.snapshot()
+    assert len(snap1["active"]) == 1
+    ep_dict = snap1["active"][0]
+    assert ep_dict["symbol"] == "BLURUSDT"
+    target_px = D(str(ep_dict["target_price"]))
+
+    # Cycle 2 (T0+4h): BLURUSDT drops through frozen target -> TARGET_REACHED & cooldown blocks re-enroll
+    t4 = T0 + timedelta(hours=4)
+    hit_bars = [
+        *c_blur,
+        Candle(
+            opened_at=T0,
+            closed_at=T0 + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=D("1.12"),
+            high=D("1.13"),
+            low=D("1.10"),
+            close=D("1.11"),
+            volume=D("700000"),
+            closed=True,
+        ),
+        Candle(
+            opened_at=T0 + timedelta(hours=1),
+            closed_at=T0 + timedelta(hours=2) - timedelta(milliseconds=1),
+            open=D("1.11"),
+            high=D("1.12"),
+            low=D("1.08"),
+            close=D("1.09"),
+            volume=D("750000"),
+            closed=True,
+        ),
+        Candle(
+            opened_at=T0 + timedelta(hours=2),
+            closed_at=T0 + timedelta(hours=3) - timedelta(milliseconds=1),
+            open=D("1.09"),
+            high=D("1.10"),
+            low=target_px - D("0.01"),
+            close=target_px,
+            volume=D("800000"),
+            closed=True,
+        ),
+        Candle(
+            opened_at=T0 + timedelta(hours=3),
+            closed_at=t4 - timedelta(milliseconds=1),
+            open=target_px,
+            high=target_px * D("1.005"),
+            low=target_px * D("0.98"),
+            close=target_px * D("0.99"),
+            volume=D("800000"),
+            closed=True,
+        ),
+    ]
+    q2 = [
+        _quote("BLURUSDT", f"{target_px * D('0.99'):.4f}", now=t4, vol_24h="55000000", chg_24h="-30"),
+        _quote("QUIETUSDT", "1.0400", now=t4, vol_24h="40000000", chg_24h="-10"),
+    ]
+    market2 = _FakePbuMarket(insts[:2], q2, {"BLURUSDT": hit_bars, "QUIETUSDT": c_quiet})
+    cyc2 = await service.run_cycle(market2, evaluated_at=t4)
+    assert cyc2["resolved_count"] == 1
+    assert cyc2["active_count"] == 0
+    assert cyc2["enrolled_count"] == 0
+    assert cyc2["rejection_counts"].get("cooldown_active") == 1
+
+    snap2 = service.snapshot()
+    assert snap2["summary"]["target_reached"] == 1
+    assert snap2["summary"]["positive_resolved"] == 1
+    assert snap2["summary"]["mean_realized_r"] > 1.8
+
+
+def test_pbu_store_refuses_symlinks(tmp_path: Path) -> None:
+    real = tmp_path / "real.sqlite3"
+    real.touch()
+    link = tmp_path / "link.sqlite3"
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match="symlinks refused"):
+        PostBlowoffUnwindWatchStore(link)
+
+
+def test_portal_pbu_watch_asgi_flag_off_and_flag_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "state" / "atlas_state.sqlite3"
+    token = "test-operator-secret-token-for-pbu-tests-123456"
+    monkeypatch.setenv("ATLAS_STATE_DB_PATH", str(db_path))
+    monkeypatch.setenv("ATLAS_OPERATOR_TOKEN", token)
+    monkeypatch.setenv("ATLAS_SCREENER_CRON_ENABLED", "false")
+    monkeypatch.setenv("ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED", "false")
+    portal._pbu_watch_service = None
+
+    app = create_app()
+    with TestClient(app) as client:
+        # 1. Public read returns HTTP 200 with enabled=False & shadow_only=True
+        r_get = client.get("/api/screener/pbu-watch")
+        assert r_get.status_code == 200
+        body = r_get.json()
+        assert body["enabled"] is False
+        assert body["shadow_only"] is True
+        assert body["live_radar_unaffected"] is True
+        assert db_path.exists()
+
+        # 2. Unauthenticated POST refused
+        r_unauth = client.post("/api/screener/pbu-watch/tick")
+        assert r_unauth.status_code in (401, 403)
+
+        # 3. Authenticated POST while flag is OFF returns disabled without touching market
+        r_off = client.post(
+            "/api/screener/pbu-watch/tick", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert r_off.status_code == 200
+        assert r_off.json()["status"] == "disabled"
+
+    # 4. Flag ON: verify full ASGI POST tick -> SQLite persistence -> GET snapshot with stubbed market
+    now_live = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    monkeypatch.setenv("ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED", "true")
+    portal._pbu_watch_service = None
+
+    c_blur = _blowoff_unwind_candles(now_live, peak=1.60, low_base=1.00, final_close=1.12)
+    fake_market = _FakePbuMarket(
+        [_inst("BLURUSDT")],
+        [_quote("BLURUSDT", "1.1200", now=datetime.now(UTC), vol_24h="45000000", chg_24h="-20")],
+        {"BLURUSDT": c_blur},
+    )
+
+    class _FakeRuntime:
+        def __init__(self, settings: Settings) -> None:
+            self.settings = settings
+            self.futures_market = fake_market
+
+        async def close(self) -> None:
+            return None
+
+    async def _fake_get_runtime(settings: Settings | None = None) -> Any:
+        active = settings or Settings(
+            state_db_path=db_path,
+            operator_token=token,
+            screener_cron_enabled=False,
+            post_blowoff_unwind_watch_enabled=True,
+        )
+        return _FakeRuntime(active)
+
+    monkeypatch.setattr(portal, "get_portal_runtime", _fake_get_runtime)
+    app_on = create_app(
+        Settings(
+            state_db_path=db_path,
+            operator_token=token,
+            screener_cron_enabled=False,
+            post_blowoff_unwind_watch_enabled=True,
+        )
+    )
+    with TestClient(app_on) as client_on:
+        r_tick = client_on.post(
+            "/api/screener/pbu-watch/tick", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert r_tick.status_code == 200
+        tick_body = r_tick.json()
+        assert tick_body["status"] == "ok"
+        assert tick_body["shadow_only"] is True
+        assert tick_body["live_radar_unaffected"] is True
+        assert tick_body["enrolled_count"] == 1
+
+        r_snap = client_on.get("/api/screener/pbu-watch")
+        assert r_snap.status_code == 200
+        snap = r_snap.json()
+        assert snap["enabled"] is True
+        assert len(snap["active"]) == 1
+        assert snap["active"][0]["symbol"] == "BLURUSDT"
+
+
+# ---------------------------------------------------------------------------
+# 4. Performance Benchmark: Full 519-Symbol Market-Wide Universe Envelope
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_pbu_performance_519_symbol_universe_bounded_latency(tmp_path: Path) -> None:
+    """Verify bounded Stage-0 selection + evaluation across 519 symbols completes well under 500ms."""
+    base_candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    quiet_candles = _blowoff_unwind_candles(T0, peak=1.14, low_base=1.00, final_close=1.04)
+
+    insts: list[Instrument] = []
+    quotes: list[Quote] = []
+    candles_map: dict[str, list[Candle]] = {}
+    for idx in range(519):
+        sym = f"TOK{idx:03d}USDT"
+        insts.append(_inst(sym, base=f"TOK{idx:03d}"))
+        is_liquid = idx < 120
+        is_qualifying = idx < 10
+        vol = "45000000" if is_liquid else "2000000"
+        chg = f"{-25.0 + idx * 0.1:.2f}"
+        quotes.append(_quote(sym, "1.1200" if is_qualifying else "1.0400", now=T0, vol_24h=vol, chg_24h=chg))
+        candles_map[sym] = base_candles if is_qualifying else quiet_candles
+
+    market = _FakePbuMarket(insts, quotes, candles_map)
+    store = PostBlowoffUnwindWatchStore(tmp_path / "perf.sqlite3")
+    settings = Settings(state_db_path=tmp_path / "perf.sqlite3", post_blowoff_unwind_watch_enabled=True)
+    service = PostBlowoffUnwindWatchService(store, settings)
+
+    t_start = time.perf_counter()
+    cyc = await service.run_cycle(market, evaluated_at=T0)
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+    assert cyc["status"] == "ok"
+    assert cyc["universe_instruments"] == 519
+    assert cyc["stage0_selected"] == 40  # strictly bounded by max_candidates_per_cycle
+    assert market.candle_calls == 40  # never fetches candles for all 519 symbols
+    assert cyc["enrolled_count"] == 10
+    assert elapsed_ms < 500.0, f"519-symbol bounded PBU cycle took {elapsed_ms:.1f}ms (budget < 500ms)"
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_persistent_staging_btc_relative_weakness_and_tier_a(tmp_path: Path) -> None:
+    """Verify persistent SQLite staging -> graduation traceability, BTC 6h relative weakness, and TIER_A tagging."""
+    db_path = tmp_path / "v4_staging.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db_path)
+    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    svc = PostBlowoffUnwindWatchService(store, settings)
+
+    # BTCUSDT flat/slightly up over 6h (+1.0%)
+    btc_bars = _custom_series_candles(
+        T0,
+        [(60000.0, 60200.0, 59900.0, 60000.0 + i * 10.0) for i in range(90)],
+    )
+    # Stage 1 cycle (T0): STGUSDT is in HTF bearish stack, not yet rejecting red (ret4_positive=True)
+    c_stage = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12, ret4_positive=True, bars_count=90)
+    insts = [_inst("BTCUSDT"), _inst("STGUSDT")]
+    q1 = [
+        _quote("BTCUSDT", "60900.0", now=T0, vol_24h="5000000000", chg_24h="0.5"),
+        _quote("STGUSDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-18.0"),
+    ]
+    m1 = _FakePbuMarket(insts, q1, {"BTCUSDT": btc_bars, "STGUSDT": c_stage})
+    cyc1 = await svc.run_cycle(m1, evaluated_at=T0)
+    assert cyc1["status"] == "ok"
+    assert cyc1["enrolled_count"] == 0
+    assert cyc1["staging_count"] == 1
+    assert cyc1["btc_ret_6h_pct"] is not None
+    assert cyc1["staging_candidates"][0]["rel_ret_6h_vs_btc"] is not None
+    staged_recs = store.recent_staging_records(now=T0, max_age_hours=24)
+    assert "STGUSDT" in staged_recs
+    assert staged_recs["STGUSDT"]["cycles_staged"] == 1
+
+    # Stage 2 cycle (T0 + 1h): STGUSDT completes ordered green-bounce EMA20 touch -> red rejection,
+    # with faded post-peak volume (peak bar volume high, last 4 bars low -> volume_decay_ratio <= 0.70)
+    # and 90 bars (< ema80) -> promotes as TIER_A with prior_staging_cycles == 1!
+    t1 = T0 + timedelta(hours=1)
+    btc_bars_t1 = _custom_series_candles(
+        t1,
+        [(60000.0, 60200.0, 59900.0, 60000.0 + i * 10.0) for i in range(90)],
+    )
+    from dataclasses import replace as dc_replace
+
+    raw_c2 = _blowoff_unwind_candles(t1, peak=1.60, low_base=1.00, final_close=1.12, bars_count=90)
+    # Boost peak-window volume (peak_idx = 90 - 26 = 64) so volume_decay_ratio <= 0.70
+    c_confirm = [
+        dc_replace(bar, volume=D("2000000")) if 63 <= idx <= 66 else bar
+        for idx, bar in enumerate(raw_c2)
+    ]
+    q2 = [
+        _quote("BTCUSDT", "60900.0", now=t1, vol_24h="5000000000", chg_24h="0.5"),
+        _quote("STGUSDT", "1.1200", now=t1, vol_24h="45000000", chg_24h="-20.0"),
+    ]
+    m2 = _FakePbuMarket(insts, q2, {"BTCUSDT": btc_bars_t1, "STGUSDT": c_confirm})
+    cyc2 = await svc.run_cycle(m2, evaluated_at=t1)
+    assert cyc2["enrolled_count"] == 1
+    assert cyc2["persisted_staging_pinned_count"] == 1
+    assert cyc2["enrolled_by_tier"] == {"tier_a": 1}
+
+    ep = store.active_episodes()[0]
+    assert ep.symbol == "STGUSDT"
+    assert ep.conviction_tier == "tier_a"
+    assert ep.below_ema80 is True
+    assert ep.prior_staging_cycles == 1
+    assert ep.rel_ret_6h_vs_btc is not None
+    # Graduated symbol is cleared from staging table
+    assert "STGUSDT" not in store.recent_staging_records(now=t1, max_age_hours=24)
+
+
+def test_pbu_v4_off_hour_coverage_expiry_quote_and_be_quote_regressions() -> None:
+    """Cover all three resolver regressions from independent v4 audit probes."""
+    from dataclasses import replace as dc_replace
+
+    candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    ev = evaluate_pbu_candidate(
+        "AUDUSDT",
+        candles,
+        now=T0,
+        quote=_quote("AUDUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("0.0"),
+    )
+    assert ev.qualified is True
+    ep = create_pbu_episode(symbol="AUDUSDT", base_asset="AUD", evaluation=ev, now=T0)
+    off = dc_replace(
+        ep,
+        enrolled_at=T0 + timedelta(minutes=10),
+        expires_at=ep.expires_at + timedelta(minutes=10),
+    )
+
+    def _bar(i: int, low: Decimal, high: Decimal, close: Decimal) -> Candle:
+        opened = T0 + timedelta(hours=i)
+        return Candle(
+            opened_at=opened,
+            closed_at=opened + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=ep.entry_price,
+            high=high,
+            low=low,
+            close=close,
+            volume=D("1000"),
+            closed=True,
+        )
+
+    flat = [_bar(i, ep.entry_price, ep.entry_price, ep.entry_price) for i in range(24)]
+
+    # 1. Missing entry-spanning bar blocks quote target resolution
+    after_entry_hr = T0 + timedelta(hours=1, minutes=10)
+    uncovered = advance_pbu_episode(
+        off,
+        now=after_entry_hr,
+        quote=_quote("AUDUSDT", f"{ep.target_price:.4f}", now=after_entry_hr),
+        closed_1h_bars=[],
+    )
+    assert uncovered.state is PbuWatchState.WATCHING
+    assert uncovered.realized_r is None
+    assert uncovered.coverage_complete is False
+    assert uncovered.coverage_gap_reason == "missing_entry_spanning_1h_bar"
+
+    # 2. Post-expiry quote observed 30m after expires_at CANNOT score EXPIRED_24H
+    after_expiry = off.expires_at + timedelta(minutes=30)
+    future_mark = advance_pbu_episode(
+        off,
+        now=after_expiry,
+        quote=_quote("AUDUSDT", f"{ep.entry_price * D('0.96'):.4f}", now=after_expiry),
+        closed_1h_bars=flat,
+    )
+    assert future_mark.state is PbuWatchState.INVALIDATED
+    assert future_mark.realized_r is None
+    assert future_mark.coverage_gap_reason == "missing_expiry_market_evidence"
+
+    # 2b. Fresh quote observed AT off.expires_at with full spanning+post bars DOES score EXPIRED_24H
+    valid_off_exp = advance_pbu_episode(
+        off,
+        now=off.expires_at,
+        quote=_quote("AUDUSDT", f"{ep.entry_price * D('0.96'):.4f}", now=off.expires_at),
+        closed_1h_bars=flat,
+    )
+    assert valid_off_exp.state is PbuWatchState.EXPIRED_24H
+    assert valid_off_exp.realized_r is not None and valid_off_exp.realized_r > D("0")
+
+    # 3. Quote crossing armed BE stop locks be_simulated_r == 0.000 even if later quote hits target
+    t1 = T0 + timedelta(hours=1, minutes=1)
+    arm_low = ep.entry_price * (D("1") - ep.risk_fraction * D("0.80"))
+    arm_bar = _bar(0, arm_low, ep.entry_price, ep.entry_price)
+    at_be = advance_pbu_episode(
+        ep,
+        now=t1,
+        quote=_quote("AUDUSDT", f"{ep.entry_price:.4f}", now=t1),
+        closed_1h_bars=[arm_bar],
+    )
+    assert at_be.be_stop_armed is True
+    assert at_be.be_simulated_r == D("0.000")
+
+    t2 = t1 + timedelta(minutes=10)
+    after_be = advance_pbu_episode(
+        at_be,
+        now=t2,
+        quote=_quote("AUDUSDT", f"{ep.target_price:.4f}", now=t2),
+        closed_1h_bars=[arm_bar],
+    )
+    assert after_be.state is PbuWatchState.TARGET_REACHED
+    assert after_be.realized_r is not None and after_be.realized_r > D("1.5")
+    assert after_be.be_stop_armed is True
+    assert after_be.be_simulated_r == D("0.000")
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_stage0_reserves_fresh_losers_and_fetches_limit_99(tmp_path: Path) -> None:
+    """15 active pins + 30 handoffs must still reserve fresh loser capacity and use limit=99 (weight=1)."""
+    db = tmp_path / "pressure.sqlite3"
+    book = PostBlowoffUnwindWatchStore(db)
+    gainers = TopGainerShortWatchStore(db)
+
+    base_ev = evaluate_pbu_candidate(
+        "BASEUSDT",
+        _blowoff_unwind_candles(T0),
+        now=T0,
+        quote=_quote("BASEUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("0"),
+    )
+    assert base_ev.qualified is True
+
+    active_names = [f"ACTIVE{i}USDT" for i in range(15)]
+    handoff_names = [f"HAND{i}USDT" for i in range(30)]
+    stage_names = [f"STAGE{i}USDT" for i in range(6)]
+    loser_names = [f"FRESH{i}USDT" for i in range(25)]
+    active_eps = [
+        create_pbu_episode(symbol=s, base_asset=s[:-4], evaluation=base_ev, now=T0 - timedelta(hours=1))
+        for s in active_names
+    ]
+    gainers.save_cycle(
+        {"cycle_id": "tg", "evaluated_at": T0.isoformat()},
+        [
+            TopGainerWatchEpisode(
+                episode_id=s,
+                symbol=s,
+                base_asset=s[:-4],
+                state=TopGainerWatchState.WATCHING,
+                enrolled_at=T0 - timedelta(hours=1),
+                updated_at=T0 - timedelta(hours=1),
+                anchor_price=D("1"),
+                anchor_24h_pct=D("9"),
+                peak_price=D("1"),
+                peak_24h_pct=D("9"),
+                latest_price=D("1"),
+                latest_24h_pct=D("9"),
+            )
+            for s in handoff_names
+        ],
+    )
+    book.save_cycle(
+        {"cycle_id": "pbu", "evaluated_at": (T0 - timedelta(hours=1)).isoformat()},
+        active_eps,
+        staged_candidates=[{"symbol": s} for s in stage_names],
+    )
+
+    all_names = active_names + handoff_names + stage_names + loser_names
+    quotes = [
+        _quote(s, "1.1200", now=T0, chg_24h="-40" if s in loser_names else "9")
+        for s in all_names
+    ]
+
+    class _TracedMarket(_FakePbuMarket):
+        def __init__(self) -> None:
+            super().__init__([_inst(s) for s in all_names], quotes, {})
+            self.fetched: set[str] = set()
+            self.limits: set[int] = set()
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int = 100) -> list[Candle]:
+            self.fetched.add(instrument.id.symbol)
+            self.limits.add(limit)
+            return await super().candles(instrument, interval, limit)
+
+    market = _TracedMarket()
+    svc = PostBlowoffUnwindWatchService(book, Settings(state_db_path=db), top_gainer_store=gainers)
+    result = await svc.run_cycle(market, evaluated_at=T0)
+
+    assert result["stage0_selected"] == 40
+    assert result["persisted_staging_pinned_count"] == 5
+    assert len(market.fetched.intersection(loser_names)) >= 15
+    assert market.limits == {99}
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_btc_gap_rejects_mislabeled_6h_telemetry(tmp_path: Path) -> None:
+    """Missing hour in BTCUSDT history must produce btc_ret_6h_pct=None (never label 7h span as 6h)."""
+    db = tmp_path / "btc_gap.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    svc = PostBlowoffUnwindWatchService(store, Settings(state_db_path=db))
+
+    btc_bars: list[Candle] = []
+    for i in range(-8, 0):
+        if i == -3:
+            continue
+        opened = T0 + timedelta(hours=i)
+        px = D(100 + i)
+        btc_bars.append(
+            Candle(
+                opened_at=opened,
+                closed_at=opened + timedelta(hours=1) - timedelta(milliseconds=1),
+                open=px,
+                high=px,
+                low=px,
+                close=px,
+                volume=D("1000"),
+                closed=True,
+            )
+        )
+    coin_bars = _blowoff_unwind_candles(T0, bars_count=90)
+    quotes = [
+        _quote("GAPUSDT", "1.1200", now=T0, chg_24h="-18"),
+        _quote("BTCUSDT", "99", now=T0, vol_24h="5000000000", chg_24h="0"),
+    ]
+    market = _FakePbuMarket(
+        [_inst("GAPUSDT"), _inst("BTCUSDT")],
+        quotes,
+        {"GAPUSDT": coin_bars, "BTCUSDT": btc_bars},
+    )
+    result = await svc.run_cycle(market, evaluated_at=T0)
+    ep = store.active_episodes()[0]
+    assert result["btc_ret_6h_pct"] is None
+    assert ep.rel_ret_6h_vs_btc is None
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_sqlite_lock_contention_does_not_block_async_deadline(tmp_path: Path) -> None:
+    """SQLite lock waits run off the event loop so asyncio.wait_for cancels promptly."""
+    import asyncio
+    import sqlite3
+    import time
+
+    db = tmp_path / "deadline.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db, busy_timeout=0.25)
+    svc = PostBlowoffUnwindWatchService(store, Settings(state_db_path=db))
+
+    holder = sqlite3.connect(db)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        t0 = time.perf_counter()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                svc.run_cycle(_FakePbuMarket([], [], {}), evaluated_at=T0),
+                timeout=0.03,
+            )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.12, f"asyncio.wait_for blocked event loop for {elapsed * 1000:.1f}ms"
+    finally:
+        holder.close()
+        await asyncio.sleep(0.05)
+
+
+def test_pbu_v4_quote_interval_bounds_reject_pre_entry_and_post_expiry_quotes() -> None:
+    """PBU-02: quotes before enrolled_at or after expires_at (even +30s) must never score outcomes."""
+    from dataclasses import replace as dc_replace
+
+    candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    ev = evaluate_pbu_candidate(
+        "BNDUSDT",
+        candles,
+        now=T0,
+        quote=_quote("BNDUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("0.0"),
+    )
+    assert ev.qualified is True
+    ep = create_pbu_episode(symbol="BNDUSDT", base_asset="BND", evaluation=ev, now=T0)
+    off = dc_replace(
+        ep,
+        enrolled_at=T0 + timedelta(minutes=10),
+        expires_at=ep.expires_at + timedelta(minutes=10),
+    )
+
+    def _bar(i: int) -> Candle:
+        opened = T0 + timedelta(hours=i)
+        return Candle(
+            opened_at=opened,
+            closed_at=opened + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=ep.entry_price,
+            high=ep.entry_price,
+            low=ep.entry_price,
+            close=ep.entry_price,
+            volume=D("1000"),
+            closed=True,
+        )
+
+    flat = [_bar(i) for i in range(24)]
+
+    # 1. Pre-enrollment quote (2 minutes before enrolled_at) must NOT trigger target or MFE
+    pre_entry = advance_pbu_episode(
+        off,
+        now=off.enrolled_at + timedelta(minutes=1),
+        quote=_quote(
+            "BNDUSDT",
+            f"{ep.target_price:.4f}",
+            now=off.enrolled_at - timedelta(minutes=2),
+        ),
+        closed_1h_bars=[],
+    )
+    assert pre_entry.state is PbuWatchState.WATCHING
+    assert pre_entry.realized_r is None
+    assert pre_entry.peak_mfe_pct == D("0")
+
+    # 2. Slightly-late post-expiry quote (+30s after expires_at) must NOT score EXPIRED_24H
+    slightly_late = off.expires_at + timedelta(seconds=30)
+    post_exp = advance_pbu_episode(
+        off,
+        now=slightly_late,
+        quote=_quote(
+            "BNDUSDT",
+            f"{ep.entry_price * D('0.96'):.4f}",
+            now=slightly_late,
+        ),
+        closed_1h_bars=flat,
+    )
+    assert post_exp.state is PbuWatchState.INVALIDATED
+    assert post_exp.realized_r is None
+    assert post_exp.coverage_gap_reason == "missing_expiry_market_evidence"
+
+    # 3. Exact-expiry quote (observed_at == expires_at) STILL resolves cleanly as EXPIRED_24H
+    exact_exp = advance_pbu_episode(
+        off,
+        now=off.expires_at,
+        quote=_quote(
+            "BNDUSDT",
+            f"{ep.entry_price * D('0.96'):.4f}",
+            now=off.expires_at,
+        ),
+        closed_1h_bars=flat,
+    )
+    assert exact_exp.state is PbuWatchState.EXPIRED_24H
+    assert exact_exp.realized_r is not None and exact_exp.realized_r > D("0")
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_timeout_504_followed_by_retry_never_creates_duplicate_active_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PBU-01: a timed-out 504 tick whose save_cycle resumes late cannot commit a duplicate watch."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+
+    db = tmp_path / "retry.sqlite3"
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    class _PausedStore(PostBlowoffUnwindWatchStore):
+        def save_cycle(self, *args: Any, **kwargs: Any) -> bool:
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("controlled save wait expired")
+                try:
+                    return super().save_cycle(*args, **kwargs)
+                finally:
+                    completed.set()
+            return super().save_cycle(*args, **kwargs)
+
+    store = _PausedStore(db)
+    token = "isolated-test-token-for-timeout-regression-12345"
+    settings = Settings(
+        state_db_path=db,
+        operator_token=token,
+        post_blowoff_unwind_watch_enabled=True,
+    )
+    service = PostBlowoffUnwindWatchService(store, settings)
+    current = datetime.now(UTC)
+    hour_end = current.replace(minute=0, second=0, microsecond=0)
+    fake = _FakePbuMarket(
+        [_inst("BLURUSDT")],
+        [_quote("BLURUSDT", "1.1200", now=current)],
+        {"BLURUSDT": _blowoff_unwind_candles(hour_end, bars_count=90)},
+    )
+
+    async def _fake_runtime() -> Any:
+        return SimpleNamespace(settings=settings, futures_market=fake)
+
+    real_wait_for = asyncio.wait_for
+
+    async def _short_wait_for(awaitable: Any, timeout: float | None = None) -> Any:
+        assert timeout == 25.0
+        return await real_wait_for(awaitable, timeout=0.08)
+
+    app = FastAPI()
+    app.include_router(portal.portal_router)
+    auth = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(portal, "get_portal_runtime", _fake_runtime)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    monkeypatch.setattr(portal, "_get_pbu_watch_service", lambda *_: service)
+    monkeypatch.setattr(portal.asyncio, "wait_for", _short_wait_for)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_unauth = await client.post("/api/screener/pbu-watch/tick")
+            assert r_unauth.status_code == 401
+
+            r_first = await client.post("/api/screener/pbu-watch/tick", headers=auth)
+            assert r_first.status_code == 504
+            assert entered.is_set()
+            assert store.active_episodes() == []
+
+            r_retry = await client.post("/api/screener/pbu-watch/tick", headers=auth)
+            assert r_retry.status_code == 200
+            assert r_retry.json()["enrolled_count"] == 1
+
+            release.set()
+            assert await asyncio.to_thread(completed.wait, 2.0)
+
+            active_eps = store.active_episodes()
+            assert len(active_eps) == 1
+            assert active_eps[0].symbol == "BLURUSDT"
+    finally:
+        release.set()
+
+
+def test_pbu_store_enforces_single_active_episode_per_symbol_at_db_level(tmp_path: Path) -> None:
+    """PBU-01 DB defense-in-depth: direct duplicate active saves cannot leave 2 WATCHING rows."""
+    db = tmp_path / "unique_active.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    ev = evaluate_pbu_candidate(
+        "DUPUSDT",
+        _blowoff_unwind_candles(T0),
+        now=T0,
+        quote=_quote("DUPUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("0"),
+    )
+    assert ev.qualified is True
+    ep1 = create_pbu_episode(symbol="DUPUSDT", base_asset="DUP", evaluation=ev, now=T0)
+    ep2 = create_pbu_episode(
+        symbol="DUPUSDT", base_asset="DUP", evaluation=ev, now=T0 + timedelta(seconds=5)
+    )
+    assert ep1.episode_id != ep2.episode_id
+    assert store.save_cycle({"cycle_id": "c1", "evaluated_at": T0.isoformat()}, [ep1]) is True
+    assert store.save_cycle({"cycle_id": "c2", "evaluated_at": T0.isoformat()}, [ep2]) is True
+    active = store.active_episodes()
+    assert len(active) == 1
+    assert active[0].episode_id == ep1.episode_id
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_candle_budget_hard_caps_illiquid_active_plus_stage0(tmp_path: Path) -> None:
+    """PBU-03: 20 illiquid active watches + 40 liquid Stage-0 candidates + BTC stays <= 41 calls."""
+    db = tmp_path / "budget.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    ev = evaluate_pbu_candidate(
+        "BASEUSDT",
+        _blowoff_unwind_candles(T0),
+        now=T0,
+        quote=_quote("BASEUSDT", "1.1200"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("0"),
+    )
+    assert ev.qualified is True
+
+    active_names = [f"THIN{i}USDT" for i in range(20)]
+    liquid_names = [f"LIQUID{i}USDT" for i in range(40)]
+    active_eps = [
+        create_pbu_episode(symbol=s, base_asset=s[:-4], evaluation=ev, now=T0 - timedelta(hours=1))
+        for s in active_names
+    ]
+    store.save_cycle({"cycle_id": "active", "evaluated_at": (T0 - timedelta(hours=1)).isoformat()}, active_eps)
+
+    names = active_names + liquid_names + ["BTCUSDT"]
+    quotes = [
+        _quote(s, "1.1200", now=T0, vol_24h="10000" if s in active_names else "45000000")
+        for s in names
+    ]
+
+    class _LimitMarket(_FakePbuMarket):
+        def __init__(self) -> None:
+            super().__init__([_inst(s) for s in names], quotes, {})
+            self.limits: list[int] = []
+            self.fetched: set[str] = set()
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int = 100) -> list[Candle]:
+            self.limits.append(limit)
+            self.fetched.add(instrument.id.symbol)
+            return await super().candles(instrument, interval, limit)
+
+    market = _LimitMarket()
+    svc = PostBlowoffUnwindWatchService(store, Settings(state_db_path=db))
+    cyc = await svc.run_cycle(market, evaluated_at=T0)
+    assert cyc["stage0_selected"] == 20  # 40 budget - 20 illiquid active refreshes
+    assert len(market.limits) == 41  # 20 illiquid active + 20 liquid Stage-0 + 1 BTCUSDT
+    assert set(market.limits) == {99}
+    assert set(active_names).issubset(market.fetched)
+
+
+@pytest.mark.asyncio
+async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full end-to-end ASGI lifecycle: disabled -> enabled -> staging -> TIER_A enroll -> BE + target -> cooldown."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+
+    db = tmp_path / "e2e_state.sqlite3"
+    token = "e2e-operator-secret-token-for-pbu-v4-test-987654"
+    settings = Settings(
+        state_db_path=db,
+        operator_token=token,
+        post_blowoff_unwind_watch_enabled=True,
+    )
+    store = PostBlowoffUnwindWatchStore(db)
+    service = PostBlowoffUnwindWatchService(store, settings)
+
+    # Align cycles to exact current hour so market timestamps match portal runtime cleanly
+    t0 = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)
+    t1 = t0 + timedelta(hours=1)
+    t2 = t0 + timedelta(hours=2)
+
+    btc_t0 = _custom_series_candles(t0, [(60000.0, 60200.0, 59900.0, 60000.0 + i * 10.0) for i in range(90)])
+    btc_t1 = _custom_series_candles(t1, [(60000.0, 60200.0, 59900.0, 60000.0 + i * 10.0) for i in range(90)])
+    btc_t2 = _custom_series_candles(t2, [(60000.0, 60200.0, 59900.0, 60000.0 + i * 10.0) for i in range(90)])
+
+    # Cycle 1 (t0): staged in EXHAUSTION_STAGING (not yet red rejection)
+    c_stage = _blowoff_unwind_candles(t0, peak=1.60, low_base=1.00, final_close=1.12, ret4_positive=True, bars_count=90)
+    m_holder: dict[str, Any] = {
+        "market": _FakePbuMarket(
+            [_inst("BTCUSDT"), _inst("E2EUSDT")],
+            [
+                _quote("BTCUSDT", "60900.0", now=t0, vol_24h="5000000000", chg_24h="0.5"),
+                _quote("E2EUSDT", "1.1200", now=t0, vol_24h="45000000", chg_24h="-18.0"),
+            ],
+            {"BTCUSDT": btc_t0, "E2EUSDT": c_stage},
+        ),
+        "now": t0,
+    }
+
+    async def _fake_runtime() -> Any:
+        return SimpleNamespace(settings=settings, futures_market=m_holder["market"])
+
+    orig_run_cycle = service.run_cycle
+
+    async def _timed_run_cycle(market: Any, *, evaluated_at: datetime | None = None) -> dict[str, Any]:
+        return await orig_run_cycle(market, evaluated_at=evaluated_at or m_holder["now"])
+
+    monkeypatch.setattr(service, "run_cycle", _timed_run_cycle)
+    monkeypatch.setattr(portal, "get_portal_runtime", _fake_runtime)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    monkeypatch.setattr(portal, "_get_pbu_watch_service", lambda *_: service)
+
+    app = FastAPI()
+    app.include_router(portal.portal_router)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Cycle 1: Stage E2EUSDT
+        r1 = await client.post("/api/screener/pbu-watch/tick", headers=auth)
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["staging_count"] == 1
+        assert b1["enrolled_count"] == 0
+        assert b1["btc_ret_6h_pct"] is not None
+
+        # Cycle 2 (t1): Graduate E2EUSDT -> confirmed TIER_A active watch
+        raw_c2 = _blowoff_unwind_candles(t1, peak=1.60, low_base=1.00, final_close=1.12, bars_count=90)
+        c_confirm = [
+            dc_replace(bar, volume=D("2000000")) if 63 <= idx <= 66 else bar
+            for idx, bar in enumerate(raw_c2)
+        ]
+        m_holder["now"] = t1
+        m_holder["market"] = _FakePbuMarket(
+            [_inst("BTCUSDT"), _inst("E2EUSDT")],
+            [
+                _quote("BTCUSDT", "60900.0", now=t1, vol_24h="5000000000", chg_24h="0.5"),
+                _quote("E2EUSDT", "1.1200", now=t1, vol_24h="45000000", chg_24h="-20.0"),
+            ],
+            {"BTCUSDT": btc_t1, "E2EUSDT": c_confirm},
+        )
+        r2 = await client.post("/api/screener/pbu-watch/tick", headers=auth)
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["enrolled_count"] == 1
+        assert b2["enrolled_by_tier"] == {"tier_a": 1}
+
+        snap2 = (await client.get("/api/screener/pbu-watch")).json()
+        assert len(snap2["active"]) == 1
+        ep_dict = snap2["active"][0]
+        assert ep_dict["symbol"] == "E2EUSDT"
+        assert ep_dict["conviction_tier"] == "tier_a"
+        assert ep_dict["prior_staging_cycles"] == 1
+        target_px = D(str(ep_dict["target_price"]))
+
+        # Cycle 3 (t2): Closed post-entry bar hits target -> TARGET_REACHED, summary updated, cooldown blocks re-enroll
+        hit_bar = Candle(
+            opened_at=t1,
+            closed_at=t2 - timedelta(milliseconds=1),
+            open=D("1.1200"),
+            high=D("1.1250"),
+            low=target_px - D("0.01"),
+            close=target_px,
+            volume=D("900000"),
+            closed=True,
+        )
+        m_holder["now"] = t2
+        m_holder["market"] = _FakePbuMarket(
+            [_inst("BTCUSDT"), _inst("E2EUSDT")],
+            [
+                _quote("BTCUSDT", "60900.0", now=t2, vol_24h="5000000000", chg_24h="0.5"),
+                _quote("E2EUSDT", f"{target_px:.4f}", now=t2, vol_24h="55000000", chg_24h="-32.0"),
+            ],
+            {"BTCUSDT": btc_t2, "E2EUSDT": [*c_confirm, hit_bar]},
+        )
+        r3 = await client.post("/api/screener/pbu-watch/tick", headers=auth)
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3["resolved_count"] == 1
+        assert b3["active_count"] == 0
+        assert b3["enrolled_count"] == 0
+        assert b3["rejection_counts"].get("cooldown_active") == 1
+
+        snap3 = (await client.get("/api/screener/pbu-watch")).json()
+        assert snap3["active"] == []
+        assert len(snap3["resolved"]) == 1
+        assert snap3["resolved"][0]["state"] == "target_reached"
+        assert snap3["summary"]["target_reached"] == 1
+        assert snap3["summary"]["by_tier"]["tier_a"]["positive_rate_pct"] == 100.0
+
+
+def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
+    """Verify production compose shadow wiring, strict defaults, and Next.js operator proxy."""
+    import yaml
+
+    compose = yaml.safe_load(Path("compose.yaml").read_text())
+    atlas_svc = compose["services"]["atlas"]
+    env = atlas_svc["environment"]
+    assert env["ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED"] == "${ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED:-true}"
+    assert env["ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES"] == "${ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES:-0}"
+    assert atlas_svc["read_only"] is True
+    assert atlas_svc["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in atlas_svc["security_opt"]
+
+    # Code-level Settings defaults remain safely disabled/strict when env is unset
+    default_settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert default_settings.post_blowoff_unwind_watch_enabled is False
+    assert default_settings.watchlist_unknown_telemetry_grace_cycles == 0
+
+    proxy_read = Path("frontend/app/api/[...path]/route.ts").read_text()
+    assert '"screener/pbu-watch"' in proxy_read
+    proxy_tick = Path("frontend/app/api/screener/pbu-watch/tick/route.ts").read_text()
+    assert '"/api/screener/pbu-watch/tick"' in proxy_tick
+    assert "attachOperatorAuth: true" in proxy_tick

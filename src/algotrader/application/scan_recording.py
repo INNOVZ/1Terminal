@@ -77,6 +77,10 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["coil_trigger_15m_enabled"] = True
     if settings.coil_trigger_15m_futures_hold_enabled:
         config["coil_trigger_15m_futures_hold_enabled"] = True
+    if settings.coil_trigger_15m_shelf_stop_enabled:
+        config["coil_trigger_15m_shelf_stop_enabled"] = True
+    if settings.coil_trigger_15m_recovery_graduation_enabled:
+        config["coil_trigger_15m_recovery_graduation_enabled"] = True
     if settings.emerging_monitoring_enabled:
         config["emerging_monitoring_enabled"] = True
     if settings.family_activation_enabled:

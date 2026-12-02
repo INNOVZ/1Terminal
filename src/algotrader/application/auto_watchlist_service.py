@@ -35,6 +35,7 @@ from algotrader.domain.auto_watchlist import (
     compute_performance_summary,
     directional_return_pct,
     evaluate_auto_watch_episode,
+    update_post_t1_continuation,
 )
 from algotrader.domain.models import Candle, Instrument, Quote
 from algotrader.domain.ports import MarketDataPort
@@ -82,6 +83,7 @@ class AutoWatchlistService:
         *,
         window_hours: int = AUTO_WATCH_WINDOW_HOURS,
         emerging_monitoring: bool = False,
+        unknown_telemetry_grace_cycles: int = 0,
     ) -> None:
         raw_path = db_path or os.environ.get("ATLAS_STATE_DB_PATH", "atlas_state.sqlite3")
         self._db_path = Path(raw_path)
@@ -89,6 +91,7 @@ class AutoWatchlistService:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._window_hours = max(1, int(window_hours))
         self._emerging_monitoring = emerging_monitoring
+        self._unknown_telemetry_grace_cycles = max(0, int(unknown_telemetry_grace_cycles))
         self._lock = Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh_at: datetime | None = None
@@ -248,6 +251,9 @@ class AutoWatchlistService:
             endpoint_obs_at = _opt_dt(meas.get("endpoint_observed_at"))
             last_obs_px = _opt_dec(meas.get("last_observed_price"))
             meas_status = str(meas.get("measurement_status") or "pending")
+            unk_streak = int(meas.get("unknown_telemetry_streak", 0))
+            raw_post_t1 = meas.get("post_t1_continuation")
+            post_t1_cont = dict(raw_post_t1) if isinstance(raw_post_t1, dict) else None
         else:
             # Legacy row without verified measurement metadata
             has_obs = False
@@ -256,6 +262,8 @@ class AutoWatchlistService:
             barrier_cert = False
             endpoint_obs_at = None
             last_obs_px = None
+            unk_streak = 0
+            post_t1_cont = None
             meas_status = (
                 "legacy_unverified"
                 if status not in (AutoWatchStatus.ON_RADAR, AutoWatchStatus.WATCHLIST)
@@ -336,6 +344,8 @@ class AutoWatchlistService:
                 else None
             ),
             radar_activation=radar_activation,
+            unknown_telemetry_streak=unk_streak,
+            post_t1_continuation=post_t1_cont,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -761,19 +771,24 @@ class AutoWatchlistService:
         ref_now: datetime,
     ) -> AutoWatchEpisode:
         next_status, reason, soft_summary, updated_cl = classify_radar_eviction(
-            ep, event=eviction_event, now=ref_now
+            ep,
+            event=eviction_event,
+            now=ref_now,
+            unknown_telemetry_grace_cycles=self._unknown_telemetry_grace_cycles,
         )
         if next_status is AutoWatchStatus.WATCHLIST:
+            is_transient_unk = reason == "transient_unknown_telemetry_grace"
             return replace(
                 ep,
                 status=AutoWatchStatus.WATCHLIST,
                 radar_presence=RadarPresence.EVICTED_FROM_RADAR,
-                radar_status_label="4/5 WATCHLIST",
+                radar_status_label="DATA GRACE WATCH" if is_transient_unk else "4/5 WATCHLIST",
                 eviction_reason=reason,
                 soft_gate_summary=soft_summary,
                 checklist=updated_cl,
                 was_promoted_to_watchlist=True,
                 last_checked_at=ref_now,
+                unknown_telemetry_streak=(ep.unknown_telemetry_streak + 1 if is_transient_unk else 0),
             )
 
         raw_cand = eviction_event.get("candidate") if isinstance(eviction_event, Mapping) else None
@@ -871,6 +886,7 @@ class AutoWatchlistService:
 
         # Apply explicit episode-matched evictions (e.g. SUPERSEDED old thesis) BEFORE enrolling
         # newly published candidates so a <6h thesis replacement is never swallowed by dedup.
+        applied_eviction_episode_ids: set[str] = set()
         if evictions_by_episode_id:
             with self._lock, self._get_connection() as conn:
                 rows = conn.execute(
@@ -892,6 +908,9 @@ class AutoWatchlistService:
                             ep, eviction_event=ev_for_ep, ref_now=ref_now
                         )
                         self._upsert_episode_locked(conn, updated)
+                        applied_eviction_episode_ids.add(ep.episode_id)
+                        if ep.radar_episode_id:
+                            applied_eviction_episode_ids.add(ep.radar_episode_id)
 
         for opp in published_opportunities:
             enrolled_ep = self.enroll_candidate(opp, published_at=ref_now, scan_id=scan_id)
@@ -930,6 +949,11 @@ class AutoWatchlistService:
                     if live_for_sym is not None
                     else None
                 )
+
+                # Skip episodes whose explicit eviction was already applied in the pre-enrollment
+                # pass of this same scan (prevents double-incrementing transient grace streaks).
+                if ep_known_ids & applied_eviction_episode_ids and live_for_ep is None:
+                    continue
 
                 # If this exact episode was explicitly evicted (including SUPERSEDED by a newer
                 # thesis on the same symbol), apply its eviction instead of keeping it ON_RADAR.
@@ -1286,12 +1310,19 @@ class AutoWatchlistService:
 
             all_eps = self.list_episodes(now=ref_now)
             live_eps = [e for e in all_eps if e.is_live_tracked]
-            if not live_eps:
+            post_t1_eps = [
+                e
+                for e in all_eps
+                if e.status is AutoWatchStatus.TARGET_REACHED
+                and e.resolved_at is not None
+                and e.expires_at + timedelta(hours=1) >= ref_now
+            ]
+            if not live_eps and not post_t1_eps:
                 self._last_refresh_at = ref_now
                 return all_eps
 
             inst_map = {inst.id.symbol: inst for inst in instruments}
-            active_symbols = sorted({e.symbol for e in live_eps})
+            active_symbols = sorted({e.symbol for e in (*live_eps, *post_t1_eps)})
 
             # 1. Reuse fresh Stage-0 quotes when available (ALFA v3.7 P0-4 saves 55 weight);
             # fall back to live bulk quotes ONLY for symbols missing from preloaded_quotes.
@@ -1320,10 +1351,11 @@ class AutoWatchlistService:
             #    eliminating 55-bar EMA50 warmup bias while keeping ON_RADAR refresh to 1 candle call/symbol).
             earliest_by_symbol: dict[str, datetime] = {}
             needs_4h_ema_symbols: set[str] = set()
-            for ep in live_eps:
+            for ep in (*live_eps, *post_t1_eps):
+                anchor_dt = ep.resolved_at if (ep.status is AutoWatchStatus.TARGET_REACHED and ep.resolved_at is not None) else ep.published_at
                 prev = earliest_by_symbol.get(ep.symbol)
-                if prev is None or ep.published_at < prev:
-                    earliest_by_symbol[ep.symbol] = ep.published_at
+                if prev is None or anchor_dt < prev:
+                    earliest_by_symbol[ep.symbol] = anchor_dt
                 if (
                     ep.status is AutoWatchStatus.WATCHLIST
                     and ep.direction.lower() != "short"
@@ -1382,6 +1414,24 @@ class AutoWatchlistService:
                         now=ref_now,
                     )
                     self._upsert_episode_locked(conn, updated)
+                for ep in post_t1_eps:
+                    q_pair = live_quotes.get(ep.symbol)
+                    cont_px = q_pair[0] if q_pair is not None else None
+                    cont_obs_at = q_pair[1] if q_pair is not None else None
+                    cont_bars = (
+                        candles_by_symbol.get(ep.symbol)
+                        or (preloaded_candles_1h.get(ep.symbol) if preloaded_candles_1h else None)
+                        or ()
+                    )
+                    cont_updated = update_post_t1_continuation(
+                        ep,
+                        candles=cont_bars,
+                        live_price=cont_px,
+                        live_observed_at=cont_obs_at,
+                        now=ref_now,
+                    )
+                    if cont_updated.post_t1_continuation != ep.post_t1_continuation:
+                        self._upsert_episode_locked(conn, cont_updated)
 
             self._last_refresh_at = ref_now
             return self.list_episodes(now=ref_now)

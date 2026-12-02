@@ -214,6 +214,8 @@ class AutoWatchEpisode:
     policy_version: str | None = None
     radar_episode_id: str | None = None
     radar_activation: dict[str, Any] | None = None
+    unknown_telemetry_streak: int = 0
+    post_t1_continuation: dict[str, Any] | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -261,6 +263,8 @@ class AutoWatchEpisode:
                 str(self.last_observed_price) if self.last_observed_price is not None else None
             ),
             "measurement_status": self.measurement_status,
+            "unknown_telemetry_streak": self.unknown_telemetry_streak,
+            "post_t1_continuation": self.post_t1_continuation,
         }
 
     def as_dict(self, *, now: datetime | None = None) -> dict[str, Any]:
@@ -424,6 +428,7 @@ class AutoWatchEpisode:
             "radar_activation": self._wire_radar_activation(
                 observed_price=self.resolved_price if self.is_resolved else self.last_observed_price
             ),
+            "post_t1_continuation": self.post_t1_continuation,
         }
 
     def _wire_radar_activation(
@@ -620,12 +625,16 @@ def classify_radar_eviction(
     *,
     event: Mapping[str, Any] | None,
     now: datetime,
+    unknown_telemetry_grace_cycles: int = 0,
 ) -> tuple[AutoWatchStatus, str, str | None, tuple[dict[str, Any], ...]]:
     """Decide whether a candidate evicted from 5/5 Radar qualifies for the 48h Potential Watchlist.
 
     Promotes to WATCHLIST ONLY when:
       1. Episode is still inside its 48h window.
-      2. Eviction was NOT a hard termination (stop hit, target hit, expiry, value-area loss, unknown data).
+      2. Eviction was NOT a hard termination (stop hit, target hit, expiry, value-area loss, unknown data),
+         except when `unknown_telemetry_grace_cycles > 0` explicitly grants bounded private-watchlist
+         grace for transient unknown/unavailable refresh telemetry (while still strictly evicting
+         the candidate from public 5/5 ON_RADAR).
       3. All 4 structural gates (Trend, Anti-Chasing, Value Acceptance, Volatility Compression)
          are positively verified (`passed == True`).
       4. Only Smart Money Absorption failed AND the flow dip is soft (not acute liquidation or
@@ -645,12 +654,17 @@ def classify_radar_eviction(
     raw_cand = event.get("candidate")
     cand: Mapping[str, Any] = raw_cand if isinstance(raw_cand, Mapping) else {}
     checklist = _clean_checklist(cand.get("checklist")) or episode.checklist
+    grace_limit = max(0, int(unknown_telemetry_grace_cycles))
 
     if state == "COMPLETED_TARGET" or "target_reached" in reason:
         return AutoWatchStatus.TARGET_REACHED, reason, None, checklist
     if "stop_loss_breached" in reason or state == "STOP_HIT":
         return AutoWatchStatus.STOP_BREACHED, reason, None, checklist
-    if state in HARD_TERMINATION_STATES or reason in HARD_INVALIDATION_REASONS:
+
+    is_transient_unavailable = reason == "radar_data_unavailable" and grace_limit > 0
+    if state in HARD_TERMINATION_STATES or (
+        reason in HARD_INVALIDATION_REASONS and not is_transient_unavailable
+    ):
         return AutoWatchStatus.HARD_INVALIDATED, reason, None, checklist
 
     cur_px = _to_dec(cand.get("current_price")) or episode.last_observed_price or episode.last_price
@@ -672,12 +686,43 @@ def classify_radar_eviction(
 
     failed_items = [item for item in checklist if not item["passed"] or item["status"] != "passed"]
     if not failed_items:
+        if is_transient_unavailable:
+            next_streak = episode.unknown_telemetry_streak + 1
+            if next_streak <= grace_limit:
+                return (
+                    AutoWatchStatus.WATCHLIST,
+                    "transient_unknown_telemetry_grace",
+                    f"Telemetry unavailable ({next_streak}/{grace_limit}); monitoring privately",
+                    checklist,
+                )
+            return AutoWatchStatus.HARD_INVALIDATED, "radar_data_unavailable", None, checklist
         return AutoWatchStatus.WATCHLIST, reason, "Structure 5/5 intact", checklist
 
     failed_titles = {item["title"] for item in failed_items}
     unknown_items = [item for item in checklist if item["status"] == "unknown"]
-    if unknown_items:
-        return AutoWatchStatus.HARD_INVALIDATED, "unknown_telemetry_at_eviction", None, checklist
+    if unknown_items or is_transient_unavailable:
+        explicit_failed_titles = {
+            item["title"]
+            for item in failed_items
+            if item["status"] != "unknown"
+        }
+        no_structural_failure = not explicit_failed_titles or is_soft_only_checklist_failure(
+            explicit_failed_titles, setup_label=episode.setup_label
+        )
+        next_streak = episode.unknown_telemetry_streak + 1
+        if grace_limit > 0 and no_structural_failure and next_streak <= grace_limit:
+            return (
+                AutoWatchStatus.WATCHLIST,
+                "transient_unknown_telemetry_grace",
+                f"Telemetry unavailable ({next_streak}/{grace_limit}); monitoring privately",
+                checklist,
+            )
+        return (
+            AutoWatchStatus.HARD_INVALIDATED,
+            "radar_data_unavailable" if is_transient_unavailable and not unknown_items else "unknown_telemetry_at_eviction",
+            None,
+            checklist,
+        )
 
     is_recovery_family = episode.setup_label == "RECOVERY_RECLAIM_LONG"
     if not is_soft_only_checklist_failure(failed_titles, setup_label=episode.setup_label):
@@ -1360,6 +1405,7 @@ def evaluate_auto_watch_episode(
             coverage_complete=certified,
             coverage_gaps=gaps,
             measurement_status="tracking",
+            unknown_telemetry_streak=0,
         )
 
     # No valid live quote: update only from observed post-publication candles if present
@@ -1431,6 +1477,95 @@ def evaluate_auto_watch_episode(
         coverage_gaps=gaps,
         measurement_status="tracking" if has_obs else "pending",
     )
+
+
+def update_post_t1_continuation(
+    episode: AutoWatchEpisode,
+    *,
+    candles: Sequence[Candle],
+    live_price: Decimal | None,
+    now: datetime,
+    live_observed_at: datetime | None = None,
+) -> AutoWatchEpisode:
+    """Update read-only post-T1 continuation telemetry without altering resolution or early-capture metrics.
+
+    Strictly uses candles whose `opened_at >= episode.resolved_at` (never candles spanning T1)
+    and live quotes observed at or after `episode.resolved_at`. Keeps missing coverage explicit.
+    """
+    if episode.status is not AutoWatchStatus.TARGET_REACHED or episode.resolved_at is None:
+        return episode
+    ref_now = now.astimezone(UTC)
+    if ref_now > episode.expires_at + timedelta(hours=1):
+        return episode
+    if episode.signal_price <= Decimal("0"):
+        return episode
+
+    is_short = episode.direction.lower() == "short"
+    existing = dict(episode.post_t1_continuation or {})
+    best_px = _to_dec(existing.get("max_price")) or episode.resolved_price or episode.target_1
+    t2_reached = bool(existing.get("t2_reached", False))
+    t2_at: str | None = existing.get("t2_reached_at")
+    t3_reached = bool(existing.get("t3_reached", False))
+    t3_at: str | None = existing.get("t3_reached_at")
+    had_prior_obs = existing.get("coverage_status") == "observed"
+    new_obs_count = 0
+
+    def _absorb(px: Decimal, at_dt: datetime) -> None:
+        nonlocal best_px, t2_reached, t2_at, t3_reached, t3_at, new_obs_count
+        if not px.is_finite() or px <= Decimal("0"):
+            return
+        new_obs_count += 1
+        if (is_short and px < best_px) or (not is_short and px > best_px):
+            best_px = px
+        if episode.target_2 is not None and not t2_reached:
+            if (is_short and px <= episode.target_2) or (not is_short and px >= episode.target_2):
+                t2_reached = True
+                t2_at = at_dt.astimezone(UTC).isoformat()
+        if episode.target_3 is not None and not t3_reached:
+            if (is_short and px <= episode.target_3) or (not is_short and px >= episode.target_3):
+                t3_reached = True
+                t3_at = at_dt.astimezone(UTC).isoformat()
+
+    # Strictly post-T1 closed candles only (`opened_at >= resolved_at`): never credit a spanning bar!
+    for c in sorted(
+        (
+            b
+            for b in candles
+            if b.closed
+            and b.opened_at >= episode.resolved_at
+            and b.closed_at <= min(ref_now, episode.expires_at)
+        ),
+        key=lambda b: b.closed_at,
+    ):
+        _absorb(c.low if is_short else c.high, c.closed_at)
+
+    live_at = (live_observed_at or ref_now).astimezone(UTC)
+    if (
+        live_price is not None
+        and live_price.is_finite()
+        and live_price > Decimal("0")
+        and episode.resolved_at <= live_at <= episode.expires_at
+    ):
+        _absorb(live_price, live_at)
+
+    has_post_obs = had_prior_obs or new_obs_count > 0
+    max_ret = directional_return_pct(
+        direction=episode.direction,
+        reference_price=episode.signal_price,
+        price=best_px,
+    )
+    payload = {
+        "coverage_status": "observed" if has_post_obs else "missing_post_t1_observations",
+        "max_price": str(best_px),
+        "max_return_from_signal_pct": float(max_ret),
+        "t2_reached": t2_reached,
+        "t2_reached_at": t2_at,
+        "t3_reached": t3_reached,
+        "t3_reached_at": t3_at,
+        "observed_through": min(ref_now, episode.expires_at).isoformat() if has_post_obs else None,
+        "semantics": "Strictly post-T1 continuation telemetry only; never alters early-capture or T1 resolution metrics.",
+    }
+    return replace(episode, post_t1_continuation=payload)
 
 
 def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:

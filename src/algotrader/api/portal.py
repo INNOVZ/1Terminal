@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import secrets
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -22,6 +23,7 @@ from algotrader.application.auto_watchlist_service import AutoWatchlistService
 from algotrader.application.bearish_continuation import publication_inputs_current
 from algotrader.application.early_recovery import recovery_publication_inputs_current
 from algotrader.application.kinetic_scout_service import KineticScoutService
+from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
 from algotrader.application.radar_service import reconcile_radar_cohort
 from algotrader.application.top_gainer_short_watch import TopGainerShortWatchService
 from algotrader.application.watchlist_service import WatchlistService
@@ -37,6 +39,7 @@ from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_
 from algotrader.domain.radar_lifecycle import (
     RadarLifecycleState,
     same_radar_episode,
+    should_preserve_in_profit_same_direction_thesis,
 )
 from algotrader.domain.screener_policy import (
     SCREENING_POLICY_VERSION as SCREENING_POLICY_VERSION,
@@ -46,6 +49,7 @@ from algotrader.domain.screener_policy import (
 )
 from algotrader.domain.watchlist_models import WatchlistItem, WatchlistPriority, WyckoffStage
 from algotrader.infrastructure.persistence import atomic_write_json
+from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.runtime import Runtime, build_runtime
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
@@ -68,6 +72,9 @@ _auto_watchlist_service: AutoWatchlistService | None = None
 _auto_watchlist_backfilled: bool = False
 _short_watch_lock = asyncio.Lock()
 _short_watch_service: TopGainerShortWatchService | None = None
+_pbu_watch_lock = asyncio.Lock()
+_pbu_watch_init_lock = threading.Lock()
+_pbu_watch_service: PostBlowoffUnwindWatchService | None = None
 _kinetic_scout_task: asyncio.Task[None] | None = None
 _kinetic_scout_service: KineticScoutService | None = None
 
@@ -89,7 +96,13 @@ def _get_auto_watchlist_service(runtime: Runtime | None = None) -> AutoWatchlist
     if _auto_watchlist_service is None:
         raw_db_path = getattr(settings, "state_db_path", None)
         db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
-        _auto_watchlist_service = AutoWatchlistService(db_path, emerging_monitoring=getattr(settings,"emerging_monitoring_enabled",False) is True)
+        _auto_watchlist_service = AutoWatchlistService(
+            db_path,
+            emerging_monitoring=getattr(settings, "emerging_monitoring_enabled", False) is True,
+            unknown_telemetry_grace_cycles=int(
+                getattr(settings, "watchlist_unknown_telemetry_grace_cycles", 0) or 0
+            ),
+        )
     if not _auto_watchlist_backfilled:
         _auto_watchlist_backfilled = True
         events_dir = Path("data/radar_events")
@@ -141,6 +154,35 @@ async def _run_short_watch_cycle() -> dict[str, Any]:
             runtime.futures_market,
             derivatives_port=runtime.futures_market,
         )
+
+
+def _get_pbu_watch_service(runtime: Runtime | None = None) -> PostBlowoffUnwindWatchService:
+    global _pbu_watch_service
+    with _pbu_watch_init_lock:
+        if _pbu_watch_service is None:
+            settings = runtime.settings if runtime is not None else load_settings()
+            store = PostBlowoffUnwindWatchStore(settings.state_db_path)
+            top_gainer_store = TopGainerShortWatchStore(settings.state_db_path)
+            _pbu_watch_service = PostBlowoffUnwindWatchService(
+                store, settings, top_gainer_store=top_gainer_store
+            )
+        elif runtime is not None:
+            _pbu_watch_service.settings = runtime.settings
+        return _pbu_watch_service
+
+
+async def _run_pbu_watch_cycle() -> dict[str, Any]:
+    async with _pbu_watch_lock:
+        runtime = await get_portal_runtime()
+        if not runtime.settings.post_blowoff_unwind_watch_enabled:
+            return {
+                "status": "disabled",
+                "enabled": False,
+                "shadow_only": True,
+                "live_radar_unaffected": True,
+            }
+        service = await asyncio.to_thread(_get_pbu_watch_service, runtime)
+        return await service.run_cycle(runtime.futures_market)
 
 
 async def get_portal_runtime(settings: Settings | None = None) -> Runtime:
@@ -892,6 +934,22 @@ async def _do_crypto_screen_locked(
             if same_episode:
                 if base in retained_by_base:
                     final_opps.append(retained_by_base.pop(base))
+            elif base in retained_by_base and should_preserve_in_profit_same_direction_thesis(
+                retained_by_base[base], fresh
+            ):
+                preserved = retained_by_base.pop(base)
+                final_opps.append(preserved)
+                radar_events.append(
+                    {
+                        "symbol": preserved.get("symbol"),
+                        "at": now.isoformat(),
+                        "state": "PRESERVED_IN_PROFIT_THESIS",
+                        "retained": True,
+                        "reason": "same_direction_in_profit_thesis_preserved",
+                        "suppressed_setup_label": fresh.get("setup_label"),
+                        "candidate": {k: v for k, v in preserved.items() if k != "candles"},
+                    }
+                )
             else:
                 if not fresh.get("requalification_evidence"):
                     record_radar_publication(
@@ -1255,6 +1313,11 @@ async def _screener_cron_loop(interval_hours: int = 1) -> None:
                 await _run_short_watch_cycle()
             except Exception:
                 logging.getLogger(__name__).exception("Top-gainer short-watch cycle failed")
+            if load_settings().post_blowoff_unwind_watch_enabled:
+                try:
+                    await asyncio.wait_for(_run_pbu_watch_cycle(), timeout=25.0)
+                except Exception:
+                    logging.getLogger(__name__).exception("Shadow PBU watch cycle failed")
         except Exception as init_exc:
             print(f"❌ [Cron] Initial startup refresh error: {init_exc}")
 
@@ -1293,6 +1356,11 @@ async def _screener_cron_loop(interval_hours: int = 1) -> None:
                 await _run_short_watch_cycle()
             except Exception:
                 logging.getLogger(__name__).exception("Top-gainer short-watch cycle failed")
+            if load_settings().post_blowoff_unwind_watch_enabled:
+                try:
+                    await asyncio.wait_for(_run_pbu_watch_cycle(), timeout=25.0)
+                except Exception:
+                    logging.getLogger(__name__).exception("Shadow PBU watch cycle failed")
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -1375,15 +1443,27 @@ async def _merge_scout_promotions(
         await asyncio.to_thread(atomic_write_json, Path("data/screener_latest.json"), updated)
 
 
+def _next_kinetic_scout_tick_epoch(now_ts: float) -> int:
+    """Return the next UTC epoch aligned to :06, :16, :31, or :46 (avoiding :00..:05 hourly sweep).
+
+    Running at :06 catches top-of-hour (:45 -> :00) 15m cross-and-hold breakouts before the
+    :15 candle closes while staying outside the :00..:05 full-universe sweep window.
+    """
+    hour_start = (int(now_ts) // 3600) * 3600
+    for minute in (6, 16, 31, 46):
+        candidate = hour_start + minute * 60
+        if candidate > now_ts + 1.0:
+            return candidate
+    return hour_start + 3600 + 6 * 60
+
+
 async def _kinetic_scout_loop() -> None:
-    """Aligned :16/:31/:46 UTC 15-minute Kinetic Scout loop (skips :01 full-sweep window)."""
+    """Aligned :06/:16/:31/:46 UTC 15-minute Kinetic Scout loop (avoids :00..:05 full-sweep window)."""
     global _kinetic_scout_service
     while True:
         try:
             now = datetime.now(UTC)
-            # Next quarter-hour + 60s (:01, :16, :31, :46)
-            epoch = int(now.timestamp())
-            next_q = ((epoch // 900) + 1) * 900 + 60
+            next_q = _next_kinetic_scout_tick_epoch(now.timestamp())
             delay = max(5.0, float(next_q - now.timestamp()))
             await asyncio.sleep(delay)
             tick_now = datetime.now(UTC)
@@ -1436,7 +1516,7 @@ def start_screener_cron(interval_hours: int = 1) -> None:
 async def stop_portal() -> None:
     """Cancel scans before closing their shared public-data clients."""
     global _cron_task, _screener_task, _kinetic_scout_task, _kinetic_scout_service
-    global _shared_runtime, _cached_instruments, _short_watch_service
+    global _shared_runtime, _cached_instruments, _short_watch_service, _pbu_watch_service
     global _auto_watchlist_service, _auto_watchlist_backfilled
     global _cache_timestamp, _last_cron_run, _next_cron_run
     global _episode_roster, _episode_policy_version, _episode_macro_narrative
@@ -1451,6 +1531,7 @@ async def stop_portal() -> None:
     _kinetic_scout_task = None
     _kinetic_scout_service = None
     _short_watch_service = None
+    _pbu_watch_service = None
     _auto_watchlist_service = None
     _auto_watchlist_backfilled = False
     async with _runtime_lock:
@@ -1480,6 +1561,22 @@ async def trigger_short_watch_tick(authorization: str | None = Header(default=No
     """Operator-only manual cycle; public readers cannot enqueue market scans."""
     _require_operator_auth(authorization)
     return await _run_short_watch_cycle()
+
+
+@portal_router.get("/screener/pbu-watch")
+async def get_pbu_watch() -> dict[str, Any]:
+    """Returns shadow-only Post-Blow-Off Unwind watch episodes (never alters live 5/5 Radar)."""
+    return await asyncio.to_thread(lambda: _get_pbu_watch_service().snapshot())
+
+
+@portal_router.post("/screener/pbu-watch/tick")
+async def trigger_pbu_watch_tick(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Operator-only manual cycle for shadow PBU watch; disabled by default."""
+    _require_operator_auth(authorization)
+    try:
+        return await asyncio.wait_for(_run_pbu_watch_cycle(), timeout=25.0)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Shadow PBU watch cycle timed out") from exc
 
 
 @portal_router.get("/screener/cron/status")

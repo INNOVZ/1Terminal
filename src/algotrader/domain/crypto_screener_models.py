@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from algotrader.domain.models import Direction, Instrument
 from algotrader.domain.plan_diagnostics import BracketContext, describe_plan
@@ -126,6 +126,46 @@ class CryptoScreenerScoreBreakdown:
 
 
 @dataclass(frozen=True, slots=True)
+class CoilGraduationEvidence:
+    """Typed, verified proof of bounded 15m coil graduation (controls explicit net-R:R policy)."""
+
+    verified: bool
+    mode: Literal["futures_hold", "spot_cross"]
+    require_hold: bool
+    frozen_trigger: Decimal
+    entry_price: Decimal
+    breakout_stop: Decimal
+    stop_anchor: Literal["15m_breakout_shelf", "frozen_breakout_stop"]
+    shelf_low: Decimal
+    target_1: Decimal
+    target_2: Decimal
+    net_rr_t2: Decimal
+    gross_rr_t2: Decimal
+    spot_aligned: bool
+    confirmed_at: datetime
+    staging_episode_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "verified": self.verified,
+            "mode": self.mode,
+            "require_hold": self.require_hold,
+            "frozen_trigger": str(self.frozen_trigger),
+            "entry_price": str(self.entry_price),
+            "breakout_stop": str(self.breakout_stop),
+            "stop_anchor": self.stop_anchor,
+            "shelf_low": str(self.shelf_low),
+            "target_1": str(self.target_1),
+            "target_2": str(self.target_2),
+            "net_rr_t2": str(self.net_rr_t2),
+            "gross_rr_t2": str(self.gross_rr_t2),
+            "spot_aligned": self.spot_aligned,
+            "confirmed_at": self.confirmed_at.isoformat(),
+            "staging_episode_id": self.staging_episode_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class CryptoOpportunity:
     """A ranked, actionable trade opportunity discovered by the multi-factor crypto screener."""
 
@@ -195,6 +235,7 @@ class CryptoOpportunity:
     room_limited: bool | None = None
     overhead_vpvr_status: str | None = None
     resistance_state: str | None = None
+    coil_graduation_evidence: CoilGraduationEvidence | None = None
 
     def as_dict(self) -> dict[str, object]:
         tick = self.instrument.price_tick
@@ -321,6 +362,8 @@ class CryptoOpportunity:
             result["transition_snapshot"] = self.transition_snapshot
         if self.activation_evidence is not None:
             result["activation_evidence"] = self.activation_evidence
+        if self.coil_graduation_evidence is not None:
+            result["coil_graduation_evidence"] = self.coil_graduation_evidence.as_dict()
         return result
 
 
