@@ -143,6 +143,25 @@ ZERO = Decimal("0")
 ONE = Decimal("1")
 HUNDRED = Decimal("100")
 
+
+def _btc_cascade_context(btc_candles_1h: Sequence[Candle]) -> tuple[Decimal, bool]:
+    btc_ret_1h = _return_over(btc_candles_1h, 1) if len(btc_candles_1h) >= 2 else ZERO
+    btc_ret_4h = _return_over(btc_candles_1h, 4) if len(btc_candles_1h) >= 5 else ZERO
+    btc_ret_12h = _return_over(btc_candles_1h, 12) if len(btc_candles_1h) >= 13 else ZERO
+    btc_ret_24h = _return_over(btc_candles_1h, 24) if len(btc_candles_1h) >= 25 else ZERO
+    btc_below_ema200_1h = False
+    if len(btc_candles_1h) >= 200:
+        btc_ema200_1h = ema([c.close for c in btc_candles_1h], 200)[-1]
+        btc_below_ema200_1h = btc_candles_1h[-1].close < btc_ema200_1h * Decimal("0.975")
+    is_btc_cascade = (
+        btc_ret_1h <= Decimal("-0.025")
+        or btc_ret_4h <= Decimal("-0.045")
+        or btc_ret_24h <= Decimal("-0.050")
+        or (btc_ret_12h <= Decimal("-0.035") and btc_below_ema200_1h)
+    )
+    return btc_ret_1h, is_btc_cascade
+
+
 def _select_canonical_pairs(
     instruments: Sequence[Instrument],
     quotes_by_symbol: dict[str, Quote],
@@ -578,21 +597,7 @@ class CryptoOpportunityScreener:
         if btc_inst is not None:
             btc_candles_1h = await market.candles(btc_inst, "1h", 240)
 
-        # BTC Velocity Liquidation Cascade & Sustained Bleed check (ALFA v3.7 P1-3)
-        btc_ret_1h = _return_over(btc_candles_1h, 1) if len(btc_candles_1h) >= 2 else ZERO
-        btc_ret_4h = _return_over(btc_candles_1h, 4) if len(btc_candles_1h) >= 5 else ZERO
-        btc_ret_12h = _return_over(btc_candles_1h, 12) if len(btc_candles_1h) >= 13 else ZERO
-        btc_ret_24h = _return_over(btc_candles_1h, 24) if len(btc_candles_1h) >= 25 else ZERO
-        btc_below_ema200_1h = False
-        if len(btc_candles_1h) >= 200:
-            btc_ema200_1h = ema([c.close for c in btc_candles_1h], 200)[-1]
-            btc_below_ema200_1h = btc_candles_1h[-1].close < btc_ema200_1h * Decimal("0.975")
-        is_btc_cascade = (
-            btc_ret_1h <= Decimal("-0.025")
-            or btc_ret_4h <= Decimal("-0.045")
-            or btc_ret_24h <= Decimal("-0.050")
-            or (btc_ret_12h <= Decimal("-0.035") and btc_below_ema200_1h)
-        )
+        btc_ret_1h, is_btc_cascade = _btc_cascade_context(btc_candles_1h)
 
         # 4. Stage 1: Vectorized In-Memory Screening (Zero External Derivatives Latency)
         semaphore = asyncio.Semaphore(15)
@@ -1164,6 +1169,53 @@ class CryptoOpportunityScreener:
             self._note(opp.instrument.id.symbol, "curation", "published" if id(opp) in final_ids else "desk_cap")
         self.scan_counts["returned"] = len(final_opps)
         return final_opps
+
+    async def evaluate_symbol_inspection(
+        self,
+        *,
+        instrument: Instrument,
+        quote: Quote,
+        market: MarketDataPort,
+        candles: tuple[Sequence[Candle], Sequence[Candle], Sequence[Candle]],
+        btc_candles: Sequence[Candle],
+        macro_context: MacroSentimentContext,
+        derivatives: DerivativesSnapshot | None,
+        decision_at: datetime,
+    ) -> list[CryptoOpportunity]:
+        """Run the instrument evaluator on a fresh instance with preloaded market inputs."""
+        self._decision_at = decision_at
+        self._recovery_decision_at[instrument.id.symbol] = decision_at
+        btc_ret, cascade = _btc_cascade_context(btc_candles)
+
+        async def evaluate(mode: ScreenerMode, direction: Direction | None = None) -> list[CryptoOpportunity]:
+            return await self._evaluate_single(
+                inst=instrument,
+                quote=quote,
+                market=market,
+                derivatives_port=None,
+                btc_candles=btc_candles,
+                macro_context=macro_context,
+                mode=mode,
+                target_direction=direction,
+                is_btc_cascade=cascade,
+                btc_ret_1h=btc_ret,
+                preloaded_candles=candles,
+                explicit_derivatives=derivatives,
+            )
+
+        setups = await evaluate(ScreenerMode.ALL)
+        if self._settings.bearish_continuation_enabled and not setups:
+            # There is no previously admitted Stage 1 short to refresh for an
+            # inspection. The supplied book and bars have already been checked.
+            self._continuation_current[instrument.id.symbol] = {
+                "status": "current",
+                "decision_at": decision_at,
+            }
+            try:
+                setups = await evaluate(ScreenerMode.DISTRIBUTION, Direction.SHORT)
+            finally:
+                self._continuation_current.pop(instrument.id.symbol, None)
+        return setups
 
     async def _evaluate_single(
         self,

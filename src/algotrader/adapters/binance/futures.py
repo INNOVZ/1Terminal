@@ -297,10 +297,39 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             self._client.request("GET", "/fapi/v1/premiumIndex"),
             return_exceptions=True,
         )
-        tickers_list = results[0] if isinstance(results[0], list) else []
-        books_list = results[1] if isinstance(results[1], list) else []
-        premiums_list = results[2] if isinstance(results[2], list) else []
+        return self._parse_quotes(
+            wanted,
+            results[0] if isinstance(results[0], list) else [],
+            results[1] if isinstance(results[1], list) else [],
+            results[2] if isinstance(results[2], list) else [],
+        )
 
+    async def symbol_quote(self, instrument: Instrument) -> Quote | None:
+        """Fetch the same quote components without the full-universe request weights."""
+        symbol = instrument.id.symbol
+        params = {"symbol": symbol}
+        results = await asyncio.gather(
+            self._client.request("GET", self.ticker_24h_path, params=params),
+            self._client.request("GET", self.book_ticker_path, params=params),
+            self._client.request("GET", "/fapi/v1/premiumIndex", params=params),
+            return_exceptions=True,
+        )
+        ticker, book, premium = results
+        quotes = self._parse_quotes(
+            {symbol},
+            [ticker] if isinstance(ticker, dict) else [],
+            [book] if isinstance(book, dict) else [],
+            [premium] if isinstance(premium, dict) else [],
+        )
+        return next(iter(quotes), None)
+
+    def _parse_quotes(
+        self,
+        wanted: set[str],
+        tickers_list: Sequence[dict[str, Any]],
+        books_list: Sequence[dict[str, Any]],
+        premiums_list: Sequence[dict[str, Any]],
+    ) -> list[Quote]:
         tickers_by_symbol = {
             str(item["symbol"]): item
             for item in tickers_list

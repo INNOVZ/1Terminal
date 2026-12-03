@@ -2,6 +2,7 @@
 
 import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
 
+import Link from "next/link";
 import { useState, useMemo, useCallback, memo } from "react";
 import { Search, ShieldCheck, X } from "lucide-react";
 import type { Candle } from "./TradingChart";
@@ -692,9 +693,28 @@ export interface UniverseToken {
   tick_size: string;
 }
 
+export interface SidebarShadowShort {
+  episode_id: string;
+  symbol: string;
+  base_asset: string;
+  track: string;
+  conviction_tier: string;
+  entry_price: number;
+  stop_price: number;
+  target_price: number;
+  latest_price: number;
+  current_return_pct: number;
+  peak_mfe_pct: number;
+  worst_mae_pct: number;
+  prior_staging_cycles: number;
+  enrolled_at: string;
+  expires_at: string;
+}
+
 export interface CandidateSidebarProps {
   opportunities: Opportunity[];
   watchlistEpisodes?: SidebarWatchlistEpisode[];
+  shadowShorts?: SidebarShadowShort[];
   universeTokens?: UniverseToken[];
   activeSymbol: string;
   onSelect: (opp: Opportunity) => void;
@@ -707,6 +727,7 @@ export interface CandidateSidebarProps {
 function CandidateSidebar({
   opportunities,
   watchlistEpisodes = [],
+  shadowShorts = [],
   universeTokens = [],
   activeSymbol,
   onSelect,
@@ -716,7 +737,7 @@ function CandidateSidebar({
   priceChanges24h,
 }: CandidateSidebarProps) {
   const [search, setSearch] = useState("");
-  const [manualFilter, setManualFilter] = useState<"ALL" | "LONGS" | "SHORTS" | "WATCHLIST" | null>(null);
+  const [manualFilter, setManualFilter] = useState<"ALL" | "LONGS" | "SHORTS" | "WATCHLIST" | "SHADOW" | null>(null);
 
   const normalizedQuery = search.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -727,7 +748,7 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  const filter: "ALL" | "LONGS" | "SHORTS" | "WATCHLIST" =
+  const filter: "ALL" | "LONGS" | "SHORTS" | "WATCHLIST" | "SHADOW" =
     manualFilter ?? (opportunities.length === 0 && disjointWatchlist.length > 0 ? "WATCHLIST" : "ALL");
 
   // Memoize counts across tabs to avoid re-filtering on every keystroke
@@ -746,12 +767,13 @@ function CandidateSidebar({
       longs,
       shorts,
       watchlist: disjointWatchlist.length,
+      shadow: shadowShorts.length,
     };
-  }, [opportunities, disjointWatchlist.length]);
+  }, [opportunities, disjointWatchlist.length, shadowShorts.length]);
 
   // Memoize filtered candidates list (strict 5/5 Radar)
   const filteredOpps = useMemo(() => {
-    if (!isSearching && filter === "WATCHLIST") return [];
+    if (!isSearching && (filter === "WATCHLIST" || filter === "SHADOW")) return [];
     return opportunities.filter((opp) => {
       if (normalizedQuery) {
         const sym = opp.symbol.toLowerCase();
@@ -889,7 +911,7 @@ function CandidateSidebar({
 
         {/* Filter Pills */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", marginTop: "10px" }}>
-          {(["ALL", "LONGS", "SHORTS", "WATCHLIST"] as const).map((tab) => {
+          {(["ALL", "LONGS", "SHORTS", "WATCHLIST", "SHADOW"] as const).map((tab) => {
             const isTabActive = filter === tab;
             const count =
               tab === "ALL"
@@ -898,7 +920,9 @@ function CandidateSidebar({
                 ? counts.longs
                 : tab === "SHORTS"
                 ? counts.shorts
-                : counts.watchlist;
+                : tab === "WATCHLIST"
+                ? counts.watchlist
+                : counts.shadow;
 
             return (
               <button
@@ -909,6 +933,8 @@ function CandidateSidebar({
                   background: isTabActive
                     ? tab === "WATCHLIST"
                       ? "rgba(250, 204, 21, 0.16)"
+                      : tab === "SHADOW"
+                      ? "rgba(139, 92, 246, 0.2)"
                       : "rgba(244, 157, 13, 0.15)"
                     : "transparent",
                   color: isTabActive
@@ -918,9 +944,13 @@ function CandidateSidebar({
                       ? "var(--accent-emerald)"
                       : tab === "WATCHLIST"
                       ? "#facc15"
+                      : tab === "SHADOW"
+                      ? "#d8b4fe"
                       : "#f49d0d"
                     : tab === "WATCHLIST" && counts.watchlist > 0
                     ? "#facc15"
+                    : tab === "SHADOW" && counts.shadow > 0
+                    ? "#c4b5fd"
                     : "var(--text-muted)",
                   border: `1px solid ${
                     isTabActive
@@ -930,9 +960,13 @@ function CandidateSidebar({
                         ? "rgba(16, 185, 129, 0.4)"
                         : tab === "WATCHLIST"
                         ? "rgba(250, 204, 21, 0.5)"
+                        : tab === "SHADOW"
+                        ? "rgba(167, 139, 250, 0.55)"
                         : "rgba(244, 157, 13, 0.35)"
                       : tab === "WATCHLIST" && counts.watchlist > 0
                       ? "rgba(250, 204, 21, 0.25)"
+                      : tab === "SHADOW" && counts.shadow > 0
+                      ? "rgba(167, 139, 250, 0.3)"
                       : "var(--border-subtle)"
                   }`,
                   borderRadius: "6px",
@@ -947,6 +981,7 @@ function CandidateSidebar({
                 {tab === "LONGS" && `Longs (${count})`}
                 {tab === "SHORTS" && `Shorts (${count})`}
                 {tab === "WATCHLIST" && `Watchlist (${count})`}
+                {tab === "SHADOW" && `Shadow (${count})`}
               </button>
             );
           })}
@@ -1307,6 +1342,129 @@ function CandidateSidebar({
               })}
             </>
           )
+        ) : filter === "SHADOW" ? (
+          <div>
+            <div
+              style={{
+                padding: "8px 10px",
+                borderRadius: "8px",
+                marginBottom: "8px",
+                background: "rgba(139, 92, 246, 0.12)",
+                border: "1px solid rgba(167, 139, 250, 0.3)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "6px",
+              }}
+            >
+              <span style={{ fontSize: "9.5px", fontWeight: 800, color: "#e9d5ff", letterSpacing: "0.03em" }}>
+                SHADOW PBU · NOT 5/5 RADAR
+              </span>
+              <Link
+                href="/watchlist?tab=shadow"
+                style={{ fontSize: "10px", fontWeight: 700, color: "#c4b5fd", textDecoration: "none", whiteSpace: "nowrap" }}
+              >
+                Full Funnel →
+              </Link>
+            </div>
+            {shadowShorts.length === 0 ? (
+              <div style={{ textAlign: "center", padding: "32px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
+                No active PBU shadow shorts right now.
+                <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
+                  Check the full Shadow Short Watch funnel for staged &amp; early-watch blow-offs.
+                </div>
+              </div>
+            ) : (
+              shadowShorts.map((ep) => {
+                const isSelected = ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
+                const isTierA = ep.conviction_tier === "tier_a";
+                const livePx = livePrices?.[ep.symbol] ?? ep.latest_price;
+                const liveRet =
+                  ep.entry_price > 0
+                    ? ((ep.entry_price - livePx) / ep.entry_price) * 100
+                    : ep.current_return_pct;
+                return (
+                  <div
+                    key={ep.episode_id}
+                    onClick={() => onInspectSymbol?.(ep.symbol)}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "10px",
+                      marginBottom: "8px",
+                      cursor: "pointer",
+                      background: isSelected
+                        ? "rgba(139, 92, 246, 0.16)"
+                        : "rgba(255, 255, 255, 0.025)",
+                      border: `1px solid ${
+                        isSelected
+                          ? "rgba(167, 139, 250, 0.6)"
+                          : isTierA
+                          ? "rgba(167, 139, 250, 0.28)"
+                          : "rgba(248, 113, 113, 0.22)"
+                      }`,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
+                        <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>{ep.symbol}</span>
+                        <span
+                          style={{
+                            fontSize: "9px",
+                            fontWeight: 800,
+                            padding: "1px 5px",
+                            borderRadius: "4px",
+                            color: "#f87171",
+                            background: "rgba(248, 113, 113, 0.14)",
+                          }}
+                        >
+                          SHORT
+                        </span>
+                        <span
+                          style={{
+                            fontSize: "9px",
+                            fontWeight: 800,
+                            padding: "1px 5px",
+                            borderRadius: "4px",
+                            color: isTierA ? "#d8b4fe" : "#cbd5e1",
+                            background: isTierA ? "rgba(139, 92, 246, 0.22)" : "rgba(148, 163, 184, 0.16)",
+                          }}
+                        >
+                          {isTierA ? "TIER A" : "TIER B"}
+                        </span>
+                      </div>
+                      <span
+                        style={{
+                          fontFamily: "var(--font-mono)",
+                          fontSize: "12px",
+                          fontWeight: 800,
+                          color: liveRet >= 0 ? "#10b981" : "#f87171",
+                        }}
+                      >
+                        {liveRet >= 0 ? "+" : ""}
+                        {liveRet.toFixed(2)}%
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginTop: "5px",
+                        fontSize: "10.5px",
+                        fontFamily: "var(--font-mono)",
+                        color: "#94a3b8",
+                      }}
+                    >
+                      <span style={{ color: "#e2e8f0", fontWeight: 700 }}>${formatCandidatePrice(livePx)}</span>
+                      <span>
+                        E {formatCandidatePrice(ep.entry_price)} · T {formatCandidatePrice(ep.target_price)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         ) : filteredOpps.length === 0 ? (
           <div style={{ textAlign: "center", padding: "40px 16px", color: "var(--text-muted)", fontSize: "12px" }}>
             No tokens matching filter.

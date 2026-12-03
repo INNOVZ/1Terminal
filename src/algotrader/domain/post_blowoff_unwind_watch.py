@@ -30,7 +30,7 @@ from algotrader.domain.precision import ceil_to_increment, floor_to_increment
 
 ZERO = Decimal("0")
 HUNDRED = Decimal("100")
-POLICY_VERSION = "pbu-shadow-watch-v4-ordered-retest-tiered"
+POLICY_VERSION = "pbu-shadow-watch-v4.1-fast-blowoff"
 
 
 class PbuWatchState(StrEnum):
@@ -78,6 +78,11 @@ class PbuWatchPolicy:
     retest_min_rsi_1h: Decimal = Decimal("30.0")
     retest_ema20_tolerance: Decimal = Decimal("0.99")
     require_ordered_green_ema20_touch: bool = True
+    # v4.1 fast-blowoff EMA-lag override (validated on 29d replay: 4/4, +4.88R, 61.9% pooled WR, PF 1.54):
+    # allows steep blow-offs (>=60% prior pump, < EMA20/EMA50/EMA80/VWAP, EMA20 falling >=3 bars)
+    # to stage and confirm on an ordered green-bounce EMA20 touch before EMA20 finishes crossing < EMA50.
+    allow_steep_blowoff_ema_lag: bool = True
+    steep_blowoff_min_pump_pct: Decimal = Decimal("60.0")
     require_known_market_breadth: bool = True
     max_market_breadth_24h_pct: Decimal = Decimal("65.0")
     # Tier-A conviction telemetry thresholds (shadow-tracked alongside Tier-B)
@@ -759,10 +764,28 @@ def evaluate_pbu_candidate(
             else ZERO
         )
         htf_bearish_stack = close_now < ema20_1h < ema50_1h
+        ema20_falling_3 = (
+            len(ema20_series) >= 4
+            and ema20_series[-1] < ema20_series[-2] < ema20_series[-3] < ema20_series[-4]
+        )
+        steep_blowoff_collapse = (
+            policy.allow_steep_blowoff_ema_lag
+            and not htf_bearish_stack
+            and pre_peak_pump_pct >= policy.steep_blowoff_min_pump_pct
+            and close_now < ema20_1h
+            and close_now < ema50_1h
+            and (ema80_1h is not None and close_now < ema80_1h)
+            and ema20_falling_3
+        )
         below_vwap_24h = close_now < vwap_24h
         has_retest_volatility = range_48h_pct >= policy.retest_min_range_48h_pct
 
-        if htf_bearish_stack and below_vwap_24h and ret_24h_pct < ZERO and has_retest_volatility:
+        if (
+            (htf_bearish_stack or steep_blowoff_collapse)
+            and below_vwap_24h
+            and ret_24h_pct < ZERO
+            and has_retest_volatility
+        ):
             if rsi_1h < policy.retest_min_rsi_1h:
                 return PbuEvaluation(
                     qualified=False,
@@ -837,11 +860,16 @@ def evaluate_pbu_candidate(
                 and close_now < ema80_1h
                 and volume_decay_ratio <= policy.tier_a_max_volume_decay
             )
+            qualified_track = (
+                PbuTrack.HTF_DOWNTREND_FAILED_RETEST
+                if htf_bearish_stack
+                else PbuTrack.FAST_BLOWOFF_FAILURE
+            )
             return PbuEvaluation(
                 qualified=True,
                 stage=PbuFunnelStage.CONFIRMED_SHORT,
-                track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
-                reason=f"qualified_{PbuTrack.HTF_DOWNTREND_FAILED_RETEST.value}",
+                track=qualified_track,
+                reason=f"qualified_{qualified_track.value}",
                 bracket=bracket,
                 conviction_tier="tier_a" if is_tier_a else "tier_b",
                 **base_kwargs,

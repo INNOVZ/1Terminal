@@ -2073,3 +2073,67 @@ def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
     proxy_tick = Path("frontend/app/api/screener/pbu-watch/tick/route.ts").read_text()
     assert '"/api/screener/pbu-watch/tick"' in proxy_tick
     assert "attachOperatorAuth: true" in proxy_tick
+
+
+def test_pbu_v41_steep_blowoff_ema_lag_stages_and_confirms_only_on_ordered_ema20_retest() -> None:
+    """v4.1 C1: steep blow-off (>=60% pump, <EMA20/50/80/VWAP, falling EMA20) overrides EMA20<EMA50 lag."""
+    # Build 90 1H bars: flat base at 10 -> vertical +120% blow-off peak at 22 (18h ago) ->
+    # steep collapse below EMA20/EMA50/EMA80/VWAP while EMA20 still lags above EMA50.
+    ohlc: list[tuple[float, float, float, float]] = []
+    # Bars 0..54: quiet base around 10.0
+    for _ in range(55):
+        ohlc.append((10.0, 10.15, 9.85, 10.0))
+    # Bars 55..71: violent blow-off surge 10 -> 22 (+120%)
+    for k in range(17):
+        px = 10.0 + (k + 1) * (12.0 / 17.0)
+        ohlc.append((px - 0.5, px + 0.3, px - 0.6, px))
+    # Bars 72..83: steep collapse 22 -> 11.4, then 3-bar pause so RSI >= 30 while EMA20 still > EMA50
+    for k in range(12):
+        px = 21.0 - k * 0.85
+        ohlc.append((px + 0.35, px + 0.45, px - 0.30, px))
+    ohlc.extend([
+        (11.6, 12.1, 11.3, 12.0),
+        (12.0, 12.3, 11.6, 11.8),
+        (11.8, 12.2, 11.4, 11.9),
+    ])
+    # Case A (no EMA20 touch yet): bars 87..88 stay below EMA20 -> must STAGE (not chase!)
+    ohlc_no_touch = [
+        *ohlc,
+        (11.90, 12.20, 11.60, 12.10),  # small green bounce far below EMA20 (~14.5)
+        (12.10, 12.15, 11.50, 11.60),  # red rejection
+    ]
+    bars_no_touch = _custom_series_candles(T0, ohlc_no_touch)
+    ev_stage = evaluate_pbu_candidate(
+        "BLOWUSDT",
+        bars_no_touch,
+        now=T0,
+        quote=_quote("BLOWUSDT", "11.6000", now=T0, vol_24h="80000000", chg_24h="-38.0"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("22.0"),
+    )
+    assert ev_stage.qualified is False
+    assert ev_stage.ema20_1h is not None and ev_stage.ema50_1h is not None
+    assert ev_stage.ema20_1h > ev_stage.ema50_1h  # confirms EMA20 still lags above EMA50!
+    assert ev_stage.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    assert ev_stage.reason == "awaiting_ordered_ema20_retest"
+
+    # Case B (ordered green bounce touches 1H EMA20 -> red rejection): confirms FAST_BLOWOFF_FAILURE!
+    ohlc_touch = [
+        *ohlc,
+        (11.90, 15.60, 11.70, 13.90),  # green bounce candle tagging 1H EMA20 (~14.6)
+        (13.90, 14.00, 11.50, 11.70),  # red rejection closing below EMA20/50/80/VWAP
+    ]
+    bars_touch = _custom_series_candles(T0, ohlc_touch)
+    ev_ok = evaluate_pbu_candidate(
+        "BLOWUSDT",
+        bars_touch,
+        now=T0,
+        quote=_quote("BLOWUSDT", "11.7000", now=T0, vol_24h="80000000", chg_24h="-36.0"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("22.0"),
+    )
+    assert ev_ok.qualified is True
+    assert ev_ok.ema20_1h is not None and ev_ok.ema50_1h is not None
+    assert ev_ok.ema20_1h > ev_ok.ema50_1h
+    assert ev_ok.track is PbuTrack.FAST_BLOWOFF_FAILURE
+    assert ev_ok.stage is PbuFunnelStage.CONFIRMED_SHORT

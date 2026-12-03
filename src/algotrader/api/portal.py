@@ -16,7 +16,8 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from algotrader.application.macro_service import MacroIntelligenceService
 
-from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import Path as PathParam
 from pydantic import BaseModel, Field
 
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
@@ -25,6 +26,12 @@ from algotrader.application.early_recovery import recovery_publication_inputs_cu
 from algotrader.application.kinetic_scout_service import KineticScoutService
 from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
 from algotrader.application.radar_service import reconcile_radar_cohort
+from algotrader.application.symbol_insights import (
+    InsightsBusy,
+    SymbolInsights,
+    UnknownInsightSymbol,
+    analyze_symbol,
+)
 from algotrader.application.top_gainer_short_watch import TopGainerShortWatchService
 from algotrader.application.watchlist_service import WatchlistService
 from algotrader.config import Settings, load_settings
@@ -32,7 +39,7 @@ from algotrader.domain.crypto_screener_models import (
     ScreenerMode,
     calculate_opportunity_win_rate_and_ev,
 )
-from algotrader.domain.errors import ConfigurationError
+from algotrader.domain.errors import ConfigurationError, VenueError
 from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
 from algotrader.domain.models import Quote
 from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
@@ -1661,6 +1668,40 @@ async def get_screener_universe() -> dict[str, Any]:
         "count": len(tokens),
         "tokens": tokens,
     }
+
+
+@portal_router.get("/insights/{symbol}")
+async def get_symbol_insights(
+    request: Request,
+    symbol: str = PathParam(pattern=r"^[A-Za-z0-9_]{2,20}$"),
+) -> dict[str, Any]:
+    """Read-only, single-symbol evaluation. Publication retains sole ownership of Radar."""
+    runtime = await get_portal_runtime()
+    clean_symbol = symbol.upper()
+
+    async def analyze() -> dict[str, Any]:
+        return await analyze_symbol(
+            symbol=clean_symbol, market=runtime.futures_market, macro_provider=runtime.macro_provider,
+            settings=runtime.settings, instruments=_cached_instruments or (),
+        )
+
+    try:
+        service: SymbolInsights = request.app.state.symbol_insights
+        return await service.get(
+            symbol=clean_symbol, policy=screening_policy_version_for(runtime.settings),
+            radar_busy=_scan_execution_lock.locked, analyze=analyze,
+        )
+    except UnknownInsightSymbol:
+        raise HTTPException(status_code=404, detail="USD-M contract unavailable") from None
+    except InsightsBusy:
+        raise HTTPException(
+            status_code=429, detail="Analysis is busy. Try again shortly.",
+            headers={"Retry-After": "30"},
+        ) from None
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Market data timed out") from None
+    except VenueError:
+        raise HTTPException(status_code=503, detail="Market data unavailable") from None
 
 
 @portal_router.get("/chart/{symbol}")

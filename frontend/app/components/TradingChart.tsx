@@ -21,119 +21,17 @@ import {
   Minimize2,
 } from "lucide-react";
 
-export interface Candle {
-  time: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
+import {
+  analyzeClosedCandles,
+  computeVolumeProfile,
+  intervalSeconds,
+  normalizeChartHistory,
+  validChartCandle,
+  type Candle,
+  type CandleInterval,
+} from "../lib/chartAnalysis";
 
-export type CandleInterval = "1h" | "4h" | "1d" | "1w";
-
-export interface VolumeProfileResult {
-  pocPrice: number;
-  vahPrice: number;
-  valPrice: number;
-  totalVolume: number;
-  valueAreaVolume: number;
-}
-
-export function computeVolumeProfile(
-  candles: Candle[],
-  bins = 50,
-  valueAreaPct = 0.70
-): VolumeProfileResult | null {
-  if (!candles || candles.length === 0) return null;
-
-  const lastTime = candles[candles.length - 1].time;
-  const cutoffTime = lastTime - 30 * 86400;
-  const windowCandles = candles.filter((c) => c.time >= cutoffTime);
-  const activeWindow = windowCandles.length >= 10 ? windowCandles : candles.slice(-180);
-
-  let minLow = Infinity;
-  let maxHigh = -Infinity;
-  let totalVol = 0;
-
-  for (const c of activeWindow) {
-    if (c.low < minLow) minLow = c.low;
-    if (c.high > maxHigh) maxHigh = c.high;
-    totalVol += c.volume || 0;
-  }
-
-  if (maxHigh <= minLow || totalVol <= 0 || bins <= 0) return null;
-
-  const binWidth = (maxHigh - minLow) / bins;
-  const binVolumes = new Float64Array(bins);
-  const binMids = new Float64Array(bins);
-  for (let i = 0; i < bins; i++) {
-    binMids[i] = minLow + (i + 0.5) * binWidth;
-  }
-
-  for (const c of activeWindow) {
-    const cVol = c.volume || 0;
-    if (cVol <= 0) continue;
-    const span = c.high - c.low;
-    if (span <= 0) {
-      const idx = Math.min(bins - 1, Math.max(0, Math.floor((c.low - minLow) / binWidth)));
-      binVolumes[idx] += cVol;
-      continue;
-    }
-
-    const lowIdx = Math.min(bins - 1, Math.max(0, Math.floor((c.low - minLow) / binWidth)));
-    const highIdx = Math.min(bins - 1, Math.max(0, Math.floor((c.high - minLow) / binWidth)));
-
-    for (let i = lowIdx; i <= highIdx; i++) {
-      const bLow = minLow + i * binWidth;
-      const bHigh = bLow + binWidth;
-      const overlap = Math.max(0, Math.min(c.high, bHigh) - Math.max(c.low, bLow));
-      binVolumes[i] += cVol * (overlap / span);
-    }
-  }
-
-  let pocIdx = 0;
-  let maxBinVol = -1;
-  for (let i = 0; i < bins; i++) {
-    if (binVolumes[i] > maxBinVol) {
-      maxBinVol = binVolumes[i];
-      pocIdx = i;
-    }
-  }
-  const pocPrice = binMids[pocIdx];
-
-  const targetVol = totalVol * valueAreaPct;
-  let curVol = binVolumes[pocIdx];
-  let minVaIdx = pocIdx;
-  let maxVaIdx = pocIdx;
-  let up = pocIdx + 1;
-  let down = pocIdx - 1;
-
-  while (curVol < targetVol && (up < bins || down >= 0)) {
-    const upVol = up < bins ? binVolumes[up] : -1;
-    const downVol = down >= 0 ? binVolumes[down] : -1;
-
-    if (upVol >= downVol && up < bins) {
-      curVol += upVol;
-      maxVaIdx = Math.max(maxVaIdx, up);
-      up++;
-    } else if (down >= 0) {
-      curVol += downVol;
-      minVaIdx = Math.min(minVaIdx, down);
-      down--;
-    } else {
-      break;
-    }
-  }
-
-  return {
-    pocPrice,
-    vahPrice: binMids[maxVaIdx],
-    valPrice: binMids[minVaIdx],
-    totalVolume: totalVol,
-    valueAreaVolume: curVol,
-  };
-}
+export type { Candle, CandleInterval } from "../lib/chartAnalysis";
 
 export function getPriceFormatOptions(price: number, tickSize?: number) {
   if (tickSize && Number.isFinite(tickSize) && tickSize > 0) {
@@ -188,6 +86,7 @@ export interface ChartProps {
   isTriggered?: boolean;
   triggerBasis?: string;
   tickSize?: number;
+  inspectCandles?: boolean;
 }
 
 type PriceLine = ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]>;
@@ -196,10 +95,11 @@ function TradingChart({
   candles: initialCandles = [],
   symbol,
   direction = "long",
-  preservePublishedLevels = false,
+  preservePublishedLevels: usePublishedLevels = false,
   isTriggered = false,
   triggerBasis,
   tickSize,
+  inspectCandles = false,
   pocPrice,
   vahPrice,
   valPrice,
@@ -223,6 +123,7 @@ function TradingChart({
   onChangeInterval,
   onLevelsUpdated,
 }: ChartProps) {
+  const preservePublishedLevels = usePublishedLevels || inspectCandles;
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
 
@@ -300,6 +201,11 @@ function TradingChart({
   const [connectionMode, setConnectionMode] = useState<"connecting" | "live_ws" | "live_poll">("connecting");
   const [futuresHistoryWarning, setFuturesHistoryWarning] = useState<string | null>(null);
   const [candlesVersion, setCandlesVersion] = useState(0);
+  const [inspectionSnapshot, setInspectionSnapshot] = useState<{
+    interval: CandleInterval;
+    analysis: ReturnType<typeof analyzeClosedCandles>;
+  } | null>(null);
+  const analysis = inspectionSnapshot?.interval === candleInterval ? inspectionSnapshot.analysis : null;
   const tickSizeRef = useRef(tickSize);
   useEffect(() => {
     tickSizeRef.current = tickSize;
@@ -464,6 +370,16 @@ function TradingChart({
   // --------------------------------------------------------------------------
   useEffect(() => {
     let isCurrent = true;
+    const historyRequest = new AbortController();
+    let closedHistory: Candle[] = [];
+    let lastStreamCandle: Candle | null = null;
+    let lastHistoryRequestAt = 0;
+
+    const publishClosedHistory = (candles: Candle[]) => {
+      if (!inspectCandles) return;
+      closedHistory = candles.slice(-1000);
+      setInspectionSnapshot({ interval: candleInterval, analysis: analyzeClosedCandles(closedHistory) });
+    };
 
     // Clean up previous socket and polling
     if (wsRef.current) {
@@ -482,119 +398,148 @@ function TradingChart({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setConnectionMode("connecting");
 
-    // Push initial baseline if 1h and available
-    if (candleInterval === "1h" && initialCandles && initialCandles.length > 0 && candleSeriesRef.current) {
-      activeCandlesRef.current = [...initialCandles];
-      const formattedCandles: CandlestickData<Time>[] = initialCandles.map((c) => ({
-        time: c.time as Time,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }));
-      candleSeriesRef.current.setData(formattedCandles);
-
-      if (volumeSeriesRef.current) {
-        const formattedVol: HistogramData<Time>[] = initialCandles.map((c) => ({
-          time: c.time as Time,
-          value: c.volume,
-          color: c.close >= c.open ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)",
-        }));
-        volumeSeriesRef.current.setData(formattedVol);
-      }
-
-      const lastInit = initialCandles[initialCandles.length - 1];
-      onCandleChangeRef.current?.(lastInit);
+    // The Atlas chart response supplies closed 1H candles as the initial view.
+    const baseline = candleInterval !== "1h"
+      ? []
+      : inspectCandles
+        ? normalizeChartHistory(initialCandles, candleInterval).filter(validChartCandle)
+        : initialCandles;
+    if (inspectCandles) {
+      publishClosedHistory(baseline);
+      activeCandlesRef.current = [];
+      candleSeriesRef.current?.setData([]);
+      volumeSeriesRef.current?.setData([]);
+    }
+    if (baseline.length > 0) {
+      activeCandlesRef.current = [...baseline];
+      candleSeriesRef.current?.setData(baseline.map((candle) => ({ ...candle, time: candle.time as Time })));
+      volumeSeriesRef.current?.setData(baseline.map((candle) => ({
+        time: candle.time as Time,
+        value: candle.volume,
+        color: candle.close >= candle.open ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)",
+      })));
+      onCandleChangeRef.current?.(baseline[baseline.length - 1]);
     }
 
-    // Step A: Fetch historical klines for this interval strictly from Binance USD-M Futures REST (never fall back to Spot)
-    const fetchIntervalKlines = async () => {
+    const readHistory = async () => {
+      const query = new URLSearchParams({ symbol, interval: candleInterval, limit: "1000" });
       try {
-        const res = await fetch(
-          `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol.toUpperCase()}&interval=${candleInterval}&limit=1000`
+        const res = await fetch(`https://fapi.binance.com/fapi/v1/klines?${query}`, {
+          signal: historyRequest.signal,
+        });
+        if (!res.ok) throw new Error(`USD-M futures klines returned HTTP ${res.status}`);
+        const now = Date.now();
+        const raw = await res.json();
+        if (!Array.isArray(raw)) throw new Error("Invalid USD-M futures history");
+        const rows = raw.filter(Array.isArray).map((item) => ({
+          candle: {
+            time: Math.floor(Number(item[0]) / 1000),
+            open: Number(item[1]),
+            high: Number(item[2]),
+            low: Number(item[3]),
+            close: Number(item[4]),
+            volume: Number(item[5]),
+          },
+          closed: Number(item[6]) < now,
+        })).filter(({ candle }) => validChartCandle(candle));
+        if (rows.length === 0) throw new Error("USD-M futures history was empty");
+        return {
+          fetchedCandles: rows.map(({ candle }) => candle),
+          completed: rows.filter(({ closed }) => closed).map(({ candle }) => candle),
+        };
+      } catch (error) {
+        if (!inspectCandles || !isCurrent) throw error;
+        const fallback = await fetch(
+          `/api/chart/${encodeURIComponent(symbol)}?interval=${candleInterval}&limit=1000`,
+          { signal: historyRequest.signal },
         );
-        if (!res.ok) {
-          if (isCurrent) {
-            setFuturesHistoryWarning(
-              `USD-M futures klines unavailable (HTTP ${res.status}); holding last known futures bars`
-            );
+        if (!fallback.ok) throw error;
+        const data = await fallback.json() as { candles?: Candle[] };
+        const completed = normalizeChartHistory(data.candles ?? [], candleInterval).filter(validChartCandle);
+        if (completed.length === 0) throw error;
+        return { fetchedCandles: completed, completed };
+      }
+    };
+
+    const fetchIntervalKlines = async () => {
+      lastHistoryRequestAt = Date.now();
+      try {
+        const { fetchedCandles, completed } = await readHistory();
+        if (!isCurrent) return;
+        setFuturesHistoryWarning(null);
+        if (inspectCandles) {
+          const lastFetched = completed.at(-1)?.time ?? 0;
+          const newerClosed = closedHistory.filter((candle) => candle.time > lastFetched);
+          publishClosedHistory([...completed, ...newerClosed]);
+          // Preserve a newer live bar if the stream arrived before history.
+          const latest = fetchedCandles.at(-1)?.time ?? 0;
+          for (const candle of newerClosed) {
+            if (candle.time > latest) fetchedCandles.push(candle);
           }
-          return;
+          if (lastStreamCandle && lastStreamCandle.time >= fetchedCandles[fetchedCandles.length - 1].time) {
+            if (lastStreamCandle.time === fetchedCandles[fetchedCandles.length - 1].time) fetchedCandles.pop();
+            fetchedCandles.push(lastStreamCandle);
+          }
         }
-        if (res.ok && isCurrent) {
-          setFuturesHistoryWarning(null);
-          const raw = await res.json();
-          if (Array.isArray(raw) && raw.length > 0) {
-            const fetchedCandles: Candle[] = raw.map((item: (number | string)[]) => ({
-              time: Math.floor(Number(item[0]) / 1000),
-              open: parseFloat(String(item[1])),
-              high: parseFloat(String(item[2])),
-              low: parseFloat(String(item[3])),
-              close: parseFloat(String(item[4])),
-              volume: parseFloat(String(item[5])),
-            }));
+        activeCandlesRef.current = fetchedCandles;
+        setCandlesVersion((v) => v + 1);
 
-            activeCandlesRef.current = fetchedCandles;
-            setCandlesVersion((v) => v + 1);
+        if (candleSeriesRef.current) {
+          const formattedCandles: CandlestickData<Time>[] = fetchedCandles.map((c) => ({
+            time: c.time as Time,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+          }));
+          candleSeriesRef.current.setData(formattedCandles);
+        }
 
-            if (candleSeriesRef.current) {
-              const formattedCandles: CandlestickData<Time>[] = fetchedCandles.map((c) => ({
-                time: c.time as Time,
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-              }));
-              candleSeriesRef.current.setData(formattedCandles);
-            }
+        if (volumeSeriesRef.current) {
+          const formattedVol: HistogramData<Time>[] = fetchedCandles.map((c) => ({
+            time: c.time as Time,
+            value: c.volume,
+            color: c.close >= c.open ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)",
+          }));
+          volumeSeriesRef.current.setData(formattedVol);
+        }
 
-            if (volumeSeriesRef.current) {
-              const formattedVol: HistogramData<Time>[] = fetchedCandles.map((c) => ({
-                time: c.time as Time,
-                value: c.volume,
-                color: c.close >= c.open ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)",
-              }));
-              volumeSeriesRef.current.setData(formattedVol);
-            }
+        const lastFetched = fetchedCandles[fetchedCandles.length - 1];
+        onCandleChangeRef.current?.(lastFetched);
 
-            const lastFetched = fetchedCandles[fetchedCandles.length - 1];
-            onCandleChangeRef.current?.(lastFetched);
+        // Dynamically update candlestick series priceFormat based on actual fetched prices
+        if (lastFetched && candleSeriesRef.current) {
+          candleSeriesRef.current.applyOptions({
+            priceFormat: getPriceFormatOptions(lastFetched.close, tickSizeRef.current),
+          });
+        }
 
-            // Dynamically update candlestick series priceFormat based on actual fetched prices
-            if (lastFetched && candleSeriesRef.current) {
-              candleSeriesRef.current.applyOptions({
-                priceFormat: getPriceFormatOptions(lastFetched.close, tickSizeRef.current),
-              });
-            }
-
-            // Visible range optimization: for 1d/1w, focus on active structure without squishing years of bars
-            if (chartRef.current) {
-              if (candleInterval === "1d" || candleInterval === "1w") {
-                chartRef.current.timeScale().setVisibleLogicalRange({
-                  from: Math.max(0, fetchedCandles.length - 140),
-                  to: fetchedCandles.length + 8,
-                });
-              } else {
-                chartRef.current.timeScale().fitContent();
-              }
-            }
-
-            // Emit latest tick to parent once
-            const last = fetchedCandles[fetchedCandles.length - 1];
-            if (last && onLiveTickRef.current) {
-              onLiveTickRef.current({
-                price: last.close,
-                high: last.high,
-                low: last.low,
-                volume: last.volume,
-                time: last.time,
-              });
-            }
+        // Visible range optimization: for 1d/1w, focus on active structure without squishing years of bars
+        if (chartRef.current) {
+          if (candleInterval === "1d" || candleInterval === "1w") {
+            chartRef.current.timeScale().setVisibleLogicalRange({
+              from: Math.max(0, fetchedCandles.length - 140),
+              to: fetchedCandles.length + 8,
+            });
+          } else {
+            chartRef.current.timeScale().fitContent();
           }
+        }
+
+        // Emit latest tick to parent once
+        const last = fetchedCandles[fetchedCandles.length - 1];
+        if (last && onLiveTickRef.current) {
+          onLiveTickRef.current({
+            price: last.close,
+            high: last.high,
+            low: last.low,
+            volume: last.volume,
+            time: last.time,
+          });
         }
       } catch (err) {
-        console.warn(`Binance ${candleInterval} klines fetch error:`, err);
         if (isCurrent) {
+          console.warn(`Binance ${candleInterval} klines fetch error:`, err);
           setFuturesHistoryWarning(
             "USD-M futures klines fetch failed; holding last known futures bars"
           );
@@ -613,14 +558,23 @@ function TradingChart({
       setConnectionMode("live_poll");
       pollIntervalRef.current = setInterval(async () => {
         if (!isCurrent) return;
+        const now = Date.now();
+        const latestClosed = closedHistory.at(-1);
+        if (inspectCandles && now - lastHistoryRequestAt >= 60_000
+          && (!latestClosed || now / 1000 >= latestClosed.time + 2 * intervalSeconds[candleInterval])) {
+          void fetchIntervalKlines();
+        }
         try {
           const res = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${symbol.toUpperCase()}`);
           if (res.ok) {
             const data = await res.json();
+            if (!isCurrent) return;
             const curPrice = parseFloat(data.price);
             const buffer = activeCandlesRef.current;
             if (buffer.length > 0 && candleSeriesRef.current) {
               const last = { ...buffer[buffer.length - 1] };
+              // The ticker carries no OHLCV history. Keep completed inspection bars intact.
+              if (inspectCandles && last.time + intervalSeconds[candleInterval] <= Date.now() / 1000) return;
               last.close = curPrice;
               last.high = Math.max(last.high, curPrice);
               last.low = Math.min(last.low, curPrice);
@@ -650,8 +604,8 @@ function TradingChart({
               }
             }
           }
-        } catch (e) {
-          // ignore
+        } catch {
+          // Keep the last known price.
         }
       }, 2500);
     };
@@ -687,6 +641,15 @@ function TradingChart({
               volume: curVol,
             };
 
+            if (inspectCandles) {
+              if (!validChartCandle(updatedCandle)) return;
+              lastStreamCandle = updatedCandle;
+              const latestClosed = closedHistory.at(-1)?.time ?? 0;
+              if (k.x === true && updatedCandle.time > latestClosed) {
+                publishClosedHistory([...closedHistory, updatedCandle]);
+              }
+            }
+
             // Update candlestick series
             candleSeriesRef.current?.update({
               time: kTime,
@@ -711,7 +674,7 @@ function TradingChart({
             const lastIdx = buffer.length - 1;
             if (lastIdx >= 0 && buffer[lastIdx].time === updatedCandle.time) {
               buffer[lastIdx] = updatedCandle;
-            } else if (lastIdx >= 0 && updatedCandle.time > buffer[lastIdx].time) {
+            } else if (lastIdx < 0 || updatedCandle.time > buffer[lastIdx].time) {
               buffer.push(updatedCandle);
             }
 
@@ -742,7 +705,7 @@ function TradingChart({
       };
 
       ws.onclose = () => {
-        if (isCurrent && connectionMode !== "live_poll") {
+        if (isCurrent && !pollIntervalRef.current) {
           startPollingFallback();
         }
       };
@@ -753,6 +716,7 @@ function TradingChart({
 
     return () => {
       isCurrent = false;
+      historyRequest.abort();
       if (wsRef.current) {
         wsRef.current.onopen = null;
         wsRef.current.onmessage = null;
@@ -766,7 +730,7 @@ function TradingChart({
         pollIntervalRef.current = null;
       }
     };
-  }, [symbol, candleInterval]);
+  }, [symbol, candleInterval, inspectCandles]);
 
   // --------------------------------------------------------------------------
   // EFFECT 3: Price Lines (POC, VAH, VAL, Entry, Stop, Targets)
@@ -797,19 +761,25 @@ function TradingChart({
       (!preservePublishedLevels &&
         currentPrice > 0 &&
         Math.abs(pocPrice - currentPrice) / currentPrice > 0.25);
-    const effectivePoc = preservePublishedLevels
+    const effectivePoc = inspectCandles
+      ? (analysis?.profile?.pocPrice ?? 0)
+      : preservePublishedLevels
       ? (pocPrice || 0)
       : !isPocDisconnected && pocPrice
         ? pocPrice
         : (computedVP?.pocPrice ?? pocPrice ?? currentPrice);
-    const effectiveVah = preservePublishedLevels
+    const effectiveVah = inspectCandles
+      ? (analysis?.profile?.vahPrice ?? 0)
+      : preservePublishedLevels
       ? (vahPrice || 0)
       : !isPocDisconnected && vahPrice
         ? vahPrice
         : (computedVP?.vahPrice ??
           vahPrice ??
           (effectivePoc ? effectivePoc * 1.03 : currentPrice * 1.03));
-    const effectiveVal = preservePublishedLevels
+    const effectiveVal = inspectCandles
+      ? (analysis?.profile?.valPrice ?? 0)
+      : preservePublishedLevels
       ? (valPrice || 0)
       : !isPocDisconnected && valPrice
         ? valPrice
@@ -879,7 +849,7 @@ function TradingChart({
             lineWidth: 2,
             lineStyle: 0,
             axisLabelVisible: true,
-            title: "30d POC",
+            title: inspectCandles ? "Chart POC" : "30d POC",
           })
         );
       }
@@ -894,6 +864,20 @@ function TradingChart({
             title: "VAH",
           })
         );
+      }
+      if (inspectCandles && analysis?.range) {
+        const { high, low } = analysis.range;
+        for (const level of [
+          { price: high, color: "#f49d0d", title: "20-bar Breakout Ref." },
+          { price: low, color: "#f87171", title: "20-bar Breakdown Ref." },
+        ]) {
+          priceLinesRef.current.push(series.createPriceLine({
+            ...level,
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+          }));
+        }
       }
       if (effectiveVal && effectiveVal > 0) {
         priceLinesRef.current.push(
@@ -993,6 +977,8 @@ function TradingChart({
     triggerBasis,
     candleInterval,
     candlesVersion,
+    inspectCandles,
+    analysis,
   ]);
 
   // --------------------------------------------------------------------------
@@ -1002,6 +988,8 @@ function TradingChart({
     volumeSeriesRef.current?.applyOptions({ visible: showVolume });
   }, [showVolume]);
 
+  const hasSavedBracket = Boolean(entryPrice || stopPrice || breakoutTrigger || targets.length);
+  const inspectionPrecision = getPriceFormatOptions(analysis?.close ?? 0, tickSize).precision;
   const isZenMode = !showLeftSidebar && !showRightPanel;
 
   return (
@@ -1141,6 +1129,7 @@ function TradingChart({
             <button
               type="button"
               onClick={handleToggleLevels}
+              aria-pressed={showLevels}
               style={{
                 background: showLevels ? "rgba(244, 157, 13, 0.15)" : "rgba(255, 255, 255, 0.04)",
                 color: showLevels ? "#f49d0d" : "var(--text-muted)",
@@ -1154,7 +1143,7 @@ function TradingChart({
             >
               POC/Levels
             </button>
-            <button
+            {(!inspectCandles || hasSavedBracket) && <button
               type="button"
               onClick={handleToggleTargets}
               style={{
@@ -1169,10 +1158,12 @@ function TradingChart({
               }}
             >
               Targets
-            </button>
+            </button>}
             <button
               type="button"
               onClick={handleToggleVolume}
+              aria-label="Volume"
+              aria-pressed={showVolume}
               style={{
                 background: showVolume ? "rgba(255, 255, 255, 0.12)" : "rgba(255, 255, 255, 0.04)",
                 color: showVolume ? "#ffffff" : "var(--text-muted)",
@@ -1248,6 +1239,39 @@ function TradingChart({
           </div>
         </div>
       </div>
+
+      {inspectCandles && (
+        <div
+          aria-label="Chart technical analysis"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "4px 14px",
+            padding: "6px 14px",
+            borderBottom: "1px solid var(--border-subtle)",
+            color: "var(--text-secondary)",
+            fontFamily: "var(--font-mono)",
+            fontSize: "11px",
+          }}
+        >
+          <span title="Indicators use closed candles. POC uses available history up to 30 days.">
+            <strong>{candleInterval.toUpperCase()} technicals</strong> · Closed bars
+          </span>
+          {analysis ? (
+            <>
+              <span>EMA 20 <strong>{analysis.ema20?.toFixed(inspectionPrecision) ?? "—"}</strong></span>
+              <span>EMA 50 <strong>{analysis.ema50?.toFixed(inspectionPrecision) ?? "—"}</strong></span>
+              <span>RSI 14 <strong>{analysis.rsi14?.toFixed(1) ?? "—"}</strong></span>
+              <span title="Last closed candle volume divided by the average of the previous 20 closed candles">
+                Relative volume <strong>{analysis.relativeVolume === null ? "—" : `${analysis.relativeVolume.toFixed(2)}×`}</strong>
+              </span>
+              {(!analysis.profile || !analysis.range || analysis.ema50 === null) && (
+                <span>Limited candle history</span>
+              )}
+            </>
+          ) : <span>Waiting for closed candle data</span>}
+        </div>
+      )}
 
       {/* Chart Canvas: Layout-contained to eliminate flex vibration */}
       <div

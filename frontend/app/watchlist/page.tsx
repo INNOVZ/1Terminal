@@ -17,6 +17,7 @@ import type { CandidateFormData } from "./components/AddCandidateModal";
 import type { EditCandidateSetupPayload } from "./components/EditNotesModal";
 import SupabaseAuthPanel from "./components/SupabaseAuthPanel";
 import AutoWatchlistSection, { type AutoWatchEpisode } from "./components/AutoWatchlistSection";
+import ShadowShortWatchSection from "./components/ShadowShortWatchSection";
 import { bookEventQuote, bookQuote, timestamp, type RadarQuote } from "../lib/radarInsights";
 import {
   getSupabaseClient,
@@ -108,7 +109,16 @@ function rowToWatchlistItem(row: UserWatchlistRow): WatchlistItem {
 }
 
 export default function WatchlistPage() {
-  const [workspaceTab, setWorkspaceTab] = useState<"auto" | "personal">("auto");
+  const [workspaceTab, setWorkspaceTab] = useState<"auto" | "shadow" | "personal">("auto");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const tabParam = new URLSearchParams(window.location.search).get("tab");
+    if (tabParam !== "shadow" && tabParam !== "personal") return;
+    const timer = setTimeout(() => {
+      setWorkspaceTab(tabParam);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [items, setItems] = useState<WatchlistItem[]>([]);
@@ -722,6 +732,22 @@ export default function WatchlistPage() {
         </button>
         <button
           type="button"
+          onClick={() => setWorkspaceTab("shadow")}
+          style={{
+            padding: "8px 14px",
+            borderRadius: "8px",
+            fontSize: "12.5px",
+            fontWeight: 800,
+            cursor: "pointer",
+            border: "none",
+            background: workspaceTab === "shadow" ? "#8b5cf6" : "transparent",
+            color: workspaceTab === "shadow" ? "#ffffff" : "#c4b5fd",
+          }}
+        >
+          Shadow Shorts (PBU)
+        </button>
+        <button
+          type="button"
           onClick={() => setWorkspaceTab("personal")}
           style={{
             padding: "8px 14px",
@@ -749,6 +775,15 @@ export default function WatchlistPage() {
           canPinToPersonal={Boolean(user)}
           onPinToPersonal={handlePinAutoWatchToPersonal}
         />
+      </div>
+    );
+  }
+
+  if (workspaceTab === "shadow") {
+    return (
+      <div className="page-shell">
+        {workspaceSwitcher}
+        <ShadowShortWatchSection />
       </div>
     );
   }

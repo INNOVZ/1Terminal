@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from algotrader.api import portal
+from algotrader.application.symbol_insights import SymbolInsights
 from algotrader.config import Environment, Settings, load_settings
 
 
@@ -54,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    application.state.symbol_insights = SymbolInsights()
     application.include_router(portal.portal_router)
 
     @application.get("/")

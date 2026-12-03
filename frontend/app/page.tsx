@@ -6,12 +6,18 @@ import { policyLabel } from "./lib/policyLabel";
 import { useEffect, useState, useMemo, useCallback, useRef, Suspense } from "react";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
-import type { Opportunity, SidebarWatchlistEpisode, UniverseToken } from "./components/CandidateSidebar";
+import type {
+  Opportunity,
+  SidebarShadowShort,
+  SidebarWatchlistEpisode,
+  UniverseToken,
+} from "./components/CandidateSidebar";
 import type { Candle, CandleInterval } from "./components/TradingChart";
 import { Zap, RefreshCw, AlertCircle } from "lucide-react";
 import baselineCandles from "@/public/baseline_candles.json";
 import { useLocalStorage } from "./hooks/useLocalStorage";
 import OperatorAuthModal from "./components/OperatorAuthModal";
+import SymbolInsightsPanel from "./components/SymbolInsightsPanel";
 import { operatorRequestHeaders } from "./lib/operatorClient";
 import { isWithheldStatus, screenerPublication } from "./lib/screenerPublication";
 import { getSupabaseClient, type UserWatchlistRow } from "./lib/supabaseClient";
@@ -296,6 +302,7 @@ function RadarPageContent() {
 
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [autoWatchlist, setAutoWatchlist] = useState<SidebarWatchlistEpisode[]>([]);
+  const [shadowShorts, setShadowShorts] = useState<SidebarShadowShort[]>([]);
   const [universeTokens, setUniverseTokens] = useState<UniverseToken[]>([]);
   const [activeOpportunity, setActiveOpportunity] =
     useState<Opportunity | null>(null);
@@ -1130,15 +1137,27 @@ function RadarPageContent() {
         }
       } catch {}
     };
+    const fetchShadowShorts = async () => {
+      try {
+        const res = await fetch("/api/screener/pbu-watch", { cache: "no-store" }).catch(() => null);
+        if (!res || !res.ok) return;
+        const payload = (await res.json()) as { active?: SidebarShadowShort[] };
+        if (Array.isArray(payload.active)) {
+          setShadowShorts(payload.active);
+        }
+      } catch {}
+    };
     const timer = setTimeout(() => {
       void fetchScreener(false);
       void fetchAutoWatchlist();
+      void fetchShadowShorts();
       void fetchUniverse();
     }, 0);
     const interval = setInterval(() => {
       if (!awaitingScanCompletionRef.current && !fetchInFlightRef.current) {
         void fetchScreener(false);
         void fetchAutoWatchlist();
+        void fetchShadowShorts();
       }
     }, 60000);
     return () => {
@@ -1618,7 +1637,7 @@ function RadarPageContent() {
 
   const hasWatchlistFallback = !isWithheldStatus(dataStatus) && autoWatchlist.length > 0 && !symbolParam;
 
-  if (!activeOpportunity && !inspectedView && !hasWatchlistFallback) {
+  if (!activeOpportunity && !inspectedView && !hasWatchlistFallback && universeTokens.length === 0) {
     if ((loading || isScanning) && !isWithheldStatus(dataStatus)) {
       return (
         <div
@@ -2110,6 +2129,7 @@ function RadarPageContent() {
             <CandidateSidebar
               opportunities={opportunities}
               watchlistEpisodes={autoWatchlist}
+              shadowShorts={shadowShorts}
               universeTokens={universeTokens}
               activeSymbol={inspectedView ? inspectedView.symbol : activeOpportunity ? activeOpportunity.symbol : ""}
               onSelect={handleSelectOpportunity}
@@ -2143,11 +2163,9 @@ function RadarPageContent() {
                 symbol={inspectedView.symbol}
                 direction="long"
                 preservePublishedLevels={true}
+                inspectCandles
                 tickSize={Number(inspectedView.tick_size) || undefined}
                 candles={inspectedView.candles}
-                pocPrice={Number(inspectedView.watchlist_view?.support_price || 0)}
-                vahPrice={Number(inspectedView.watchlist_view?.trigger_price || 0)}
-                valPrice={Number(inspectedView.watchlist_view?.invalidation_price || 0)}
                 entryPrice={Number(inspectedView.watchlist_view?.support_price || 0)}
                 breakoutTrigger={Number(inspectedView.watchlist_view?.trigger_price || 0)}
                 stopPrice={Number(inspectedView.watchlist_view?.invalidation_price || 0)}
@@ -2163,7 +2181,7 @@ function RadarPageContent() {
                 onToggleLeftSidebar={handleToggleLeftSidebar}
                 showRightPanel={showRightPanel}
                 onToggleRightPanel={handleToggleRightPanel}
-                showLevels={inspectedView.record_kind === "watchlist_view" ? showLevels : false}
+                showLevels={showLevels}
                 onToggleLevels={handleToggleLevels}
                 showTargets={inspectedView.record_kind === "watchlist_view" ? showTargets : false}
                 onToggleTargets={handleToggleTargets}
@@ -2265,8 +2283,11 @@ function RadarPageContent() {
                   <p style={{ margin: 0, fontSize: "12px", color: "var(--text-muted)", lineHeight: 1.5 }}>
                     {inspectedView.record_kind === "watchlist_view"
                       ? inspectedView.watchlist_view?.thesis || "Saved watchlist item displayed with raw Binance USD-M candles. Live audit required before qualification."
-                      : inspectedView.note || "Direct Binance USD-M futures chart inspection. No screener score, POC, win rate, or gate pass is synthesized."}
+                      : inspectedView.note || "Binance USD-M futures technicals and reference levels from closed candles."}
                   </p>
+                  {inspectedView.record_kind === "chart_inspection" && (
+                    <SymbolInsightsPanel key={inspectedView.symbol} symbol={inspectedView.symbol} />
+                  )}
                   {inspectedView.watchlist_view?.checklist && inspectedView.watchlist_view.checklist.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                       <div style={{ fontSize: "11px", fontWeight: 700, color: "var(--text-secondary)" }}>
