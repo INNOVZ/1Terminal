@@ -19,7 +19,6 @@ import OperatorAuthModal from "./components/OperatorAuthModal";
 import SymbolInsightsPanel from "./components/SymbolInsightsPanel";
 import PbuEpisodePanel from "./components/PbuEpisodePanel";
 import {
-  isPbuRadarGraduated,
   pbuEffectiveTargets,
   pbuEpisodeHref,
   type PbuEpisodeView,
@@ -1980,7 +1979,7 @@ function RadarPageContent() {
             const pbuPrice =
               livePrices[pbuSym] ??
               (pbuView ? pbuView.episode.latest_price : activePbuStage?.last_price ?? 0);
-            const isGrad = pbuView ? isPbuRadarGraduated(pbuView.episode) : false;
+            const lane = pbuView?.episode.radar_lane === "WATCHLIST" || activePbuStage ? "WATCHLIST" : "SHADOW";
             return (
               <div className="portal-header-desktop-metrics" style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <span style={{ fontSize: "16px", fontWeight: 800, color: "var(--text-primary)" }}>
@@ -2010,12 +2009,12 @@ function RadarPageContent() {
                     fontWeight: 800,
                     padding: "2px 7px",
                     borderRadius: "5px",
-                    color: isGrad ? "#10b981" : "#facc15",
-                    background: isGrad ? "rgba(16, 185, 129, 0.14)" : "rgba(250, 204, 21, 0.14)",
-                    border: `1px solid ${isGrad ? "rgba(16, 185, 129, 0.35)" : "rgba(250, 204, 21, 0.35)"}`,
+                    color: "#facc15",
+                    background: "rgba(250, 204, 21, 0.14)",
+                    border: "1px solid rgba(250, 204, 21, 0.35)",
                   }}
                 >
-                  {isGrad ? "ON RADAR" : "WATCHLIST"}
+                  {lane}
                 </span>
               </div>
             );

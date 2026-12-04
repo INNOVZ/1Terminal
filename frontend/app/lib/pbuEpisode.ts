@@ -120,39 +120,10 @@ export interface PbuWatchlistStage {
   gates_total?: number;
 }
 
-export function isPbuRadarGraduated(episode: PbuShadowEpisode): boolean {
-  if (episode.state !== "watching") return false;
-  if (episode.radar_lane === "ON_RADAR") return true;
-  if (
-    episode.radar_lane === "WATCHLIST" ||
-    episode.radar_lane === "SHADOW_ONLY" ||
-    episode.radar_lane === "RESOLVED"
-  ) {
-    return false;
-  }
-  return Boolean(
-    episode.coverage_complete &&
-    episode.breakdown_trigger &&
-    episode.breakdown_observation,
-  );
-}
-
 export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
-  if (episode.state !== "watching") return false;
-  if (episode.radar_lane === "WATCHLIST") return true;
-  if (
-    episode.radar_lane === "ON_RADAR" ||
-    episode.radar_lane === "SHADOW_ONLY" ||
-    episode.radar_lane === "RESOLVED"
-  ) {
-    return false;
-  }
-  // Fallback when radar_lane is absent: require frozen 1H trigger and not yet broken down
-  return Boolean(
-    episode.coverage_complete &&
-    episode.breakdown_trigger &&
-    !episode.breakdown_observation,
-  );
+  return episode.state === "watching" && episode.direction === "short"
+    && episode.shadow_only === true && episode.coverage_complete === true
+    && episode.radar_lane === "WATCHLIST";
 }
 
 export function hasVerifiedPbuPriorPump(
@@ -165,15 +136,10 @@ export function hasVerifiedPbuPriorPump(
 }
 
 export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
-  if (stage.radar_lane === "SHADOW_ONLY") return false;
+  if (stage.radar_lane !== "WATCHLIST") return false;
   if (stage.stage !== "exhaustion_staging") return false;
   if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
-  if (
-    (stage.pre_peak_pump_pct !== undefined && stage.pre_peak_pump_pct !== null) ||
-    (stage.htf_pump_14d_pct !== undefined && stage.htf_pump_14d_pct !== null)
-  ) {
-    if (!hasVerifiedPbuPriorPump(stage.pre_peak_pump_pct, stage.htf_pump_14d_pct)) return false;
-  }
+  if (!hasVerifiedPbuPriorPump(stage.pre_peak_pump_pct)) return false;
   const isTierA =
     stage.conviction_tier === "tier_a" ||
     (stage.below_ema80 === true &&

@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   isPbuMainWatchlistEpisode,
   isPbuMainWatchlistStage,
-  isPbuRadarGraduated,
   pbuEffectiveChecklist,
   pbuEffectiveTargets,
   pbuStageChecklist,
@@ -69,23 +68,13 @@ test("pbuEffectiveTargets derives strictly ordered 1R/2R/3R short ladder when ba
   assert.ok(Math.abs(targets[2] - 0.7) < 1e-9);
 });
 
-test("isPbuRadarGraduated & isPbuMainWatchlist* separate Radar, coiled Watchlist, and capitulated/shadow noise", () => {
-  assert.equal(isPbuRadarGraduated(baseEpisode), false);
-  assert.equal(isPbuMainWatchlistEpisode(baseEpisode), true);
-  assert.equal(isPbuMainWatchlistEpisode({ ...baseEpisode, radar_lane: "SHADOW_ONLY" }), false);
-  assert.equal(isPbuMainWatchlistEpisode({ ...baseEpisode, breakdown_trigger: null }), false);
-  const graduated = {
-    ...baseEpisode,
-    radar_lane: "ON_RADAR",
-    breakdown_observation: {
-      bar_closed_at: "2026-12-04T11:00:00+00:00",
-      observed_at: "2026-12-04T11:00:05+00:00",
-      close_price: "0.9680",
-    },
-  };
-  assert.equal(isPbuRadarGraduated(graduated), true);
-  assert.equal(isPbuMainWatchlistEpisode(graduated), false);
-  assert.equal(isPbuRadarGraduated({ ...graduated, state: "target_reached" }), false);
+test("PBU Watchlist requires explicit authority and rejects legacy Radar projections", () => {
+  assert.equal(isPbuMainWatchlistEpisode(baseEpisode), false);
+  const watch = { ...baseEpisode, radar_lane: "WATCHLIST" };
+  assert.equal(isPbuMainWatchlistEpisode(watch), true);
+  assert.equal(isPbuMainWatchlistEpisode({ ...watch, coverage_complete: false }), false);
+  assert.equal(isPbuMainWatchlistEpisode({ ...watch, radar_lane: "ON_RADAR" }), false);
+  assert.equal(isPbuMainWatchlistEpisode({ ...watch, state: "target_reached" }), false);
 
   assert.equal(
     isPbuMainWatchlistStage({
@@ -126,7 +115,7 @@ test("isPbuRadarGraduated & isPbuMainWatchlist* separate Radar, coiled Watchlist
       last_price: 1.0,
       ema20_1h: 1.04,
     }),
-    true,
+    false,
   );
   assert.equal(
     isPbuMainWatchlistStage({

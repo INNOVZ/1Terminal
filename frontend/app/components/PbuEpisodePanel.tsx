@@ -4,7 +4,6 @@ import Link from "next/link";
 import { Check, CircleHelp, ShieldCheck, X } from "lucide-react";
 import { formatCandidatePrice } from "./CandidateSidebar";
 import {
-  isPbuRadarGraduated,
   pbuEffectiveChecklist,
   pbuEffectiveTargets,
   pbuStageChecklist,
@@ -398,7 +397,6 @@ export default function PbuEpisodePanel({
   // Confirmed PBU Episode View
   const { episode, current_policy_version } = view!;
   const resolved = episode.state !== "watching";
-  const graduated = isPbuRadarGraduated(episode);
   const trigger = episode.breakdown_trigger;
   const observation = episode.breakdown_observation;
   const checklist = pbuEffectiveChecklist(episode, current_policy_version);
@@ -428,23 +426,13 @@ export default function PbuEpisodePanel({
     (riskDist > 0 ? Number(((episode.entry_price - episode.target_price) / riskDist).toFixed(2)) : 2.0);
   const isTierA = episode.conviction_tier === "tier_a";
 
-  const isShadowOnly = !resolved && episode.radar_lane === "SHADOW_ONLY";
+  const isWatchlist = episode.radar_lane === "WATCHLIST";
   const statusPillText = resolved
     ? episode.state.replaceAll("_", " ").toUpperCase()
-    : graduated
-      ? "ON RADAR · BREAKDOWN"
-      : isShadowOnly
-        ? "SHADOW LEDGER ONLY"
-        : "WATCHLIST · ARMED (<= 4H)";
+    : isWatchlist ? "PBU WATCHLIST" : "SHADOW TRACKING";
   const statusColor = resolved
-    ? episode.state === "target_reached"
-      ? "#10b981"
-      : "#f87171"
-    : graduated
-      ? "#10b981"
-      : isShadowOnly
-        ? "#94a3b8"
-        : "#facc15";
+    ? episode.state === "target_reached" ? "#10b981" : "#f87171"
+    : isWatchlist ? "#facc15" : "#94a3b8";
 
   const telemetryRows: [string, string][] = [
     ["Track", episode.track.replaceAll("_", " ")],
@@ -507,7 +495,7 @@ export default function PbuEpisodePanel({
         >
           PBU Verification
         </span>
-        <span className={graduated ? "badge-grade-a-plus" : "badge-pbu-verified"}>
+        <span className="badge-pbu-verified">
           <ShieldCheck size={12} />
           PBU · {passCount}/{totalCount}
         </span>
@@ -521,7 +509,7 @@ export default function PbuEpisodePanel({
           marginBottom: "12px",
           borderRadius: "8px",
           background: "rgba(15, 23, 42, 0.78)",
-          border: `1px solid ${graduated ? "rgba(16, 185, 129, 0.35)" : "rgba(167, 139, 250, 0.35)"}`,
+          border: "1px solid rgba(167, 139, 250, 0.35)",
           fontSize: "11px",
           lineHeight: 1.55,
           overflowWrap: "anywhere",

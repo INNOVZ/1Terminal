@@ -132,10 +132,10 @@ class PbuWatchPolicy:
     horizon_hours: int = 24
     cooldown_hours: int = 48
     # Bounded capacities
-    max_active_watches: int = 30
-    max_candidates_per_cycle: int = 55
-    stage0_loser_slots: int = 18
-    stage0_gainer_slots: int = 12
+    max_active_watches: int = 20
+    max_candidates_per_cycle: int = 40
+    stage0_loser_slots: int = 25
+    stage0_gainer_slots: int = 10
     stage0_gainer_min_24h_pct: Decimal = Decimal("10.0")
     min_closed_1h_bars: int = 50
     quote_max_age_seconds: float = 300.0
@@ -675,18 +675,14 @@ def select_pbu_stage0_instruments(
         if len(selected) >= policy.max_candidates_per_cycle:
             return tuple(selected)
 
-    # Balance discovery budget across top-gainer handoffs (collapsed + active), fresh 24h losers,
-    # and fresh >=+10% gainers so neither active pins nor 24h losers can starve top-gainer unwinds.
+    # Reserve dedicated capacity for fresh 24h losers so high active-episode + handoff counts
+    # can never starve fresh breakdown discovery out of the bounded Stage-0 budget.
     remaining_after_pins = max(0, policy.max_candidates_per_cycle - len(selected))
     reserved_loser_slots = min(
         policy.stage0_loser_slots,
-        max(1, (remaining_after_pins * 3) // 10) if remaining_after_pins >= 2 else remaining_after_pins,
+        max(1, (remaining_after_pins * 3) // 5) if remaining_after_pins >= 2 else remaining_after_pins,
     )
-    reserved_gainer_slots = min(
-        policy.stage0_gainer_slots,
-        max(1, remaining_after_pins // 5) if remaining_after_pins >= 5 else 0,
-    )
-    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots - reserved_gainer_slots)
+    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots)
     added_handoffs = 0
     for sym in handoff_symbols:
         if added_handoffs >= max_handoff_adds or len(selected) >= policy.max_candidates_per_cycle:
@@ -713,38 +709,19 @@ def select_pbu_stage0_instruments(
     gainers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     movers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
 
-    # First guarantee the reserved fresh-gainer and fresh-loser slots before spilling excess capacity.
-    added_gainers = 0
-    for _, _, _, inst in gainers:
-        if added_gainers >= reserved_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
-            break
-        if _try_add(inst):
-            added_gainers += 1
-
     added_losers = 0
-    for _, _, _, inst in losers:
-        if added_losers >= reserved_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
-            break
-        if _try_add(inst):
-            added_losers += 1
-
-    # Spill any unused discovery slots: remaining handoffs -> remaining gainers -> remaining losers -> movers.
-    for sym in handoff_symbols:
-        if len(selected) >= policy.max_candidates_per_cycle:
-            break
-        _try_add(eligible_by_symbol.get(sym))
-
-    for _, _, _, inst in gainers:
-        if added_gainers >= policy.stage0_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
-            break
-        if _try_add(inst):
-            added_gainers += 1
-
     for _, _, _, inst in losers:
         if added_losers >= policy.stage0_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
             break
         if _try_add(inst):
             added_losers += 1
+
+    added_gainers = 0
+    for _, _, _, inst in gainers:
+        if added_gainers >= policy.stage0_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(inst):
+            added_gainers += 1
 
     for _, _, _, inst in movers:
         if len(selected) >= policy.max_candidates_per_cycle:
@@ -897,8 +874,6 @@ def compute_pbu_stage_preview_levels(
     }
 
 
-PBU_GRADUATION_WAIT_HOURS = Decimal("4.0")
-PBU_GRADUATION_MIN_NET_RR = Decimal("1.50")
 PBU_GRADUATION_MIN_LIVE_NET_RR = Decimal("1.25")
 PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
 PBU_GRADUATION_FRICTION = Decimal("0.002")
@@ -980,7 +955,7 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
     # Require genuine prior top-gainer blow-off pump (>=+20% 72h OR >=+30% 14d HTF)
     pump_val = row.get("pre_peak_pump_pct")
     htf_pump_val = row.get("htf_pump_14d_pct")
-    if not has_verified_pbu_prior_pump(pump_val, htf_pump_val):
+    if not has_verified_pbu_prior_pump(pump_val):
         return False
     # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
     tier = row.get("conviction_tier")
@@ -1051,19 +1026,7 @@ def evaluate_pbu_radar_graduation(
     current_policy_version: str,
     now: datetime,
 ) -> tuple[str, str, Decimal | None]:
-    """Evaluate causal PBU Main Watchlist -> On-Radar graduation (29d validated: 70.15% WR, PF 2.37, +17.30R).
-
-    Watchlist -> On-Radar graduation fires on the closed ordered green 1H EMA20 touch -> red rejection
-    (`CONFIRMED_SHORT`), with frozen 1H breakdown shelf (`breakdown_trigger`) preserved as an execution
-    continuation reference rather than a 2-hour-late graduation blocker:
-      - `ON_RADAR`: Active v4.1 `TIER A` episode (`< 1H EMA80` & `vol_decay <= 0.70`) with frozen
-        breakdown shelf, verified blow-off prior pump (`>= 20%` 72h OR `>= 30%` 14d HTF),
-        rebound guard (`rel_ret_6h_vs_btc < +3pp`), and actionable live net R:R (`>= 1.25` after
-        `0.2%` friction so completed/near-stop moves retire cleanly).
-      - `SHADOW_ONLY`: `TIER B` episodes, non-pump bleeders, legacy pre-trigger records, rebound-vetoed
-        episodes, or overextended episodes (`rem_rr < 1.25`).
-      - `RESOLVED`: Terminal episode (target reached, stop breached, expired, or invalidated).
-    """
+    """Classify the PBU Watchlist projection. Radar qualification belongs to the short screener."""
     if episode.state is not PbuWatchState.WATCHING:
         return "RESOLVED", f"episode_{episode.state.value}", None
     ref_now = now.astimezone(UTC)
@@ -1076,6 +1039,8 @@ def evaluate_pbu_radar_graduation(
         episode.policy_version != current_policy_version
         or not episode.coverage_complete
         or episode.updated_at > ref_now
+        or ref_now - episode.updated_at > timedelta(minutes=75)
+        or episode.minute_expiry_pending
         or ref_now >= episode.expires_at
     ):
         return "SHADOW_ONLY", "coverage_or_policy_ineligible", rem_rr
@@ -1083,7 +1048,7 @@ def evaluate_pbu_radar_graduation(
         return "SHADOW_ONLY", "no_frozen_breakdown_trigger", rem_rr
     if episode.conviction_tier != "tier_a":
         return "SHADOW_ONLY", "tier_b_shadow_only", rem_rr
-    if not has_verified_pbu_prior_pump(episode.pre_peak_pump_pct, episode.htf_pump_14d_pct):
+    if not has_verified_pbu_prior_pump(episode.pre_peak_pump_pct):
         return "SHADOW_ONLY", "prior_pump_below_threshold", rem_rr
     if (
         episode.rel_ret_6h_vs_btc is not None
@@ -1096,8 +1061,8 @@ def evaluate_pbu_radar_graduation(
     if risk_dist > ZERO and episode.latest_price > episode.entry_price + Decimal("0.50") * risk_dist:
         return "SHADOW_ONLY", "adverse_squeeze_over_0_5r", rem_rr
     if episode.breakdown_observation is not None:
-        return "ON_RADAR", "graduated_ema20_rejection_with_1h_breakdown", rem_rr
-    return "ON_RADAR", "graduated_ordered_ema20_rejection_tier_a", rem_rr
+        return "WATCHLIST", "breakdown_recorded_awaiting_independent_radar_qualification", rem_rr
+    return "WATCHLIST", "awaiting_closed_bar_breakdown", rem_rr
 
 
 def pbu_radar_lane(
@@ -1106,7 +1071,7 @@ def pbu_radar_lane(
     current_policy_version: str,
     now: datetime,
 ) -> str:
-    """Classify PBU episode into graduation lane (`WATCHLIST` | `ON_RADAR` | `SHADOW_ONLY` | `RESOLVED`)."""
+    """Classify PBU episode into graduation lane (`WATCHLIST` | `SHADOW_ONLY` | `RESOLVED`)."""
     lane, _, _ = evaluate_pbu_radar_graduation(
         episode, current_policy_version=current_policy_version, now=now
     )
@@ -1231,50 +1196,12 @@ def build_pbu_episode_checklist(
         ),
     }
 
-    if lane == "ON_RADAR":
-        obs = episode.breakdown_observation
-        detail = (
-            f"Graduated on EMA20 rejection · 1H shelf broken (${obs.close_price} at "
-            f"{obs.bar_closed_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')})"
-            if obs is not None
-            else (
-                f"Graduated on Tier-A EMA20 rejection · 1H continuation shelf armed at "
-                f"${episode.breakdown_trigger.price}"
-                if episode.breakdown_trigger is not None
-                else "Graduated on Tier-A EMA20 rejection (24h unwind active)"
-            )
-        )
-        gate5 = {
-            "title": "Radar Unwind Graduation",
-            "passed": True,
-            "status": "passed",
-            "detail": detail,
-        }
-    elif episode.state is not PbuWatchState.WATCHING:
-        gate5 = {
-            "title": "Radar Unwind Graduation",
-            "passed": False,
-            "status": "failed",
-            "detail": f"Episode resolved ({episode.state.value.replace('_', ' ')})",
-        }
-    elif not episode.coverage_complete or episode.updated_at > ref_now or episode.breakdown_trigger is None:
-        gate5 = {
-            "title": "Radar Unwind Graduation",
-            "passed": False,
-            "status": "unknown",
-            "detail": (
-                "Legacy pre-trigger record (shadow ledger only)"
-                if episode.breakdown_trigger is None
-                else "Awaiting complete 1H candle coverage"
-            ),
-        }
-    else:
-        gate5 = {
-            "title": "Radar Unwind Graduation",
-            "passed": False,
-            "status": "failed",
-            "detail": f"Shadow ledger only ({grad_reason.replace('_', ' ')})",
-        }
+    gate5 = {
+        "title": "Independent Radar Qualification",
+        "passed": False,
+        "status": "unknown" if episode.state is PbuWatchState.WATCHING else "failed",
+        "detail": grad_reason.replace("_", " "),
+    }
 
     return [gate1, gate2, gate3, gate4, gate5]
 

@@ -1488,8 +1488,8 @@ async def test_pbu_performance_519_symbol_universe_bounded_latency(tmp_path: Pat
 
     assert cyc["status"] == "ok"
     assert cyc["universe_instruments"] == 519
-    assert cyc["stage0_selected"] == 55  # strictly bounded by max_candidates_per_cycle
-    assert market.candle_calls == 55  # never fetches candles for all 519 symbols
+    assert cyc["stage0_selected"] == 40  # strictly bounded by max_candidates_per_cycle
+    assert market.candle_calls == 40  # never fetches candles for all 519 symbols
     assert cyc["enrolled_count"] == 10
     assert elapsed_ms < 500.0, f"519-symbol bounded PBU cycle took {elapsed_ms:.1f}ms (budget < 500ms)"
 
@@ -1730,11 +1730,11 @@ async def test_pbu_v4_stage0_reserves_fresh_losers_and_fetches_limit_99(tmp_path
     svc = PostBlowoffUnwindWatchService(book, Settings(state_db_path=db), top_gainer_store=gainers)
     result = await svc.run_cycle(market, evaluated_at=T0)
 
-    assert result["stage0_selected"] == 55
+    assert result["stage0_selected"] == 40
     assert result["persisted_staging_pinned_count"] == 5
-    # Balanced discovery: 15 active pins + 40 remaining -> guarantees both fresh losers (>=12) AND handoffs (>=20)
-    assert len(market.fetched.intersection(loser_names)) >= 12
-    assert len(market.fetched.intersection(handoff_names)) >= 18
+    # The restored 40-contract budget reserves 15 active pins, 15 fresh losers and 10 handoffs.
+    assert len(market.fetched.intersection(loser_names)) == 15
+    assert len(market.fetched.intersection(handoff_names)) == 10
     assert market.limits == {99}
 
 
@@ -2002,8 +2002,11 @@ def test_pbu_store_enforces_single_active_episode_per_symbol_at_db_level(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_pbu_v4_candle_budget_hard_caps_illiquid_active_plus_stage0(tmp_path: Path) -> None:
-    """PBU-03: 20 illiquid active watches + 40 liquid Stage-0 candidates + BTC stays <= 41 calls."""
+@pytest.mark.parametrize("bad_spread", [False, True])
+async def test_pbu_v4_candle_budget_hard_caps_illiquid_active_plus_stage0(
+    tmp_path: Path, bad_spread: bool,
+) -> None:
+    """Active refreshes with invalid spread or low turnover still consume the same budget."""
     db = tmp_path / "budget.sqlite3"
     store = PostBlowoffUnwindWatchStore(db)
     ev = evaluate_pbu_candidate(
@@ -2026,9 +2029,11 @@ async def test_pbu_v4_candle_budget_hard_caps_illiquid_active_plus_stage0(tmp_pa
 
     names = active_names + liquid_names + ["BTCUSDT"]
     quotes = [
-        _quote(s, "1.1200", now=T0, vol_24h="10000" if s in active_names else "45000000")
+        _quote(s, "1.1200", now=T0, vol_24h="10000" if s in active_names and not bad_spread else "45000000")
         for s in names
     ]
+    if bad_spread:
+        quotes = [replace(q, ask=D("1.18")) if q.instrument_id.symbol in active_names else q for q in quotes]
 
     class _LimitMarket(_FakePbuMarket):
         def __init__(self) -> None:
@@ -2044,8 +2049,8 @@ async def test_pbu_v4_candle_budget_hard_caps_illiquid_active_plus_stage0(tmp_pa
     market = _LimitMarket()
     svc = PostBlowoffUnwindWatchService(store, Settings(state_db_path=db))
     cyc = await svc.run_cycle(market, evaluated_at=T0)
-    assert cyc["stage0_selected"] == 35  # 55 budget - 20 illiquid active refreshes
-    assert len(market.limits) == 56  # 20 illiquid active + 35 liquid Stage-0 + 1 BTCUSDT
+    assert cyc["stage0_selected"] == 20  # 40 budget - 20 active refreshes
+    assert len(market.limits) == 41  # 20 active + 20 fresh + BTCUSDT
     assert set(market.limits) == {99}
     assert set(active_names).issubset(market.fetched)
 
@@ -2382,17 +2387,18 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert ep_dict["targets"][1] == ep_dict["target_price"]
     assert ep_dict["stop_price"] > ep_dict["entry_price"] > ep_dict["targets"][0] > ep_dict["targets"][1] > ep_dict["targets"][2] > 0
 
-    # 3. Confirmed TIER-A episode with verified blow-off pump & frozen shelf graduates immediately to ON_RADAR (5/5 gates)
+    # 3. A qualified PBU setup waits on the Watchlist with a frozen shelf.
     pre_lane, pre_reason, pre_rr = evaluate_pbu_radar_graduation(
         ep, current_policy_version=ep.policy_version, now=T0 + timedelta(minutes=5)
     )
     pre_checks = build_pbu_episode_checklist(ep, current_policy_version=ep.policy_version, now=T0 + timedelta(minutes=5))
-    assert pre_lane == "ON_RADAR"
-    assert pre_reason == "graduated_ordered_ema20_rejection_tier_a"
+    assert pre_lane == "WATCHLIST"
+    assert pre_reason == "awaiting_closed_bar_breakdown"
     assert pre_rr is not None and pre_rr >= D("1.25")
     assert len(pre_checks) == 5
-    assert sum(1 for c in pre_checks if c["passed"]) == 5
-    assert "Radar Unwind Graduation" in pre_checks[-1]["title"] and pre_checks[-1]["passed"] is True
+    assert sum(1 for c in pre_checks if c["passed"]) == 4
+    assert pre_checks[-1]["title"] == "Independent Radar Qualification"
+    assert pre_checks[-1]["passed"] is False
 
     # 3b. TIER B, non-top-gainer (<20% 72h & no >=30% 14d pump), rebound veto (>= +3pp), legacy missing-trigger stay SHADOW_ONLY
     tier_b_lane, tier_b_reason, _ = evaluate_pbu_radar_graduation(
@@ -2407,13 +2413,13 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         now=T0 + timedelta(minutes=5),
     )
     assert low_pump_lane == "SHADOW_ONLY" and low_pump_reason == "prior_pump_below_threshold"
-    # Multi-day HTF top gainer (EULUSDT class: 72h pump 3.9%, 14d pump +129%) IS recognized & graduates!
+    # Live USELESS specimen: the distant pump cannot substitute for the recent blow-off.
     htf_gainer_lane, htf_gainer_reason, _ = evaluate_pbu_radar_graduation(
-        replace(ep, pre_peak_pump_pct=D("3.9"), htf_pump_14d_pct=D("129.1")),
+        replace(ep, symbol="USELESSUSDT", pre_peak_pump_pct=D("19.11"), htf_pump_14d_pct=D("69.06")),
         current_policy_version=ep.policy_version,
         now=T0 + timedelta(minutes=5),
     )
-    assert htf_gainer_lane == "ON_RADAR" and htf_gainer_reason == "graduated_ordered_ema20_rejection_tier_a"
+    assert htf_gainer_lane == "SHADOW_ONLY" and htf_gainer_reason == "prior_pump_below_threshold"
     vetoed_lane, vetoed_reason, _ = evaluate_pbu_radar_graduation(
         replace(ep, rel_ret_6h_vs_btc=D("4.5")),
         current_policy_version=ep.policy_version,
@@ -2427,7 +2433,7 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     )
     assert legacy_lane == "SHADOW_ONLY" and legacy_reason == "no_frozen_breakdown_trigger"
 
-    # 4. Optional 1H breakdown continuation cross keeps ON_RADAR & annotates continuation confirmation
+    # 4. A verified PBU breakdown still requires independent Radar qualification.
     grad_at = T0 + timedelta(hours=1)
     grad_ep = replace(
         ep,
@@ -2443,10 +2449,10 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1)
     )
     post_checks = build_pbu_episode_checklist(grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1))
-    assert post_lane == "ON_RADAR"
-    assert post_reason == "graduated_ema20_rejection_with_1h_breakdown"
+    assert post_lane == "WATCHLIST"
+    assert post_reason == "breakdown_recorded_awaiting_independent_radar_qualification"
     assert rem_rr is not None and rem_rr >= D("1.25")
-    assert sum(1 for c in post_checks if c["passed"]) == 5
+    assert sum(1 for c in post_checks if c["passed"]) == 4
 
     # 4b. Overextended / already-completed live price (remaining Net R:R < 1.25) auto-retires to SHADOW_ONLY!
     chased_ep = replace(
@@ -2469,7 +2475,7 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert adverse_lane == "SHADOW_ONLY" and adverse_reason == "adverse_squeeze_over_0_5r"
 
     # 5. Service snapshot & episode_view expose radar_lane, graduation_reason, remaining_net_rr, checklist
-    live_now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    live_now = datetime.now(UTC)
     live_ep = replace(
         grad_ep,
         enrolled_at=live_now - timedelta(hours=2),
@@ -2492,10 +2498,10 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     )
     view = svc.episode_view(live_ep.episode_id)
     assert view is not None
-    assert view["episode"]["radar_lane"] == "ON_RADAR"
-    assert view["episode"]["graduation_reason"] == "graduated_ema20_rejection_with_1h_breakdown"
+    assert view["episode"]["radar_lane"] == "WATCHLIST"
+    assert view["episode"]["graduation_reason"] == "breakdown_recorded_awaiting_independent_radar_qualification"
     assert view["episode"]["remaining_net_rr"] >= 1.25
-    assert view["episode"]["gates_passed"] == 5
+    assert view["episode"]["gates_passed"] == 4
     assert view["episode"]["gates_total"] == 5
     assert len(view["episode"]["checklist"]) == 5
     assert len(view["episode"]["targets"]) == 3
@@ -2512,13 +2518,13 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         "rsi_1h": 41.1, "drawdown_from_peak_pct": -23.0, "rel_ret_6h_vs_btc": -0.62,
         "last_price": 0.2307, "ema20_1h": 0.2383,
     }) is True
-    # Multi-day HTF top gainer in staging (72h pump 16%, 14d HTF pump +129%) IS allowed!
+    # A distant pump alone cannot enter the main Watchlist.
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
         "pre_peak_pump_pct": 16.0, "htf_pump_14d_pct": 129.0, "below_ema80": True, "volume_decay_ratio": 0.35,
         "rsi_1h": 38.0, "drawdown_from_peak_pct": -22.0, "rel_ret_6h_vs_btc": -1.5,
         "last_price": 0.20, "ema20_1h": 0.21,
-    }) is True
+    }) is False
     # Massive >=60% blow-off top gainer (MEMEUSDT class: +151.6% pump, TIER A vdec 0.044, -8.3% <= 10% below EMA20)
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
@@ -2557,8 +2563,8 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_pbu_collapsed_top_gainer_handoff_priority_and_14d_htf_enrichment(tmp_path: Path) -> None:
-    """Recently collapsed TopGainerShortWatch coins must hand off to PBU first, and 14d 1D bars verify multi-day pumps."""
+async def test_pbu_excludes_collapsed_priority_and_preserves_14d_diagnostics(tmp_path: Path) -> None:
+    """Only active top-gainer watches get priority. Historical pump telemetry remains readable."""
     from algotrader.domain.post_blowoff_unwind_watch import compute_pbu_htf_14d_context
 
     db = tmp_path / "handoff_htf.sqlite3"
@@ -2605,9 +2611,7 @@ async def test_pbu_collapsed_top_gainer_handoff_priority_and_14d_htf_enrichment(
         Settings(state_db_path=db, post_blowoff_unwind_watch_enabled=True),
         top_gainer_store=tg_store,
     )
-    handoffs, collapsed_count = svc._active_top_gainer_handoff_symbols(now=T0)
-    assert collapsed_count == 1
-    assert handoffs == ("COLLAPSEUSDT", "STILLPUMPUSDT")
+    assert svc._active_top_gainer_handoff_symbols() == ("STILLPUMPUSDT",)
 
     # Verify causal 14d daily context captures a multi-day +150% rally that peaked 5 days ago
     daily_bars: list[Candle] = []
