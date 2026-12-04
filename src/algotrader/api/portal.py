@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
     from algotrader.application.macro_service import MacroIntelligenceService
@@ -702,12 +702,14 @@ async def _do_crypto_screen_locked(
         # Deduplicate by base asset preserving order (retaining single canonical contract per token)
         v33_kinetic_on = getattr(settings, "kinetic_ignition_v33_enabled", False) is True
         blocked_radar_pairs: dict[tuple[str, str], str] = {}
+        watchlist_vetoes_known = not v33_kinetic_on
         if v33_kinetic_on:
             with contextlib.suppress(Exception):
                 blocked_radar_pairs = _get_auto_watchlist_service(runtime).blocked_from_radar_symbols(
                     now=datetime.now(UTC),
                     cooldown_hours=12.0,
                 )
+                watchlist_vetoes_known = True
         pre_ignition_coils: list[dict[str, Any]] = []
         seen_bases: set[str] = set()
         deduped_opps: list[dict[str, Any]] = []
@@ -1037,6 +1039,7 @@ async def _do_crypto_screen_locked(
         result["coi_status"] = (
             "active" if run.counts.get("coi_regime_active") else "neutral_unconfigured"
         )
+        baseline_observed_at = datetime.now(UTC)
         _screener_cache = result
         _cache_timestamp = now
         _episode_roster = list(final_opps)
@@ -1098,6 +1101,33 @@ async def _do_crypto_screen_locked(
             result["cache_persisted"] = True
         except Exception:
             result["cache_persisted"] = False
+
+        capture_started_at = getattr(run, "capture_started_at", None)
+        capture_completed_at = getattr(run, "capture_completed_at", None)
+        if (
+            getattr(settings, "pbu_handoff_capture_enabled", False) is True
+            and settings.post_blowoff_unwind_watch_enabled
+            and screener_mode is ScreenerMode.ALL and run.receipt.status == "saved"
+            and capture_started_at is not None and capture_completed_at is not None
+        ):
+            from algotrader.application.pbu_handoff_capture import record_pbu_handoff_frame
+
+            def capture_shadow_frame() -> None:
+                record_pbu_handoff_frame(
+                    archive=LocalScanArchive(settings.research_archive_dir),
+                    store=_get_pbu_watch_service(runtime).store,
+                    scan_id=run.receipt.scan_id,
+                    started_at=capture_started_at,
+                    decision_at=capture_completed_at,
+                    baseline_observed_at=baseline_observed_at,
+                    published=final_opps,
+                    blocked_radar_pairs=blocked_radar_pairs if watchlist_vetoes_known else None,
+                )
+
+            try:
+                await asyncio.to_thread(capture_shadow_frame)
+            except Exception:
+                logging.getLogger(__name__).exception("PBU handoff archive capture failed")
 
         # Automatically prune old/excess raw scan archives:
         # Keep up to 49 hourly scans (inclusive 48h window: 0h..48h) / 8 GiB cap,
@@ -1571,9 +1601,18 @@ async def trigger_short_watch_tick(authorization: str | None = Header(default=No
 
 
 @portal_router.get("/screener/pbu-watch")
-async def get_pbu_watch() -> dict[str, Any]:
+async def get_pbu_watch(episode_id: UUID | None = None) -> dict[str, Any]:
     """Returns shadow-only Post-Blow-Off Unwind watch episodes (never alters live 5/5 Radar)."""
-    return await asyncio.to_thread(lambda: _get_pbu_watch_service().snapshot())
+    def read() -> dict[str, Any]:
+        service = _get_pbu_watch_service()
+        if episode_id is None:
+            return service.snapshot()
+        view = service.episode_view(str(episode_id))
+        if view is None:
+            raise HTTPException(status_code=404, detail="PBU episode not found")
+        return view
+
+    return await asyncio.to_thread(read)
 
 
 @portal_router.post("/screener/pbu-watch/tick")

@@ -13,46 +13,7 @@ import {
 } from "lucide-react";
 import { formatCandidatePrice } from "../../components/CandidateSidebar";
 
-export interface PbuShadowEpisode {
-  episode_id: string;
-  symbol: string;
-  base_asset: string;
-  direction: string;
-  shadow_only: boolean;
-  track: string;
-  state: string;
-  enrolled_at: string;
-  expires_at: string;
-  updated_at: string;
-  entry_price: number;
-  stop_price: number;
-  target_price: number;
-  risk_pct: number;
-  peak_price: number;
-  hours_since_peak: number;
-  pre_peak_pump_pct: number;
-  volume_decay_ratio: number | null;
-  rsi_1h: number | null;
-  conviction_tier: "tier_a" | "tier_b" | string;
-  rel_ret_6h_vs_btc: number | null;
-  below_ema80: boolean | null;
-  prior_staging_cycles: number;
-  be_stop_armed: boolean;
-  be_simulated_r: number | null;
-  drawdown_from_peak_pct: number;
-  quote_volume_24h: number;
-  latest_price: number;
-  current_return_pct: number;
-  peak_mfe_pct: number;
-  worst_mae_pct: number;
-  resolved_at: string | null;
-  resolved_price: number | null;
-  resolved_return_pct: number | null;
-  realized_r: number | null;
-  resolution_reason: string | null;
-  coverage_complete: boolean;
-  policy_version: string;
-}
+import { pbuEpisodeHref, type PbuShadowEpisode } from "../../lib/pbuEpisode";
 
 export interface PbuStageCandidate {
   symbol: string;
@@ -74,10 +35,9 @@ export interface PbuStageCandidate {
 }
 
 interface PbuTierSummary {
-  total: number;
-  active: number;
-  resolved: number;
-  measured_resolved?: number;
+  active_count: number;
+  resolved_count: number;
+  measured_count: number;
   positive_resolved: number;
   positive_rate_pct: number | null;
   total_realized_r?: number;
@@ -197,7 +157,7 @@ export default function ShadowShortWatchSection() {
   const staging = useMemo(() => data?.staging ?? [], [data]);
   const earlyWatch = useMemo(() => data?.early_watch ?? [], [data]);
   const resolved = useMemo(() => data?.resolved ?? [], [data]);
-  const stats = data?.summary_all_versions ?? data?.summary;
+  const stats = data?.summary;
   const tierA = stats?.by_tier?.tier_a;
   const tierB = stats?.by_tier?.tier_b;
   const latest = data?.latest_cycle;
@@ -261,9 +221,12 @@ export default function ShadowShortWatchSection() {
                 color: "var(--text-secondary)",
               }}
             >
-              Isolated from 5/5 ON_RADAR
+              Shadow strategy
             </span>
           </div>
+          <Link href="/?shorts=1" className="short-candidate-link">
+            Open Shorts workspace
+          </Link>
           <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", display: "flex", gap: "14px", flexWrap: "wrap" }}>
             <span>Policy: <strong>{data?.policy_version ?? "—"}</strong></span>
             <span>
@@ -371,22 +334,23 @@ export default function ShadowShortWatchSection() {
         </div>
 
         <div style={{ padding: "14px", borderRadius: "10px", background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)" }}>
-          <div style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 700, textTransform: "uppercase" }}>Resolved (All Versions)</div>
+          <div style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 700, textTransform: "uppercase" }}>Measured · Current Policy</div>
           <div style={{ fontSize: "24px", fontWeight: 800, color: "#e2e8f0", marginTop: "4px" }}>
             {stats?.positive_rate_pct != null ? `${stats.positive_rate_pct.toFixed(1)}%` : "Collecting"}
           </div>
           <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "2px" }}>
-            {stats?.resolved ?? 0} closed · {stats?.target_reached ?? 0} T1 / {stats?.stop_breached ?? 0} SL / {stats?.expired_24h ?? 0} 24h
+            {stats?.positive_resolved ?? 0} positive / {stats?.measured_count ?? 0} measured
+            {" · "}{Math.max(0, (stats?.resolved_count ?? 0) - (stats?.measured_count ?? 0))} unmeasured
           </div>
         </div>
 
         <div style={{ padding: "14px", borderRadius: "10px", background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)" }}>
           <div style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 700, textTransform: "uppercase" }}>Conviction Split</div>
           <div style={{ fontSize: "16px", fontWeight: 800, color: "#c4b5fd", marginTop: "6px" }}>
-            TIER A: {tierA?.active ?? active.filter((e) => e.conviction_tier === "tier_a").length} active
+            TIER A: {tierA?.active_count ?? active.filter((e) => e.conviction_tier === "tier_a").length} active
           </div>
           <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
-            TIER B: {tierB?.active ?? active.filter((e) => e.conviction_tier !== "tier_a").length} active ·{" "}
+            TIER B: {tierB?.active_count ?? active.filter((e) => e.conviction_tier !== "tier_a").length} active ·{" "}
             {tierA?.positive_rate_pct != null ? `A WR ${tierA.positive_rate_pct.toFixed(0)}%` : "24h window live"}
           </div>
         </div>
@@ -548,7 +512,7 @@ export default function ShadowShortWatchSection() {
                       )}
                     </div>
                     <Link
-                      href={`/?symbol=${encodeURIComponent(ep.symbol)}`}
+                      href={pbuEpisodeHref(ep.episode_id)}
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
@@ -668,7 +632,7 @@ export default function ShadowShortWatchSection() {
                           +{ep.peak_mfe_pct.toFixed(1)}% / {ep.worst_mae_pct.toFixed(1)}%
                         </td>
                         <td style={{ padding: "10px 14px", textAlign: "right" }}>
-                          <Link href={`/?symbol=${encodeURIComponent(ep.symbol)}`} style={{ color: "#c4b5fd", textDecoration: "none", fontWeight: 700 }}>
+                          <Link href={pbuEpisodeHref(ep.episode_id)} style={{ color: "#c4b5fd", textDecoration: "none", fontWeight: 700 }}>
                             Open
                           </Link>
                         </td>

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useMemo, useCallback, useEffect, useRef, memo } from "react";
 import {
   Check,
@@ -32,6 +33,7 @@ interface VerificationPanelProps {
   adaptedLevels?: AdaptedLevels;
   livePrice?: number;
   radarQuote?: RadarQuote;
+  pbuEpisodeHref?: string;
 }
 
 interface ChecklistItemProps {
@@ -135,6 +137,7 @@ function VerificationPanel({
   adaptedLevels,
   livePrice,
   radarQuote,
+  pbuEpisodeHref,
 }: VerificationPanelProps) {
   const [added, setAdded] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -453,6 +456,11 @@ function VerificationPanel({
       </div>
 
       <RadarLifecycleCard opportunity={opportunity} quote={radarQuote} />
+      {pbuEpisodeHref && (
+        <Link href={pbuEpisodeHref} scroll={false} className="short-candidate-link">
+          View PBU shadow episode
+        </Link>
+      )}
 
       {/* Dynamic Verification Checklist */}
       <div

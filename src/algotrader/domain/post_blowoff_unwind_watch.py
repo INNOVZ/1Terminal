@@ -26,11 +26,21 @@ from uuid import uuid4
 from algotrader.domain.execution_brackets import valid_execution_prices
 from algotrader.domain.indicators import atr, ema, macd, rsi
 from algotrader.domain.models import Candle, Direction, Instrument, MarketKind, Quote, Venue
+from algotrader.domain.pbu_outcome_minutes import (
+    HOUR,
+    MINUTE,
+    PbuOutcomeMinutes,
+    closed_minute_window,
+    hour_floor,
+    minute_floor,
+)
+from algotrader.domain.pbu_rebound import PbuReboundEvidence
 from algotrader.domain.precision import ceil_to_increment, floor_to_increment
 
 ZERO = Decimal("0")
 HUNDRED = Decimal("100")
 POLICY_VERSION = "pbu-shadow-watch-v4.1-fast-blowoff"
+BREAKDOWN_RULE_VERSION = "ordered-retest-floor-1h-close-v1"
 
 
 class PbuWatchState(StrEnum):
@@ -167,6 +177,90 @@ class PbuBracket:
 
 
 @dataclass(frozen=True)
+class PbuBreakdownSourceBar:
+    opened_at: datetime
+    closed_at: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "opened_at": self.opened_at.isoformat(),
+            "closed_at": self.closed_at.isoformat(),
+            "open": str(self.open),
+            "high": str(self.high),
+            "low": str(self.low),
+            "close": str(self.close),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, str]) -> PbuBreakdownSourceBar:
+        return cls(
+            opened_at=datetime.fromisoformat(data["opened_at"]),
+            closed_at=datetime.fromisoformat(data["closed_at"]),
+            open=Decimal(data["open"]),
+            high=Decimal(data["high"]),
+            low=Decimal(data["low"]),
+            close=Decimal(data["close"]),
+        )
+
+
+@dataclass(frozen=True)
+class PbuBreakdownTrigger:
+    price: Decimal
+    price_tick: Decimal
+    retest_ema20: Decimal
+    source_bars: tuple[PbuBreakdownSourceBar, ...]
+    frozen_at: datetime
+    rule_version: str = BREAKDOWN_RULE_VERSION
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "price": str(self.price),
+            "price_tick": str(self.price_tick),
+            "retest_ema20": str(self.retest_ema20),
+            "source_bars": [bar.as_dict() for bar in self.source_bars],
+            "frozen_at": self.frozen_at.isoformat(),
+            "rule_version": self.rule_version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PbuBreakdownTrigger:
+        return cls(
+            price=Decimal(data["price"]),
+            price_tick=Decimal(data["price_tick"]),
+            retest_ema20=Decimal(data["retest_ema20"]),
+            source_bars=tuple(PbuBreakdownSourceBar.from_dict(bar) for bar in data["source_bars"]),
+            frozen_at=datetime.fromisoformat(data["frozen_at"]),
+            rule_version=str(data["rule_version"]),
+        )
+
+
+@dataclass(frozen=True)
+class PbuBreakdownObservation:
+    bar_closed_at: datetime
+    observed_at: datetime
+    close_price: Decimal
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "bar_closed_at": self.bar_closed_at.isoformat(),
+            "observed_at": self.observed_at.isoformat(),
+            "close_price": str(self.close_price),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, str]) -> PbuBreakdownObservation:
+        return cls(
+            bar_closed_at=datetime.fromisoformat(data["bar_closed_at"]),
+            observed_at=datetime.fromisoformat(data["observed_at"]),
+            close_price=Decimal(data["close_price"]),
+        )
+
+
+@dataclass(frozen=True)
 class PbuEvaluation:
     symbol: str
     qualified: bool
@@ -197,6 +291,7 @@ class PbuEvaluation:
     macd_1h_falling: bool | None = None
     rel_ret_6h_vs_btc: Decimal | None = None
     conviction_tier: str | None = None
+    breakdown_trigger: PbuBreakdownTrigger | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
         return {
@@ -301,6 +396,13 @@ class PbuWatchEpisode:
     coverage_gap_reason: str | None = None
     evaluation_count: int = 1
     policy_version: str = POLICY_VERSION
+    breakdown_trigger: PbuBreakdownTrigger | None = None
+    breakdown_observation: PbuBreakdownObservation | None = None
+    entry_minute_bars: tuple[Candle, ...] = ()
+    resolved_price_as_of: datetime | None = None
+    minute_expiry_pending: bool = False
+    rebound_evidence: PbuReboundEvidence | None = None
+    outcome_measurement_version: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -360,6 +462,8 @@ class PbuWatchEpisode:
             "peak_mfe_pct": round(float(self.peak_mfe_pct), 2),
             "worst_mae_pct": round(float(self.worst_mae_pct), 2),
             "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+            **({"resolved_price_as_of": self.resolved_price_as_of.isoformat()} if self.resolved_price_as_of else {}),
+            **({"minute_expiry_pending": True} if self.minute_expiry_pending else {}),
             "resolved_price": float(self.resolved_price) if self.resolved_price is not None else None,
             "resolved_return_pct": (
                 round(float(self.resolved_return_pct), 2)
@@ -374,6 +478,10 @@ class PbuWatchEpisode:
             "coverage_gap_reason": self.coverage_gap_reason,
             "evaluation_count": self.evaluation_count,
             "policy_version": self.policy_version,
+            "breakdown_trigger": self.breakdown_trigger.as_dict() if self.breakdown_trigger else None,
+            "breakdown_observation": (
+                self.breakdown_observation.as_dict() if self.breakdown_observation else None
+            ),
         }
 
 
@@ -609,6 +717,37 @@ def _build_pbu_bracket(
     )
 
 
+def _freeze_breakdown_trigger(
+    bars: Sequence[Candle],
+    *,
+    now: datetime,
+    tick: Decimal,
+    retest_ema20: Decimal,
+    bracket: PbuBracket,
+) -> PbuBreakdownTrigger | None:
+    """A close must break the lowest wick of the ordered retest and rejection sequence."""
+    boundary = now.replace(minute=0, second=0, microsecond=0)
+    if abs((boundary - bars[-1].closed_at).total_seconds()) > 2:
+        return None
+    floor = min(bar.low for bar in bars)
+    trigger_price = ceil_to_increment(floor, tick) - tick
+    if not bracket.target_price < trigger_price < bracket.stop_price:
+        return None
+    return PbuBreakdownTrigger(
+        price=trigger_price,
+        price_tick=tick,
+        retest_ema20=retest_ema20,
+        source_bars=tuple(
+            PbuBreakdownSourceBar(
+                bar.opened_at.astimezone(UTC), bar.closed_at.astimezone(UTC),
+                bar.open, bar.high, bar.low, bar.close,
+            )
+            for bar in bars
+        ),
+        frozen_at=now,
+    )
+
+
 def compute_market_breadth_24h_pct(quotes: Mapping[str, Quote]) -> Decimal | None:
     """Compute the percentage of fresh USD-M quotes that are positive over the last 24 hours."""
     total = 0
@@ -812,15 +951,19 @@ def evaluate_pbu_candidate(
                 )
 
             rejected_red = bars[-1].close < bars[-1].open and close_now < bars[-2].close
+            retest_index = None
             if policy.require_ordered_green_ema20_touch:
                 # Causal ordered retest: the SAME prior green candle (t-3..t-1) must touch its
                 # contemporaneous 1H EMA20 before the red rejection bar t.
-                ordered_green_touch = any(
-                    bars[idx].close > bars[idx].open
-                    and bars[idx].high >= ema20_series[idx] * policy.retest_ema20_tolerance
-                    for idx in range(len(bars) - 4, len(bars) - 1)
+                retest_index = next(
+                    (
+                        idx for idx in range(len(bars) - 2, len(bars) - 5, -1)
+                        if bars[idx].close > bars[idx].open
+                        and bars[idx].high >= ema20_series[idx] * policy.retest_ema20_tolerance
+                    ),
+                    None,
                 )
-                retest_ok = ordered_green_touch and rejected_red
+                retest_ok = retest_index is not None and rejected_red
                 fail_retest_reason = "awaiting_ordered_ema20_retest"
             else:
                 recent_high_3h = max(c.high for c in bars[-3:])
@@ -872,6 +1015,13 @@ def evaluate_pbu_candidate(
                 reason=f"qualified_{qualified_track.value}",
                 bracket=bracket,
                 conviction_tier="tier_a" if is_tier_a else "tier_b",
+                breakdown_trigger=(
+                    _freeze_breakdown_trigger(
+                        bars[retest_index:], now=ref_now, tick=tick_size,
+                        retest_ema20=ema20_series[retest_index], bracket=bracket,
+                    )
+                    if retest_index is not None else None
+                ),
                 **base_kwargs,
             )
 
@@ -1026,12 +1176,19 @@ def create_pbu_episode(
     now: datetime,
     policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
     prior_staging_cycles: int = 0,
+    evidence_observed_at: datetime | None = None,
 ) -> PbuWatchEpisode:
     """Create a fresh shadow PBU watch episode from a qualified multi-track evaluation."""
     if not evaluation.qualified or evaluation.bracket is None or evaluation.track is None:
         raise ValueError("cannot create PBU episode from unqualified evaluation")
     ref_now = now.astimezone(UTC)
     br = evaluation.bracket
+    breakdown_trigger = evaluation.breakdown_trigger
+    if breakdown_trigger is not None:
+        breakdown_trigger = (
+            replace(breakdown_trigger, frozen_at=max(ref_now, evidence_observed_at or ref_now))
+            if breakdown_trigger.frozen_at == ref_now else None
+        )
     below_ema80 = (
         bool(br.entry_price < evaluation.ema80_1h) if evaluation.ema80_1h is not None else None
     )
@@ -1071,6 +1228,7 @@ def create_pbu_episode(
         worst_mae_pct=ZERO,
         evaluation_count=1,
         policy_version=policy.version,
+        breakdown_trigger=breakdown_trigger,
     )
 
 
@@ -1095,6 +1253,8 @@ def advance_pbu_episode(
     quote: Quote | None,
     closed_1h_bars: Sequence[Candle] = (),
     policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
+    evidence_observed_at: datetime | None = None,
+    outcome_minutes: PbuOutcomeMinutes | None = None,
 ) -> PbuWatchEpisode:
     """Advance an active shadow PBU episode using intervening closed 1H bars and fresh quote.
 
@@ -1103,6 +1263,8 @@ def advance_pbu_episode(
     """
     if episode.state in TERMINAL_PBU_STATES:
         return episode
+    if episode.minute_expiry_pending:
+        episode = replace(episode, minute_expiry_pending=False)
     ref_now = now.astimezone(UTC)
     enrolled_utc = episode.enrolled_at.astimezone(UTC)
     cutoff = min(ref_now, episode.expires_at)
@@ -1133,6 +1295,15 @@ def advance_pbu_episode(
 
     coverage_complete = episode.coverage_complete
     coverage_gap_reason = episode.coverage_gap_reason
+    spanning_bar: Candle | None = None
+    entry_minutes: tuple[Candle, ...] = ()
+    expiry_minutes: tuple[Candle, ...] = ()
+    expiry_sample: Candle | None = None
+    expiry_minute_failure: str | None = None
+    repaired_entry_gap = False
+
+    def touched(bar: Candle) -> bool:
+        return bar.high >= episode.stop_price or bar.low <= episode.target_price
 
     # Off-hour enrollment: once the entry-spanning hour has closed (`cutoff >= expected_first_open`),
     # require that closed bar to be present and unambiguous (1H bars cannot prove whether a stop or
@@ -1147,7 +1318,28 @@ def advance_pbu_episode(
             ),
             None,
         )
-        if spanning_bar is None:
+        if outcome_minutes is not None and (
+            episode.entry_minute_bars or spanning_bar is None or touched(spanning_bar)
+        ):
+            minute_bars = closed_minute_window(
+                episode.entry_minute_bars or outcome_minutes.entry,
+                minute_floor(enrolled_utc), expected_first_open, ref_now,
+            )
+            if minute_bars and minute_bars[0].opened_at < enrolled_utc and touched(minute_bars[0]):
+                coverage_complete = False
+                coverage_gap_reason = "entry_minute_barrier_ambiguous"
+            elif minute_bars:
+                entry_minutes = tuple(bar for bar in minute_bars if bar.opened_at >= enrolled_utc)
+                if coverage_gap_reason in ("missing_entry_spanning_1h_bar", "entry_hour_barrier_ambiguous"):
+                    repaired_entry_gap = True
+                    coverage_complete, coverage_gap_reason = True, None
+                episode = replace(episode, entry_minute_bars=minute_bars)
+            else:
+                coverage_complete = False
+                coverage_gap_reason = coverage_gap_reason or (
+                    "missing_entry_spanning_1h_bar" if spanning_bar is None else "entry_hour_barrier_ambiguous"
+                )
+        elif spanning_bar is None:
             coverage_complete = False
             coverage_gap_reason = coverage_gap_reason or "missing_entry_spanning_1h_bar"
         elif (
@@ -1167,6 +1359,7 @@ def advance_pbu_episode(
                 coverage_gap_reason = coverage_gap_reason or "entry_hour_barrier_ambiguous"
                 break
 
+    entry_coverage_complete = coverage_complete
     raw_post_bars = [
         c
         for c in valid_closed
@@ -1196,16 +1389,48 @@ def advance_pbu_episode(
                     break
                 post_bars.append(cur_bar)
 
-    mfe = episode.peak_mfe_pct
-    mae = episode.worst_mae_pct
+    expires_utc = episode.expires_at.astimezone(UTC)
+    expiry_hour = hour_floor(expires_utc)
+    if outcome_minutes is not None and ref_now >= expires_utc > expiry_hour:
+        minute_end = minute_floor(expires_utc)
+        if minute_end < expires_utc:
+            minute_end += MINUTE
+        tail = closed_minute_window(outcome_minutes.expiry, expiry_hour, minute_end, ref_now)
+        if tail:
+            expiry_minutes = tuple(bar for bar in tail if bar.closed_at <= expires_utc)
+            if len(expiry_minutes) < len(tail) and touched(tail[-1]):
+                expiry_minute_failure = "expiry_minute_barrier_ambiguous"
+            elif expiry_minutes:
+                expiry_sample = expiry_minutes[-1]
+            elif post_bars and post_bars[-1].opened_at == expiry_hour - HOUR:
+                expiry_sample = post_bars[-1]
+        else:
+            expiry_minute_failure = "missing_expiry_minute_evidence"
+
+    mfe = ZERO if repaired_entry_gap else episode.peak_mfe_pct
+    mae = ZERO if repaired_entry_gap else episode.worst_mae_pct
     latest_price = episode.latest_price
     # Replay +0.75R breakeven shadow telemetry idempotently from bar 0 across `post_bars`, while
     # preserving any terminal quote-triggered BE exit already locked on an earlier cycle.
     be_simulated_r: Decimal | None = episode.be_simulated_r
     be_stop_armed = episode.be_stop_armed if be_simulated_r is not None else False
     be_stop_px = episode.entry_price * (Decimal("1") - policy.friction_fraction)
+    trigger = episode.breakdown_trigger
+    previous_close: Decimal | None = None
+    if trigger and trigger.rule_version == BREAKDOWN_RULE_VERSION and not episode.breakdown_observation:
+        if spanning_bar is not None:
+            # A bar straddling enrollment can be a baseline, never the confirming bar.
+            if spanning_bar.low <= spanning_bar.close <= spanning_bar.high:
+                previous_close = spanning_bar.close
+        elif enrolled_utc == expected_first_open:
+            previous_close = trigger.source_bars[-1].close
 
-    for bar in post_bars:
+    outcome_path = [
+        *((bar, "entry_minute") for bar in entry_minutes),
+        *((bar, "hourly") for bar in post_bars),
+        *((bar, "expiry_minute") for bar in expiry_minutes),
+    ]
+    for bar, source in outcome_path:
         bar_mfe = _short_return_pct(episode.entry_price, bar.low)
         bar_mae = _short_return_pct(episode.entry_price, bar.high)
         if bar_mfe > mfe:
@@ -1213,7 +1438,13 @@ def advance_pbu_episode(
         if bar_mae < mae:
             mae = bar_mae
         latest_price = bar.close
-        if not coverage_complete:
+        bar_coverage_complete = entry_coverage_complete if source == "entry_minute" else coverage_complete
+        if source == "expiry_minute" and (
+            not post_bars or post_bars[-1].opened_at != expiry_hour - HOUR
+        ):
+            # The last partial hour cannot bridge a missing complete hour.
+            continue
+        if not bar_coverage_complete:
             # Never certify a terminal barrier hit after an earlier unresolvable coverage gap.
             continue
 
@@ -1246,6 +1477,22 @@ def advance_pbu_episode(
         bar_ts = bar.closed_at.astimezone(UTC)
         hit_stop = bar.high >= episode.stop_price
         hit_target = bar.low <= episode.target_price
+        if source == "hourly" and trigger and previous_close is not None and episode.breakdown_observation is None:
+            if not bar.open.is_finite() or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high:
+                previous_close = None
+            elif (
+                not hit_stop and not hit_target
+                and bar_ts > trigger.frozen_at
+                and previous_close > trigger.price >= bar.close
+            ):
+                episode = replace(
+                    episode,
+                    breakdown_observation=PbuBreakdownObservation(
+                        bar_ts, max(ref_now, evidence_observed_at or ref_now), bar.close,
+                    ),
+                )
+            else:
+                previous_close = bar.close
         if hit_stop:
             ret = _short_return_pct(episode.entry_price, episode.stop_price)
             res_r = _realized_r(
@@ -1263,16 +1510,17 @@ def advance_pbu_episode(
                 peak_mfe_pct=mfe,
                 worst_mae_pct=min(mae, ret),
                 resolved_at=bar_ts,
+                resolved_price_as_of=bar_ts if source != "hourly" else None,
                 resolved_price=episode.stop_price,
                 resolved_return_pct=ret,
                 realized_r=res_r,
                 resolution_reason=(
-                    "stop_and_target_same_bar_conservative_stop"
-                    if hit_target
-                    else "short_stop_breached_bar"
+                    ("stop_and_target_same_minute_conservative_stop" if hit_target else "short_stop_breached_minute")
+                    if source != "hourly"
+                    else ("stop_and_target_same_bar_conservative_stop" if hit_target else "short_stop_breached_bar")
                 ),
-                coverage_complete=coverage_complete,
-                coverage_gap_reason=coverage_gap_reason,
+                coverage_complete=True,
+                coverage_gap_reason=None,
                 be_stop_armed=be_stop_armed,
                 be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
                 evaluation_count=episode.evaluation_count + 1,
@@ -1294,18 +1542,18 @@ def advance_pbu_episode(
                 peak_mfe_pct=max(mfe, ret),
                 worst_mae_pct=mae,
                 resolved_at=bar_ts,
+                resolved_price_as_of=bar_ts if source != "hourly" else None,
                 resolved_price=episode.target_price,
                 resolved_return_pct=ret,
                 realized_r=res_r,
-                resolution_reason="short_target_reached_bar",
-                coverage_complete=coverage_complete,
-                coverage_gap_reason=coverage_gap_reason,
+                resolution_reason="short_target_reached_minute" if source != "hourly" else "short_target_reached_bar",
+                coverage_complete=True,
+                coverage_gap_reason=None,
                 be_stop_armed=be_stop_armed,
                 be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
                 evaluation_count=episode.evaluation_count + 1,
             )
 
-    expires_utc = episode.expires_at.astimezone(UTC)
     quote_obs_utc = (
         quote.observed_at.astimezone(UTC)
         if quote is not None and quote.observed_at.tzinfo is not None
@@ -1346,7 +1594,7 @@ def advance_pbu_episode(
             mfe = q_ret
         if q_ret < mae:
             mae = q_ret
-        if ref_now < episode.expires_at and coverage_complete and bars_current_to_now:
+        if outcome_minutes is None and ref_now < episode.expires_at and coverage_complete and bars_current_to_now:
             # Lock quote-observed breakeven shadow exit immediately if already armed by a prior closed bar.
             if be_simulated_r is None and be_stop_armed and latest_price >= be_stop_px:
                 be_simulated_r = _realized_r(
@@ -1428,10 +1676,13 @@ def advance_pbu_episode(
                 max_future_seconds=0,
             )
         )
-        has_endpoint_evidence = has_fresh_bar_endpoint or (expiry_quote_ok and bars_current_to_now)
+        if outcome_minutes is not None and expires_utc > expiry_hour:
+            has_endpoint_evidence = expiry_sample is not None
+        else:
+            has_endpoint_evidence = has_fresh_bar_endpoint or (expiry_quote_ok and bars_current_to_now)
         if not coverage_complete or not has_endpoint_evidence or not bars_current_to_now:
             fail_reason = (
-                coverage_gap_reason
+                coverage_gap_reason or expiry_minute_failure
                 or (
                     "missing_expiry_market_evidence"
                     if not has_endpoint_evidence
@@ -1457,11 +1708,12 @@ def advance_pbu_episode(
                 be_simulated_r=None,
                 evaluation_count=episode.evaluation_count + 1,
             )
-        exit_px = (
-            post_bars[-1].close
-            if has_fresh_bar_endpoint
-            else (quote.last if expiry_quote_ok and quote else latest_price)
-        )
+        if expiry_sample is not None:
+            exit_px = expiry_sample.close
+        elif has_fresh_bar_endpoint:
+            exit_px = post_bars[-1].close
+        else:
+            exit_px = quote.last if expiry_quote_ok and quote else latest_price
         ret = _short_return_pct(episode.entry_price, exit_px)
         res_r = _realized_r(
             entry=episode.entry_price,
@@ -1485,10 +1737,13 @@ def advance_pbu_episode(
             peak_mfe_pct=max(mfe, ret),
             worst_mae_pct=min(mae, ret),
             resolved_at=episode.expires_at,
+            resolved_price_as_of=expiry_sample.closed_at if expiry_sample is not None else None,
             resolved_price=exit_px,
             resolved_return_pct=ret,
             realized_r=res_r,
-            resolution_reason="horizon_24h_time_exit",
+            resolution_reason=(
+                "horizon_24h_sampled_minute_close" if expiry_sample is not None else "horizon_24h_time_exit"
+            ),
             coverage_complete=True,
             coverage_gap_reason=None,
             be_stop_armed=be_stop_armed,

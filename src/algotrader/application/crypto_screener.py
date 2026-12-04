@@ -1181,11 +1181,16 @@ class CryptoOpportunityScreener:
         macro_context: MacroSentimentContext,
         derivatives: DerivativesSnapshot | None,
         decision_at: datetime,
+        short_only: bool = False,
+        is_discovery_tier: bool = False,
+        coi_score: float | None = None,
     ) -> list[CryptoOpportunity]:
         """Run the instrument evaluator on a fresh instance with preloaded market inputs."""
         self._decision_at = decision_at
         self._recovery_decision_at[instrument.id.symbol] = decision_at
         btc_ret, cascade = _btc_cascade_context(btc_candles)
+        if short_only and coi_score is not None:
+            self._effective_coi = Decimal(str(coi_score))
 
         async def evaluate(mode: ScreenerMode, direction: Direction | None = None) -> list[CryptoOpportunity]:
             return await self._evaluate_single(
@@ -1201,9 +1206,13 @@ class CryptoOpportunityScreener:
                 btc_ret_1h=btc_ret,
                 preloaded_candles=candles,
                 explicit_derivatives=derivatives,
+                is_discovery_tier=is_discovery_tier,
             )
 
-        setups = await evaluate(ScreenerMode.ALL)
+        setups = await (
+            evaluate(ScreenerMode.DISTRIBUTION, Direction.SHORT) if short_only
+            else evaluate(ScreenerMode.ALL)
+        )
         if self._settings.bearish_continuation_enabled and not setups:
             # There is no previously admitted Stage 1 short to refresh for an
             # inspection. The supplied book and bars have already been checked.

@@ -5,10 +5,9 @@ import { policyLabel } from "./lib/policyLabel";
 
 import { useEffect, useState, useMemo, useCallback, useRef, Suspense } from "react";
 import dynamic from "next/dynamic";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import type {
   Opportunity,
-  SidebarShadowShort,
   SidebarWatchlistEpisode,
   UniverseToken,
 } from "./components/CandidateSidebar";
@@ -18,6 +17,8 @@ import baselineCandles from "@/public/baseline_candles.json";
 import { useLocalStorage } from "./hooks/useLocalStorage";
 import OperatorAuthModal from "./components/OperatorAuthModal";
 import SymbolInsightsPanel from "./components/SymbolInsightsPanel";
+import PbuEpisodePanel from "./components/PbuEpisodePanel";
+import { pbuEpisodeHref, type PbuEpisodeView, type PbuShadowEpisode, type PbuWatchlistStage } from "./lib/pbuEpisode";
 import { operatorRequestHeaders } from "./lib/operatorClient";
 import { isWithheldStatus, screenerPublication } from "./lib/screenerPublication";
 import { getSupabaseClient, type UserWatchlistRow } from "./lib/supabaseClient";
@@ -286,7 +287,7 @@ interface ChartApiResponse {
 }
 
 interface InspectedSymbolView {
-  record_kind: "watchlist_view" | "chart_inspection";
+  record_kind: "watchlist_view" | "chart_inspection" | "pbu_shadow_episode";
   symbol: string;
   candles: Candle[];
   current_price?: string | null;
@@ -297,20 +298,67 @@ interface InspectedSymbolView {
 
 function RadarPageContent() {
   const accountScope = useRef(new AccountScope());
+  const router = useRouter();
   const searchParams = useSearchParams();
   const symbolParam = searchParams ? searchParams.get("symbol") : null;
+  const pbuEpisodeId = searchParams?.get("pbuEpisode") || null;
+  const openShorts = searchParams?.get("shorts") === "1";
 
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [autoWatchlist, setAutoWatchlist] = useState<SidebarWatchlistEpisode[]>([]);
-  const [shadowShorts, setShadowShorts] = useState<SidebarShadowShort[]>([]);
+  const [pbuWatchlistStages, setPbuWatchlistStages] = useState<PbuWatchlistStage[]>([]);
+  const [shadowShorts, setShadowShorts] = useState<PbuShadowEpisode[]>([]);
+  const [shadowHistory, setShadowHistory] = useState<PbuShadowEpisode[]>([]);
+  const [pbuDetail, setPbuDetail] = useState<{ id: string; view?: PbuEpisodeView; error?: string }>();
   const [universeTokens, setUniverseTokens] = useState<UniverseToken[]>([]);
   const [activeOpportunity, setActiveOpportunity] =
     useState<Opportunity | null>(null);
   const [storedInspectedView, setInspectedView] = useState<InspectedSymbolView | null>(null);
   const [accountTicket, setAccountTicket] = useState<AccountTicket>({ userId: null, epoch: 0 });
   const privateTicket = storedInspectedView?.watchlist_view?.account_ticket;
-  const inspectedView = privateTicket && (privateTicket.userId !== accountTicket.userId
+  const regularInspection = privateTicket && (privateTicket.userId !== accountTicket.userId
     || privateTicket.epoch !== accountTicket.epoch) ? null : storedInspectedView;
+  const selectedPbu = pbuDetail?.id === pbuEpisodeId ? pbuDetail : undefined;
+  const pbuView = useMemo(() => {
+    const view = selectedPbu?.view;
+    if (!view) return null;
+    const refreshed = [...shadowShorts, ...shadowHistory].find((ep) => ep.episode_id === pbuEpisodeId);
+    return refreshed && refreshed.updated_at >= view.episode.updated_at
+      ? { ...view, episode: refreshed }
+      : view;
+  }, [selectedPbu, shadowShorts, shadowHistory, pbuEpisodeId]);
+  const inspectedView = useMemo<InspectedSymbolView | null>(() => {
+    if (!pbuEpisodeId) return regularInspection;
+    return pbuView && { record_kind: "pbu_shadow_episode", symbol: pbuView.episode.symbol, candles: [] };
+  }, [pbuEpisodeId, pbuView, regularInspection]);
+
+  useEffect(() => {
+    if (!pbuEpisodeId) return;
+    const controller = new AbortController();
+    async function loadEpisode(id: string) {
+      try {
+        const response = await fetch(`/api/screener/pbu-watch?episode_id=${encodeURIComponent(id)}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 404 || response.status === 422) {
+          if (!controller.signal.aborted) setPbuDetail({ id, error: "PBU episode not found." });
+          return;
+        }
+        if (!response.ok) throw new Error("PBU episode request failed");
+        const view = (await response.json()) as PbuEpisodeView;
+        if (view.record_kind !== "pbu_shadow_episode" || view.episode?.episode_id !== id
+            || view.episode.direction !== "short" || view.episode.shadow_only !== true) {
+          throw new Error("Unexpected PBU episode response");
+        }
+        if (!controller.signal.aborted) setPbuDetail({ id, view });
+      } catch {
+        if (!controller.signal.aborted) setPbuDetail({ id, error: "PBU episode is temporarily unavailable." });
+      }
+    }
+    void loadEpisode(pbuEpisodeId);
+    return () => controller.abort();
+  }, [pbuEpisodeId]);
   useEffect(() => {
     const supabase = getSupabaseClient();
     let alive = true;
@@ -1087,7 +1135,7 @@ function RadarPageContent() {
   // When 0 live 5/5 Radar candidates exist, keep the Pre-Breakout Radar page alive
   // using staged Pre-Breakout Watchlist coils instead of dead-ending on an empty screen.
   useEffect(() => {
-    if (loading || isScanning || isWithheldStatus(dataStatus) || symbolParam || inspectedView) {
+    if (loading || isScanning || isWithheldStatus(dataStatus) || symbolParam || pbuEpisodeId || inspectedView) {
       return;
     }
     if (opportunities.length > 0 || autoWatchlist.length === 0) {
@@ -1109,6 +1157,7 @@ function RadarPageContent() {
     isScanning,
     dataStatus,
     symbolParam,
+    pbuEpisodeId,
     inspectedView,
     opportunities.length,
     autoWatchlist,
@@ -1141,9 +1190,23 @@ function RadarPageContent() {
       try {
         const res = await fetch("/api/screener/pbu-watch", { cache: "no-store" }).catch(() => null);
         if (!res || !res.ok) return;
-        const payload = (await res.json()) as { active?: SidebarShadowShort[] };
+        const payload = (await res.json()) as {
+          enabled?: boolean; active?: PbuShadowEpisode[]; resolved?: PbuShadowEpisode[];
+          watchlist_stages?: PbuWatchlistStage[];
+        };
+        setPbuWatchlistStages(payload.enabled === true && Array.isArray(payload.watchlist_stages)
+          ? payload.watchlist_stages.filter((row) => /^[A-Z0-9]{2,24}$/.test(row.symbol)
+            && (row.stage === "early_watch" || row.stage === "exhaustion_staging")
+            && Date.parse(row.observed_at) <= Date.now() && Date.parse(row.expires_at) > Date.now()) : []);
         if (Array.isArray(payload.active)) {
-          setShadowShorts(payload.active);
+          setShadowShorts(payload.enabled === true ? payload.active.filter(
+            (ep) => ep.shadow_only === true && ep.direction === "short" && ep.state === "watching",
+          ) : []);
+        }
+        if (Array.isArray(payload.resolved)) {
+          setShadowHistory(payload.resolved.filter(
+            (ep) => ep.shadow_only === true && ep.direction === "short" && ep.state !== "watching",
+          ));
         }
       } catch {}
     };
@@ -1635,9 +1698,17 @@ function RadarPageContent() {
     adaptedLevelsMap,
   ]);
 
+  const matchingRadarShort = !isWithheldStatus(dataStatus) && pbuView
+    ? opportunities.find((opp) => opp.direction === "short" && opp.symbol === pbuView.episode.symbol)
+    : undefined;
+  const relatedPbuEpisode = activeOpportunity?.direction === "short"
+    ? shadowShorts.find((ep) => ep.symbol === activeOpportunity.symbol)
+    : undefined;
   const hasWatchlistFallback = !isWithheldStatus(dataStatus) && autoWatchlist.length > 0 && !symbolParam;
 
-  if (!activeOpportunity && !inspectedView && !hasWatchlistFallback && universeTokens.length === 0) {
+  if (!activeOpportunity && !inspectedView && !hasWatchlistFallback && !pbuEpisodeId
+      && shadowShorts.length === 0 && pbuWatchlistStages.length === 0
+      && shadowHistory.length === 0 && universeTokens.length === 0) {
     if ((loading || isScanning) && !isWithheldStatus(dataStatus)) {
       return (
         <div
@@ -1871,7 +1942,13 @@ function RadarPageContent() {
           />
 
           {/* Active Symbol, Live Price & OHLCV in Header */}
-          {headerMetrics && (
+          {pbuView && (
+            <div className="portal-header-desktop-metrics" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <strong>{pbuView.episode.symbol}</strong>
+              <span style={{ color: "#c4b5fd", fontSize: 11 }}>PBU SCOUT</span>
+            </div>
+          )}
+          {!pbuEpisodeId && headerMetrics && (
             <div
               className="portal-header-desktop-metrics"
               style={{ display: "flex", alignItems: "center", gap: "10px" }}
@@ -1993,7 +2070,7 @@ function RadarPageContent() {
 
         {/* Right: Key Microstructure Metrics Bar */}
         <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-          {headerMetrics && (
+          {!pbuEpisodeId && headerMetrics && (
             <div
               className="portal-header-desktop-metrics"
               style={{
@@ -2130,11 +2207,24 @@ function RadarPageContent() {
               opportunities={opportunities}
               watchlistEpisodes={autoWatchlist}
               shadowShorts={shadowShorts}
+              pbuWatchlistStages={pbuWatchlistStages}
+              shadowHistory={shadowHistory}
+              selectedPbuId={pbuEpisodeId}
+              openShorts={openShorts}
               universeTokens={universeTokens}
-              activeSymbol={inspectedView ? inspectedView.symbol : activeOpportunity ? activeOpportunity.symbol : ""}
-              onSelect={handleSelectOpportunity}
-              onSelectWatchlist={handleSelectWatchlistEpisode}
-              onInspectSymbol={handleInspectUniverseSymbol}
+              activeSymbol={pbuEpisodeId ? "" : inspectedView?.symbol ?? activeOpportunity?.symbol ?? ""}
+              onSelect={(opp) => {
+                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                handleSelectOpportunity(opp);
+              }}
+              onSelectWatchlist={(episode) => {
+                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                handleSelectWatchlistEpisode(episode);
+              }}
+              onInspectSymbol={(symbol) => {
+                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                void handleInspectUniverseSymbol(symbol);
+              }}
               livePrices={livePrices}
               priceChanges24h={priceChanges24h}
             />
@@ -2142,7 +2232,12 @@ function RadarPageContent() {
         </div>
 
         {/* Column 2: TradingView Chart Canvas */}
-        {(inspectedView || activeOpportunity) && (
+        {pbuEpisodeId && !pbuView && (
+          <p role={selectedPbu?.error ? "alert" : "status"} style={{ flex: 1, padding: 24 }}>
+            {selectedPbu?.error ?? "Loading PBU episode…"}
+          </p>
+        )}
+        {(inspectedView || (!pbuEpisodeId && activeOpportunity)) && (
           <section
             className="portal-chart-column"
             style={{
@@ -2159,18 +2254,21 @@ function RadarPageContent() {
           >
             {inspectedView ? (
               <TradingChart
-                key={`inspect-${inspectedView.symbol}`}
+                key={pbuView ? pbuView.episode.episode_id : `inspect-${inspectedView.symbol}`}
                 symbol={inspectedView.symbol}
-                direction="long"
+                direction={pbuView ? "short" : "long"}
+                shadowBracket={Boolean(pbuView)}
+                isTriggered={Boolean(pbuView?.episode.breakdown_observation)}
+                triggerBasis={pbuView?.episode.breakdown_observation ? "breakout" : undefined}
                 preservePublishedLevels={true}
                 inspectCandles
-                tickSize={Number(inspectedView.tick_size) || undefined}
+                tickSize={Number(pbuView?.episode.breakdown_trigger?.price_tick ?? inspectedView.tick_size) || undefined}
                 candles={inspectedView.candles}
-                entryPrice={Number(inspectedView.watchlist_view?.support_price || 0)}
-                breakoutTrigger={Number(inspectedView.watchlist_view?.trigger_price || 0)}
-                stopPrice={Number(inspectedView.watchlist_view?.invalidation_price || 0)}
+                entryPrice={pbuView?.episode.entry_price ?? Number(inspectedView.watchlist_view?.support_price || 0)}
+                breakoutTrigger={Number(pbuView?.episode.breakdown_trigger?.price ?? inspectedView.watchlist_view?.trigger_price ?? 0)}
+                stopPrice={pbuView?.episode.stop_price ?? Number(inspectedView.watchlist_view?.invalidation_price || 0)}
                 targets={
-                  inspectedView.watchlist_view
+                  pbuView ? [pbuView.episode.target_price] : inspectedView.watchlist_view
                     ? [
                         Number(inspectedView.watchlist_view.target_1 || 0),
                         Number(inspectedView.watchlist_view.target_2 || 0),
@@ -2183,7 +2281,7 @@ function RadarPageContent() {
                 onToggleRightPanel={handleToggleRightPanel}
                 showLevels={showLevels}
                 onToggleLevels={handleToggleLevels}
-                showTargets={inspectedView.record_kind === "watchlist_view" ? showTargets : false}
+                showTargets={inspectedView.record_kind !== "chart_inspection" && showTargets}
                 onToggleTargets={handleToggleTargets}
                 showVolume={showVolume}
                 onToggleVolume={handleToggleVolume}
@@ -2232,7 +2330,7 @@ function RadarPageContent() {
         )}
 
         {/* Column 3: Collapsible Institutional Verification Panel (or Non-Qualified Inspection Card) */}
-        {(inspectedView || activeOpportunity) && (
+        {(inspectedView || (!pbuEpisodeId && activeOpportunity)) && (
           <div
             className="portal-verification-column"
             style={{
@@ -2247,7 +2345,14 @@ function RadarPageContent() {
             }}
           >
             <div style={{ width: "360px", height: "100%" }}>
-              {inspectedView ? (
+              {pbuView ? (
+                <PbuEpisodePanel
+                  view={pbuView}
+                  radarShortHref={matchingRadarShort
+                    ? `/?shorts=1&symbol=${encodeURIComponent(matchingRadarShort.symbol)}`
+                    : undefined}
+                />
+              ) : inspectedView ? (
                 <aside
                   style={{
                     width: "360px",
@@ -2339,6 +2444,7 @@ function RadarPageContent() {
                     adaptedLevels={adaptedLevelsMap[activeOpportunity.symbol]}
                     livePrice={livePrices[activeOpportunity.symbol]}
                     radarQuote={radarQuotes[activeOpportunity.symbol]}
+                    pbuEpisodeHref={relatedPbuEpisode ? pbuEpisodeHref(relatedPbuEpisode.episode_id) : undefined}
                   />
                 )
               )}

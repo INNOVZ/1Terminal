@@ -64,14 +64,18 @@ async def test_live_screener_returns_empty_while_scanning() -> None:
 
 
 @pytest.mark.asyncio
-async def test_do_crypto_screen_returns_empty_when_no_candidates_pass() -> None:
+async def test_do_crypto_screen_returns_empty_when_no_candidates_pass(tmp_path) -> None:
     """Verifies that if 0 setups qualify, _do_crypto_screen does NOT fall back to disk cache."""
+    from algotrader.config import Settings
+
     mock_runtime = AsyncMock()
     mock_runtime.run_crypto_scan.return_value = ScreeningRun([], {"selected": 12, "evaluated": 10, "failed": 2}, ScanReceipt("fixture", "saved"))
+    isolated_settings = Settings(_env_file=None, state_db_path=tmp_path / "state.sqlite3")  # type: ignore[call-arg]
+    mock_runtime.settings = isolated_settings
 
     with (
         patch("algotrader.api.portal.get_portal_runtime", return_value=mock_runtime),
-        patch("algotrader.api.portal.load_settings"),
+        patch("algotrader.api.portal.load_settings", return_value=isolated_settings),
         patch("algotrader.api.portal.atomic_write_json"),
     ):
         result = await portal_module._do_crypto_screen()
@@ -80,6 +84,39 @@ async def test_do_crypto_screen_returns_empty_when_no_candidates_pass() -> None:
         assert result["scan_archive"]["status"] == "saved"
         assert result["total_scanned"] == 10
         assert result["order_execution_enabled"] is False
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+async def test_pbu_capture_is_opt_in_and_failure_keeps_radar_current(capture_enabled):
+    from datetime import UTC, datetime
+
+    from algotrader.config import Settings
+
+    mock_runtime = AsyncMock()
+    mock_runtime.settings = Settings.model_construct(
+        pbu_handoff_capture_enabled=capture_enabled,
+        post_blowoff_unwind_watch_enabled=True,
+    )
+    at = datetime.now(UTC)
+    mock_runtime.run_crypto_scan.return_value = ScreeningRun(
+        [], {"selected": 12, "evaluated": 10}, ScanReceipt("fixture", "saved"),
+        capture_started_at=at, capture_completed_at=at,
+    )
+    with (
+        patch.object(portal_module, "get_portal_runtime", return_value=mock_runtime),
+        patch.object(portal_module, "_get_pbu_watch_service"),
+        patch.object(portal_module, "_get_auto_watchlist_service"),
+        patch.object(portal_module, "reconcile_radar_cohort", return_value=[]),
+        patch.object(portal_module, "atomic_write_json"),
+        patch.object(portal_module.LocalScanArchive, "prune_scans"),
+        patch("algotrader.application.pbu_handoff_capture.record_pbu_handoff_frame",
+              side_effect=OSError("fixture disk failure")) as capture,
+    ):
+        result = await portal_module._do_crypto_screen()
+    assert capture.call_count == int(capture_enabled)
+    assert result["data_status"] == "current"
+    assert result["opportunities"] == []
+    assert result["order_execution_enabled"] is False
 
 
 @pytest.mark.parametrize("verified", [False, True])

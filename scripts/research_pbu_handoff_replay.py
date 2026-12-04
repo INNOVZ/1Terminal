@@ -1,0 +1,344 @@
+"""Run the bounded PBU handoff on frozen evidence and write a local report.
+
+Pass a checksummed scan archive, optionally with a Phase 2 episode bundle.
+New archives can carry their own PBU episodes and Radar context. The optional
+external Radar context file has a frames object keyed by scan ID.
+Each frame supplies complete, decision_at (the scan's completion timestamp),
+active (base_asset and direction per card), and blocked_short_symbols (the
+watchlist veto snapshot). Use captured context to establish incremental Radar
+eligibility and lead to a later observed baseline short.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from algotrader.adapters.external.models import MacroSentimentContext
+from algotrader.application.pbu_handoff_capture import FRAME_SCHEMA
+from algotrader.application.pbu_short_handoff import (
+    MAX_CHECKS_PER_FRAME,
+    MAX_SIGNAL_AGE,
+    POLICY,
+    HandoffInputs,
+    PbuHandoffSignal,
+    RadarFrame,
+    evaluate_pbu_short_handoff,
+    utc,
+)
+from algotrader.application.scan_recording import screening_identity
+from algotrader.config import Settings
+from algotrader.domain.crypto_screener_models import ScreenerMode
+from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Quote
+from algotrader.domain.scan_observations import ScanRecord
+from algotrader.domain.screener_policy import COI_OVEREXTENDED_THRESHOLD, COI_OVERSOLD_THRESHOLD
+from algotrader.infrastructure.scan_archive import LocalScanArchive
+from scripts.replay_contract import digest
+from scripts.research_verified_replay import offline, read_json
+
+# Load only settings that the scan recorder emits and the short engine consumes.
+SETTING_KEYS = {
+    "excluded_base_assets", "support_resistance_lookback_bars", "stage2_capacity_rollover_enabled",
+    "bearish_continuation_enabled", "early_recovery_enabled", "kinetic_ignition_v33_enabled",
+    "kinetic_local_base_enabled", "coil_trigger_15m_enabled", "coil_trigger_15m_futures_hold_enabled",
+    "coil_trigger_15m_shelf_stop_enabled", "coil_trigger_15m_recovery_graduation_enabled",
+    "emerging_monitoring_enabled", "family_activation_enabled",
+}
+
+
+def read_signals(bundle: dict[str, Any]) -> list[PbuHandoffSignal]:
+    # Rolling windows can share the same episode. UUIDs differ between independent reruns.
+    unique: dict[tuple[str, datetime], PbuHandoffSignal] = {}
+    for window in bundle.values():
+        for episode in window.get("episodes", ()):
+            signal = PbuHandoffSignal.from_episode(episode)
+            if signal is None:
+                continue
+            key = signal.symbol, signal.enrolled_at
+            existing = unique.get(key)
+            if existing and replace(existing, episode_id=signal.episode_id) != signal:
+                raise ValueError("conflicting evidence for the same PBU episode")
+            if existing is None:
+                unique[key] = signal
+    return sorted(unique.values(), key=lambda e: (e.observed_at, e.symbol, e.enrolled_at))
+
+
+def archived_inputs(
+    record: ScanRecord, signal: PbuHandoffSignal,
+) -> tuple[HandoffInputs | None, tuple[str, ...]]:
+    instrument = next((inst for inst in record.cohort if inst.id.symbol == signal.symbol), None)
+    if instrument is None:
+        return None, ("contract_absent_from_scan_cohort",)
+
+    quote = None
+    macro = None
+    derivatives = None
+    histories: dict[tuple[str, str], tuple[Candle, ...]] = {}
+    for call in record.inputs:
+        if call.error is not None:
+            continue
+        if call.method == "quotes":
+            quote = next(
+                (q for q in call.result if isinstance(q, Quote) and q.instrument_id == instrument.id),
+                quote,
+            )
+        elif call.method == "macro" and isinstance(call.result, MacroSentimentContext):
+            macro = call.result
+        else:
+            inst = call.arguments.get("instrument")
+            if inst is None:
+                continue
+            if call.method == "derivatives_snapshot" and inst.id == instrument.id:
+                if isinstance(call.result, DerivativesSnapshot):
+                    derivatives = call.result
+            elif call.method == "candles" and inst.id.symbol in {signal.symbol, "BTCUSDT"}:
+                histories[(inst.id.symbol, call.arguments["interval"])] = tuple(call.result)
+
+    allocation = next(
+        (item for item in record.decisions if item.get("symbol") == signal.symbol
+         and item.get("stage") == "selection_evidence"),
+        {},
+    )
+    market_inputs = {
+        "quote_missing": quote,
+        "derivatives_missing": derivatives,
+        "macro_missing": macro,
+        "symbol_1h_history_missing": histories.get((signal.symbol, "1h")),
+        "symbol_4h_history_missing": histories.get((signal.symbol, "4h")),
+        "symbol_1w_history_missing": histories.get((signal.symbol, "1w")),
+        "btc_1h_history_missing": histories.get(("BTCUSDT", "1h")),
+    }
+    missing = tuple(reason for reason, evidence in market_inputs.items() if not evidence)
+    if allocation.get("selected") is False:
+        missing += ("contract_not_selected_at_stage0",)
+    elif allocation.get("selected") is not True:
+        missing += ("stage0_allocation_missing",)
+    if missing or quote is None or derivatives is None or macro is None:
+        return None, missing
+    return HandoffInputs(
+        instrument=instrument,
+        quote=quote,
+        derivatives=derivatives,
+        candles=(
+            histories.get((signal.symbol, "1h"), ()),
+            histories.get((signal.symbol, "4h"), ()),
+            histories.get((signal.symbol, "1w"), ()),
+        ),
+        btc_candles=histories.get(("BTCUSDT", "1h"), ()),
+        macro=macro,
+        is_discovery_tier=not (allocation.get("selected") is True and allocation.get("core") is True),
+        coi_score=record.request.get("coi_score"),
+    ), ()
+
+
+def radar_context(raw: dict[str, Any], at: datetime, coi: float | None, top_n: int) -> RadarFrame:
+    if raw.get("complete") is not True or utc(raw["decision_at"]) != at:
+        raise ValueError("Radar baseline and watchlist veto snapshot must be complete and matched")
+    if len({card["base_asset"] for card in raw["active"]}) != len(raw["active"]):
+        raise ValueError("Radar baseline contains conflicting bases")
+    active = {card["base_asset"]: Direction(card["direction"]) for card in raw["active"]}
+    ceiling = 8 if coi is not None and coi >= COI_OVEREXTENDED_THRESHOLD else (
+        3 if coi is not None and coi <= COI_OVERSOLD_THRESHOLD else 6
+    )
+    short_count = sum(value is Direction.SHORT for value in active.values())
+    return RadarFrame(
+        active, frozenset(raw["blocked_short_symbols"]),
+        max(0, min(top_n - len(active), ceiling - short_count)),
+    )
+
+
+async def replay(
+    bundle: dict[str, Any],
+    archive: LocalScanArchive,
+    radar_frames: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    captures: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    matching_windows = Counter()
+    usable_windows = Counter()
+    attempts = Counter()
+    decided = set()
+    input_gaps: Counter[str] = Counter()
+    archived_scans = []
+    # Scan IDs are random. Use the time metadata from the loaded records to order the event stream.
+    for scan_id in archive.scan_ids():
+        record = archive.read_scan(scan_id)
+        status = record.status
+        if status == "complete" and (
+            record.request.get("mode") != ScreenerMode.ALL
+            or record.request.get("target_direction") is not None
+            or record.request.get("derivatives_enabled") is not True
+        ):
+            status = "incompatible_scan_scope"
+        if status == "complete":
+            frame = archive.read_pbu_handoff_frame(scan_id)
+            if frame is not None:
+                if (
+                    frame.get("schema") != FRAME_SCHEMA
+                    or utc(frame["started_at"]) != record.started_at
+                    or utc(frame["decision_at"]) != record.completed_at
+                    or utc(frame["baseline_observed_at"]) < record.completed_at
+                ):
+                    raise ValueError("PBU handoff frame does not match its scan")
+                captures[scan_id] = frame
+        archived_scans.append((record.started_at, scan_id, status, record.completed_at))
+        del record
+    if radar_frames.keys() & captures.keys():
+        raise ValueError("external Radar context overlaps archived PBU handoff context")
+    radar_frames = radar_frames | captures
+    signals = read_signals(bundle | {f"capture:{key}": frame for key, frame in captures.items()})
+    pending = {signal.episode_id: signal for signal in signals}
+    complete_frames = {scan_id: completed for _, scan_id, status, completed in archived_scans if status == "complete"}
+    for scan_id, frame in radar_frames.items():
+        if scan_id not in complete_frames or utc(frame["decision_at"]) != complete_frames[scan_id]:
+            raise ValueError("Radar context does not match a complete scan")
+    for started, scan_id, status, completed in sorted(archived_scans):
+        due = [
+            signal for signal in pending.values()
+            if signal.observed_at <= started <= completed <= signal.observed_at + MAX_SIGNAL_AGE
+            and completed < signal.expires_at
+        ]
+        if not due:
+            continue
+        for signal in due:
+            matching_windows[signal.episode_id] += 1
+        if status != "complete":
+            continue
+        record = archive.read_scan(scan_id)
+        config = {key: value for key, value in record.identity["configuration"].items() if key in SETTING_KEYS}
+        settings = Settings.model_construct(**config)
+        frame = radar_frames.get(scan_id)
+        context = (
+            radar_context(frame, completed, record.request.get("coi_score"), min(16, record.request.get("top_n") or 16))
+            if frame and frame.get("complete") is True else None
+        )
+        if context is None:
+            continue
+        for signal in due:
+            usable_windows[signal.episode_id] += 1
+        for signal in due[:MAX_CHECKS_PER_FRAME]:
+            attempts[signal.episode_id] += 1
+            known_issue = frame.get("unavailable_episodes", {}).get(signal.episode_id) if frame else None
+            if known_issue:
+                decision = {
+                    "status": "withheld" if known_issue == "pbu_episode_resolved_before_handoff" else "unavailable",
+                    "reasons": [known_issue], "episode_id": signal.episode_id,
+                    "symbol": signal.symbol, "decision_at": completed.isoformat(),
+                }
+            else:
+                inputs, missing = archived_inputs(record, signal)
+                input_gaps.update(missing)
+                decision = await evaluate_pbu_short_handoff(
+                    signal, decision_at=completed, inputs=inputs, settings=settings,
+                    feature_contract=record.request.get("feature_contract", "legacy"), radar=context,
+                )
+                if missing:
+                    decision["archived_input_gaps"] = list(missing)
+            decision["scan_id"] = scan_id
+            decision["recorded_scan_policy"] = record.identity.get("policy")
+            decision["in_baseline_engine_scan"] = any(
+                item.get("base_asset") == signal.base_asset and item.get("direction") == "short"
+                for item in record.opportunities
+            )
+            rows.append(decision)
+            if decision["status"] != "unavailable":
+                decided.add(signal.episode_id)
+                pending.pop(signal.episode_id)
+            if decision["status"] == "would_publish" and context is not None:
+                context = replace(
+                    context,
+                    active_directions={**context.active_directions, signal.base_asset: Direction.SHORT},
+                    available_short_slots=context.available_short_slots - 1,
+                )
+        del record
+
+    coverage = Counter()
+    for signal in signals:
+        eid = signal.episode_id
+        if attempts[eid]:
+            coverage["attempted_episodes"] += 1
+        elif usable_windows[eid]:
+            coverage["capacity_deferred_episodes"] += 1
+        elif matching_windows[eid]:
+            coverage["only_incomplete_failed_or_incompatible_frames"] += 1
+        else:
+            coverage["no_time_matched_frame"] += 1
+
+    later_radar = sorted(
+        (
+            (utc(frame.get("baseline_observed_at", frame["decision_at"])), frame)
+            for frame in radar_frames.values() if frame.get("complete") is True
+        ),
+        key=lambda item: item[0],
+    )
+    # A later observed Radar card gives an upper bound on lead versus the first actual publication.
+    by_id = {signal.episode_id: signal for signal in signals}
+    for row in rows:
+        if row["status"] != "would_publish":
+            continue
+        at = utc(row["decision_at"])
+        signal = by_id[row["episode_id"]]
+        later_at = next(
+            (when for when, frame in later_radar if when > at and any(
+                card["base_asset"] == signal.base_asset and card["direction"] == "short"
+                for card in frame["active"]
+            )),
+            None,
+        )
+        row["minutes_to_first_later_observed_radar_short"] = (
+            (later_at - at).total_seconds() / 60 if later_at else None
+        )
+
+    return {
+        "schema": POLICY,
+        "performance_claims_permitted": False,
+        "signal_bundle_sha256": digest(bundle),
+        "engine_identity": {key: value for key, value in screening_identity().items() if key != "source_files"},
+        "archive_scan_statuses": dict(Counter(status for _, _, status, _ in archived_scans)),
+        "unique_confirmed_pbu_signals": len(signals),
+        "capacity_per_frame": MAX_CHECKS_PER_FRAME,
+        "max_signal_age_minutes": MAX_SIGNAL_AGE.total_seconds() / 60,
+        "coverage": dict(coverage),
+        "handoff_statuses": dict(Counter(row["status"] for row in rows)),
+        "radar_frames_supplied": len(radar_frames),
+        "captured_frames": len(captures),
+        "complete_radar_frames": sum(frame.get("complete") is True for frame in radar_frames.values()),
+        "unique_signals_with_decision": len(decided),
+        "unique_attempted_signals_without_decision": len(attempts.keys() - decided),
+        "archived_input_gap_attempt_counts": dict(sorted(input_gaps.items())),
+        "capture_overflow_records": sum(frame["capture_overflow"] for frame in captures.values()),
+        "captures_with_truncated_episode_history": sum(
+            frame.get("ledger_limit_hit") is True for frame in captures.values()
+        ),
+        "rows": rows,
+    }
+
+
+async def offline_replay(args: argparse.Namespace, bundle: dict[str, Any], radar_frames: dict[str, Any]) -> dict[str, Any]:
+    with offline():
+        return await replay(bundle, LocalScanArchive(args.archive), radar_frames)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--episodes", type=Path, help="Optional frozen Phase 2 replay bundle")
+    parser.add_argument("--archive", type=Path, required=True, help="LocalScanArchive root")
+    parser.add_argument("--radar-context", type=Path, help="Optional matched Radar and watchlist-veto baselines")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    bundle = read_json(args.episodes) if args.episodes else {}
+    radar_frames = read_json(args.radar_context)["frames"] if args.radar_context else {}
+    result = asyncio.run(offline_replay(args, bundle, radar_frames))
+    with args.output.open("x") as handle:
+        json.dump(result, handle, indent=2, allow_nan=False)
+        handle.write("\n")
+    print(json.dumps({key: value for key, value in result.items() if key not in {"rows", "engine_identity"}}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

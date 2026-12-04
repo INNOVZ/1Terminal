@@ -1,5 +1,6 @@
 "use client";
 
+import { pbuEpisodeHref, pbuWatchlistStatusLabel, type PbuShadowEpisode, type PbuWatchlistStage } from "../lib/pbuEpisode";
 import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
 
 import Link from "next/link";
@@ -476,7 +477,7 @@ const CandidateCard = memo(function CandidateCard({
             whiteSpace: "nowrap",
           }}
         >
-          {opp.setup_label}
+          {isShort && (opp.setup_label === "BREAKDOWN_RETEST_SHORT" ? "C1–C5 · " : "S1–S5 · ")}{opp.setup_label}
         </div>
         <div style={{ display: "flex", alignItems: "baseline", gap: "5px", flexShrink: 0 }}>
           <span
@@ -693,28 +694,17 @@ export interface UniverseToken {
   tick_size: string;
 }
 
-export interface SidebarShadowShort {
-  episode_id: string;
-  symbol: string;
-  base_asset: string;
-  track: string;
-  conviction_tier: string;
-  entry_price: number;
-  stop_price: number;
-  target_price: number;
-  latest_price: number;
-  current_return_pct: number;
-  peak_mfe_pct: number;
-  worst_mae_pct: number;
-  prior_staging_cycles: number;
-  enrolled_at: string;
-  expires_at: string;
-}
+type SidebarFilter = "ALL" | "LONGS" | "SHORTS" | "WATCHLIST";
+const shortLanes = ["Active", "Radar", "Watchlist", "History"] as const;
 
 export interface CandidateSidebarProps {
   opportunities: Opportunity[];
   watchlistEpisodes?: SidebarWatchlistEpisode[];
-  shadowShorts?: SidebarShadowShort[];
+  shadowShorts?: PbuShadowEpisode[];
+  pbuWatchlistStages?: PbuWatchlistStage[];
+  shadowHistory?: PbuShadowEpisode[];
+  selectedPbuId?: string | null;
+  openShorts?: boolean;
   universeTokens?: UniverseToken[];
   activeSymbol: string;
   onSelect: (opp: Opportunity) => void;
@@ -728,6 +718,10 @@ function CandidateSidebar({
   opportunities,
   watchlistEpisodes = [],
   shadowShorts = [],
+  pbuWatchlistStages = [],
+  shadowHistory = [],
+  selectedPbuId,
+  openShorts,
   universeTokens = [],
   activeSymbol,
   onSelect,
@@ -737,7 +731,8 @@ function CandidateSidebar({
   priceChanges24h,
 }: CandidateSidebarProps) {
   const [search, setSearch] = useState("");
-  const [manualFilter, setManualFilter] = useState<"ALL" | "LONGS" | "SHORTS" | "WATCHLIST" | "SHADOW" | null>(null);
+  const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
+  const [manualShortLane, setManualShortLane] = useState<(typeof shortLanes)[number] | null>(null);
 
   const normalizedQuery = search.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -748,8 +743,20 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  const filter: "ALL" | "LONGS" | "SHORTS" | "WATCHLIST" | "SHADOW" =
-    manualFilter ?? (opportunities.length === 0 && disjointWatchlist.length > 0 ? "WATCHLIST" : "ALL");
+  const filter: SidebarFilter = manualFilter ?? (
+    selectedPbuId || openShorts || (opportunities.length === 0 && (shadowShorts.length > 0 || pbuWatchlistStages.length > 0))
+      ? "SHORTS"
+      : opportunities.length === 0 && disjointWatchlist.length > 0 ? "WATCHLIST" : "ALL"
+  );
+  const shortLane = manualShortLane ?? (selectedPbuId
+    ? shadowHistory.some((ep) => ep.episode_id === selectedPbuId) ? "History" : "Watchlist"
+    : "Active");
+  const showShortOverview = filter === "SHORTS" && shortLane === "Active";
+  const showShortWatch = filter === "SHORTS" && (shortLane === "Watchlist" || showShortOverview);
+  const showShortHistory = filter === "SHORTS" && shortLane === "History";
+  const pbuEpisodes = showShortHistory ? shadowHistory : shadowShorts;
+  const shortWatchCount = shadowShorts.length + pbuWatchlistStages.length
+    + disjointWatchlist.filter((ep) => ep.direction === "short").length;
 
   // Memoize counts across tabs to avoid re-filtering on every keystroke
   const counts = useMemo(() => {
@@ -766,14 +773,13 @@ function CandidateSidebar({
       all: opportunities.length,
       longs,
       shorts,
-      watchlist: disjointWatchlist.length,
-      shadow: shadowShorts.length,
+      watchlist: disjointWatchlist.length + shadowShorts.length + pbuWatchlistStages.length,
     };
-  }, [opportunities, disjointWatchlist.length, shadowShorts.length]);
+  }, [opportunities, disjointWatchlist.length, shadowShorts.length, pbuWatchlistStages.length]);
 
   // Memoize filtered candidates list (strict 5/5 Radar)
   const filteredOpps = useMemo(() => {
-    if (!isSearching && (filter === "WATCHLIST" || filter === "SHADOW")) return [];
+    if (!isSearching && (filter === "WATCHLIST" || (filter === "SHORTS" && shortLane !== "Radar" && !showShortOverview))) return [];
     return opportunities.filter((opp) => {
       if (normalizedQuery) {
         const sym = opp.symbol.toLowerCase();
@@ -788,15 +794,15 @@ function CandidateSidebar({
       if (filter === "SHORTS") return isShort;
       return true;
     });
-  }, [opportunities, normalizedQuery, isSearching, filter]);
+  }, [opportunities, normalizedQuery, isSearching, filter, shortLane, showShortOverview]);
 
   // Memoize filtered 48h Watchlist list (soft-evicted high-potential setups)
   const filteredWatchlist = useMemo(() => {
-    if (!isSearching && filter !== "WATCHLIST") return [];
+    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
     return disjointWatchlist.filter((ep) =>
-      normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : true,
+      normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : !showShortWatch || ep.direction === "short",
     );
-  }, [disjointWatchlist, normalizedQuery, isSearching, filter]);
+  }, [disjointWatchlist, normalizedQuery, isSearching, filter, showShortWatch]);
 
   // Global search across the precise Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
   const filteredUniverse = useMemo(() => {
@@ -911,7 +917,7 @@ function CandidateSidebar({
 
         {/* Filter Pills */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", marginTop: "10px" }}>
-          {(["ALL", "LONGS", "SHORTS", "WATCHLIST", "SHADOW"] as const).map((tab) => {
+          {(["ALL", "LONGS", "SHORTS", "WATCHLIST"] as const).map((tab) => {
             const isTabActive = filter === tab;
             const count =
               tab === "ALL"
@@ -919,22 +925,22 @@ function CandidateSidebar({
                 : tab === "LONGS"
                 ? counts.longs
                 : tab === "SHORTS"
-                ? counts.shorts
-                : tab === "WATCHLIST"
-                ? counts.watchlist
-                : counts.shadow;
+                ? counts.shorts + shortWatchCount
+                : counts.watchlist;
 
             return (
               <button
                 key={tab}
                 type="button"
-                onClick={() => setManualFilter(tab)}
+                aria-pressed={isTabActive}
+                onClick={() => {
+                  setManualFilter(tab);
+                  if (tab === "SHORTS") setManualShortLane("Active");
+                }}
                 style={{
                   background: isTabActive
                     ? tab === "WATCHLIST"
                       ? "rgba(250, 204, 21, 0.16)"
-                      : tab === "SHADOW"
-                      ? "rgba(139, 92, 246, 0.2)"
                       : "rgba(244, 157, 13, 0.15)"
                     : "transparent",
                   color: isTabActive
@@ -944,13 +950,9 @@ function CandidateSidebar({
                       ? "var(--accent-emerald)"
                       : tab === "WATCHLIST"
                       ? "#facc15"
-                      : tab === "SHADOW"
-                      ? "#d8b4fe"
                       : "#f49d0d"
                     : tab === "WATCHLIST" && counts.watchlist > 0
                     ? "#facc15"
-                    : tab === "SHADOW" && counts.shadow > 0
-                    ? "#c4b5fd"
                     : "var(--text-muted)",
                   border: `1px solid ${
                     isTabActive
@@ -960,13 +962,9 @@ function CandidateSidebar({
                         ? "rgba(16, 185, 129, 0.4)"
                         : tab === "WATCHLIST"
                         ? "rgba(250, 204, 21, 0.5)"
-                        : tab === "SHADOW"
-                        ? "rgba(167, 139, 250, 0.55)"
                         : "rgba(244, 157, 13, 0.35)"
                       : tab === "WATCHLIST" && counts.watchlist > 0
                       ? "rgba(250, 204, 21, 0.25)"
-                      : tab === "SHADOW" && counts.shadow > 0
-                      ? "rgba(167, 139, 250, 0.3)"
                       : "var(--border-subtle)"
                   }`,
                   borderRadius: "6px",
@@ -981,15 +979,58 @@ function CandidateSidebar({
                 {tab === "LONGS" && `Longs (${count})`}
                 {tab === "SHORTS" && `Shorts (${count})`}
                 {tab === "WATCHLIST" && `Watchlist (${count})`}
-                {tab === "SHADOW" && `Shadow (${count})`}
               </button>
             );
           })}
         </div>
       </div>
 
+      {filter === "SHORTS" && !isSearching && (
+        <div role="group" aria-label="Short candidate views"
+          style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "8px 10px 0" }}>
+          {shortLanes.map((lane) => (
+            <button key={lane} type="button" aria-pressed={shortLane === lane}
+              onClick={() => setManualShortLane(lane)}
+              style={{
+                padding: "4px 8px",
+                borderRadius: 5,
+                fontSize: 11,
+                cursor: "pointer",
+                color: shortLane === lane ? "#e9d5ff" : "var(--text-secondary)",
+                border: "1px solid var(--border-subtle)",
+                background: shortLane === lane ? "rgba(167, 139, 250, 0.18)" : "transparent",
+              }}>
+              {lane === "Active" ? "Active"
+                : lane === "Radar" ? `Radar (${counts.shorts})`
+                : lane === "Watchlist" ? `Watchlist (${shortWatchCount})`
+                : `History (${shadowHistory.length})`}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Candidate List */}
       <div className="candidate-list-container" style={{ flex: 1, overflowY: "auto", padding: "10px" }}>
+        {!isSearching && filter !== "WATCHLIST" && !showShortHistory
+          && (!showShortWatch || showShortOverview) && (
+          <section aria-label={filter === "SHORTS" ? "Qualified Radar shorts" : "Radar candidates"}>
+            {filter === "SHORTS" && <h2 className="short-candidate-heading">QUALIFIED RADAR SHORTS</h2>}
+            {filteredOpps.length === 0 ? (
+              <div style={{ textAlign: "center", padding: "16px", color: "var(--text-muted)", fontSize: "12px" }}>
+                {filter === "SHORTS" ? "No qualified Radar shorts." : "No tokens matching filter."}
+              </div>
+            ) : filteredOpps.map((opp) => (
+              <CandidateCard
+                key={opp.symbol}
+                opp={opp}
+                isActive={opp.symbol === activeSymbol}
+                onSelect={onSelect}
+                price={livePrices?.[opp.symbol]}
+                priceChange24h={priceChanges24h?.[opp.symbol]}
+              />
+            ))}
+          </section>
+        )}
         {isSearching ? (
           filteredOpps.length === 0 && filteredWatchlist.length === 0 && filteredUniverse.length === 0 ? (
             <div style={{ textAlign: "center", padding: "36px 14px", color: "var(--text-muted)", fontSize: "12px" }}>
@@ -1215,8 +1256,8 @@ function CandidateSidebar({
               )}
             </>
           )
-        ) : filter === "WATCHLIST" ? (
-          filteredWatchlist.length === 0 ? (
+        ) : filter === "WATCHLIST" || showShortWatch ? (
+          filteredWatchlist.length === 0 ? (showShortWatch || (filter === "WATCHLIST" && (shadowShorts.length > 0 || pbuWatchlistStages.length > 0))) ? null : (
             <div style={{ textAlign: "center", padding: "36px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
               No staged setups in the 48h Pre-Breakout Watchlist right now.
               <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
@@ -1224,7 +1265,8 @@ function CandidateSidebar({
               </div>
             </div>
           ) : (
-            <>
+            <section aria-label={showShortWatch ? "Staged Watchlist shorts" : "Staged Watchlist setups"}>
+              {showShortWatch && <h2 className="short-candidate-heading">STAGED SHORTS</h2>}
               {filteredWatchlist.map((ep) => {
               const isShort = ep.direction?.toLowerCase() === "short";
               const isPreIgnition = ep.radar_status_label === "PRE-IGNITION COIL";
@@ -1340,10 +1382,11 @@ function CandidateSidebar({
                 </div>
               );
               })}
-            </>
+            </section>
           )
-        ) : filter === "SHADOW" ? (
-          <div>
+        ) : null}
+        {!isSearching && (filter === "WATCHLIST" || showShortWatch || showShortHistory) && (
+          <section aria-label={showShortHistory ? "PBU shadow history" : "PBU shadow shorts"}>
             <div
               style={{
                 padding: "8px 10px",
@@ -1358,7 +1401,7 @@ function CandidateSidebar({
               }}
             >
               <span style={{ fontSize: "9.5px", fontWeight: 800, color: "#e9d5ff", letterSpacing: "0.03em" }}>
-                SHADOW PBU · NOT 5/5 RADAR
+                {showShortHistory ? "PBU · HISTORY" : "PBU · SHADOW WATCHLIST"}
               </span>
               <Link
                 href="/watchlist?tab=shadow"
@@ -1367,27 +1410,54 @@ function CandidateSidebar({
                 Full Funnel →
               </Link>
             </div>
-            {shadowShorts.length === 0 ? (
+            {!showShortHistory && pbuWatchlistStages.map((item) => (
+              <button
+                type="button"
+                key={item.symbol}
+                className="pbu-staged-card"
+                onClick={() => onInspectSymbol?.(item.symbol)}
+              >
+                <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <strong>{item.symbol}</strong>
+                  <span
+                    style={{
+                      fontSize: "9px",
+                      fontWeight: 800,
+                      padding: "1px 5px",
+                      borderRadius: "4px",
+                      color: "#e9d5ff",
+                      background: "rgba(139, 92, 246, 0.25)",
+                      border: "1px solid rgba(167, 139, 250, 0.45)",
+                    }}
+                  >
+                    PBU
+                  </span>
+                </span>
+                <span>{item.stage === "exhaustion_staging" ? "Exhaustion staging" : "Early watch"}</span>
+                <span>{item.reason.replaceAll("_", " ")}</span>
+              </button>
+            ))}
+            {pbuEpisodes.length === 0 && (showShortHistory || pbuWatchlistStages.length === 0) ? (
               <div style={{ textAlign: "center", padding: "32px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
-                No active PBU shadow shorts right now.
+                {showShortHistory ? "No resolved PBU episodes." : "No active PBU shadow shorts."}
                 <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
-                  Check the full Shadow Short Watch funnel for staged &amp; early-watch blow-offs.
+                  See the full PBU funnel for earlier candidates and outcomes.
                 </div>
               </div>
             ) : (
-              shadowShorts.map((ep) => {
-                const isSelected = ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
+              pbuEpisodes.map((ep) => {
+                const isSelected = ep.episode_id === selectedPbuId;
                 const isTierA = ep.conviction_tier === "tier_a";
-                const livePx = livePrices?.[ep.symbol] ?? ep.latest_price;
-                const liveRet =
-                  ep.entry_price > 0
-                    ? ((ep.entry_price - livePx) / ep.entry_price) * 100
-                    : ep.current_return_pct;
+                const observedPrice = showShortHistory ? ep.resolved_price ?? ep.latest_price : ep.latest_price;
+                const modeledReturn = showShortHistory ? ep.resolved_return_pct : ep.current_return_pct;
                 return (
-                  <div
+                  <Link
                     key={ep.episode_id}
-                    onClick={() => onInspectSymbol?.(ep.symbol)}
+                    href={pbuEpisodeHref(ep.episode_id)}
+                    scroll={false}
+                    aria-current={isSelected ? "true" : undefined}
                     style={{
+                      display: "block",
                       padding: "10px 12px",
                       borderRadius: "10px",
                       marginBottom: "8px",
@@ -1407,6 +1477,19 @@ function CandidateSidebar({
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
                         <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>{ep.symbol}</span>
+                        <span
+                          style={{
+                            fontSize: "9px",
+                            fontWeight: 800,
+                            padding: "1px 5px",
+                            borderRadius: "4px",
+                            color: "#e9d5ff",
+                            background: "rgba(139, 92, 246, 0.25)",
+                            border: "1px solid rgba(167, 139, 250, 0.45)",
+                          }}
+                        >
+                          PBU
+                        </span>
                         <span
                           style={{
                             fontSize: "9px",
@@ -1433,15 +1516,15 @@ function CandidateSidebar({
                         </span>
                       </div>
                       <span
+                        title="Modeled move at last PBU evaluation"
                         style={{
                           fontFamily: "var(--font-mono)",
                           fontSize: "12px",
                           fontWeight: 800,
-                          color: liveRet >= 0 ? "#10b981" : "#f87171",
+                          color: modeledReturn === null ? "var(--text-muted)" : modeledReturn >= 0 ? "#10b981" : "#f87171",
                         }}
                       >
-                        {liveRet >= 0 ? "+" : ""}
-                        {liveRet.toFixed(2)}%
+                        {modeledReturn === null ? "Unavailable" : `${modeledReturn >= 0 ? "+" : ""}${modeledReturn.toFixed(2)}%`}
                       </span>
                     </div>
                     <div
@@ -1455,31 +1538,17 @@ function CandidateSidebar({
                         color: "#94a3b8",
                       }}
                     >
-                      <span style={{ color: "#e2e8f0", fontWeight: 700 }}>${formatCandidatePrice(livePx)}</span>
+                      <span style={{ color: "#e2e8f0", fontWeight: 700 }}>${formatCandidatePrice(observedPrice)}</span>
                       <span>
                         E {formatCandidatePrice(ep.entry_price)} · T {formatCandidatePrice(ep.target_price)}
                       </span>
                     </div>
-                  </div>
+                    <div className="pbu-episode-status">{pbuWatchlistStatusLabel(ep.watchlist_status)}</div>
+                  </Link>
                 );
               })
             )}
-          </div>
-        ) : filteredOpps.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "40px 16px", color: "var(--text-muted)", fontSize: "12px" }}>
-            No tokens matching filter.
-          </div>
-        ) : (
-          filteredOpps.map((opp) => (
-            <CandidateCard
-              key={opp.symbol}
-              opp={opp}
-              isActive={opp.symbol === activeSymbol}
-              onSelect={onSelect}
-              price={livePrices?.[opp.symbol]}
-              priceChange24h={priceChanges24h?.[opp.symbol]}
-            />
-          ))
+          </section>
         )}
       </div>
     </aside>

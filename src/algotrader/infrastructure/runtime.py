@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -31,6 +32,8 @@ class ScreeningRun:
     stage0_quotes: dict[str, Quote] = field(default_factory=dict)
     stage1_candles_1h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage1_candles_4h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
+    capture_started_at: datetime | None = None
+    capture_completed_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -107,6 +110,8 @@ class Runtime:
             stage0_quotes=stage0_quotes,
             stage1_candles_1h=stage1_candles_1h,
             stage1_candles_4h=stage1_candles_4h,
+            capture_started_at=captured.record.started_at,
+            capture_completed_at=captured.record.completed_at,
         )
 
     async def _continuation_canary(self, record: Any, settings: Settings) -> None:

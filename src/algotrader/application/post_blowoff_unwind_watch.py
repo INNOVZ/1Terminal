@@ -5,14 +5,26 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+from algotrader.application.pbu_short_handoff import MAX_SIGNAL_AGE, PbuHandoffSignal, utc
 from algotrader.config import Settings
 from algotrader.domain.models import Candle, Instrument, Quote
+from algotrader.domain.pbu_outcome_minutes import (
+    HOUR,
+    MINUTE,
+    MINUTE_OUTCOME_VERSION,
+    PbuOutcomeMinutes,
+    closed_minute_window,
+    hour_floor,
+    minute_floor,
+)
+from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
     PbuFunnelStage,
@@ -28,6 +40,9 @@ from algotrader.domain.post_blowoff_unwind_watch import (
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
+
+MAX_MINUTE_WINDOWS_PER_CYCLE = 8
+MINUTE_REPAIR_GRACE = timedelta(hours=3)
 
 
 class PostBlowoffUnwindWatchService:
@@ -56,6 +71,67 @@ class PostBlowoffUnwindWatchService:
         except Exception:
             return ()
 
+    async def _load_outcome_minutes(
+        self,
+        market: MarketDataPort,
+        now: datetime,
+        active: Sequence[PbuWatchEpisode],
+        instruments: dict[str, Instrument],
+        hourly: dict[str, list[Candle]],
+    ) -> tuple[dict[str, PbuOutcomeMinutes], dict[str, int]]:
+        windows: list[tuple[PbuWatchEpisode, str, datetime, datetime]] = []
+        for ep in sorted(active, key=lambda item: (item.expires_at, item.symbol, item.episode_id)):
+            if ep.symbol not in instruments or now >= ep.expires_at + MINUTE_REPAIR_GRACE:
+                continue
+            entry_hour = hour_floor(ep.enrolled_at)
+            if (
+                not ep.entry_minute_bars and ep.enrolled_at > entry_hour and now >= entry_hour + HOUR
+                and not any(
+                    bar.closed and bar.opened_at == entry_hour and bar.closed_at <= now
+                    and bar.high.is_finite() and bar.low.is_finite()
+                    and ep.target_price < bar.low <= bar.high < ep.stop_price
+                    for bar in hourly.get(ep.symbol, ())
+                )
+            ):
+                windows.append((ep, "entry", minute_floor(ep.enrolled_at), entry_hour + HOUR))
+            expiry_hour = hour_floor(ep.expires_at)
+            if now >= ep.expires_at > expiry_hour:
+                end = minute_floor(ep.expires_at)
+                if end < ep.expires_at:
+                    end += MINUTE
+                if end <= now:
+                    windows.append((ep, "expiry", expiry_hour, end))
+
+        read = getattr(market, "minute_candles_between", None)
+        if not callable(read):
+            return {}, {
+                "minute_windows_requested": 0,
+                "minute_windows_deferred": len(windows),
+                "minute_windows_failed": 0,
+            }
+        scheduled = windows[:MAX_MINUTE_WINDOWS_PER_CYCLE]
+
+        async def fetch(
+            window: tuple[PbuWatchEpisode, str, datetime, datetime],
+        ) -> tuple[str, str, Sequence[Candle]]:
+            ep, kind, start, end = window
+            try:
+                bars = await asyncio.wait_for(read(instruments[ep.symbol], start, end), timeout=3)
+                return ep.episode_id, kind, closed_minute_window(bars, start, end, now)
+            except Exception:
+                return ep.episode_id, kind, ()
+
+        completed = await asyncio.gather(*(fetch(window) for window in scheduled))
+        result: dict[str, PbuOutcomeMinutes] = {}
+        for episode_id, kind, bars in completed:
+            minutes = result.get(episode_id, PbuOutcomeMinutes())
+            result[episode_id] = replace(minutes, **{kind: bars})
+        return result, {
+            "minute_windows_requested": len(scheduled),
+            "minute_windows_deferred": max(0, len(windows) - len(scheduled)),
+            "minute_windows_failed": sum(not bars for _, _, bars in completed),
+        }
+
     async def run_cycle(
         self,
         market: MarketDataPort,
@@ -68,7 +144,9 @@ class PostBlowoffUnwindWatchService:
         now = timestamp.astimezone(UTC)
         cancel_event = threading.Event()
         try:
-            return await self._run_cycle(market, now=now, cancel_event=cancel_event)
+            return await self._run_cycle(
+                market, now=now, replay=evaluated_at is not None, cancel_event=cancel_event,
+            )
         except asyncio.CancelledError:
             cancel_event.set()
             raise
@@ -94,6 +172,7 @@ class PostBlowoffUnwindWatchService:
         market: MarketDataPort,
         *,
         now: datetime,
+        replay: bool,
         cancel_event: threading.Event,
     ) -> dict[str, Any]:
         instruments = list(await market.instruments())
@@ -195,6 +274,13 @@ class PostBlowoffUnwindWatchService:
                     fetch_failures.append(sym)
 
         await asyncio.gather(*(_fetch_one(sym, inst) for sym, inst in to_fetch.items()))
+        minute_enabled = self.settings.pbu_minute_outcomes_enabled
+        rebound_capture = minute_enabled and self.settings.pbu_rebound_research_enabled
+        minute_inputs, minute_counts = (
+            await self._load_outcome_minutes(market, now, active, inst_by_symbol, candles_by_symbol)
+            if minute_enabled else ({}, {})
+        )
+        evidence_observed_at = now if replay else max(now, datetime.now(UTC))
 
         btc_ret_6h_pct = None
         btc_raw = candles_by_symbol.get("BTCUSDT")
@@ -233,6 +319,7 @@ class PostBlowoffUnwindWatchService:
         updated_episodes: list[PbuWatchEpisode] = []
         active_after: list[PbuWatchEpisode] = []
         resolved_this_cycle = 0
+        deferred_minute_expiries = 0
 
         # 1. Advance all active episodes first (never mutating frozen brackets).
         for ep in active:
@@ -242,7 +329,21 @@ class PostBlowoffUnwindWatchService:
                 quote=quotes_by_symbol.get(ep.symbol),
                 closed_1h_bars=candles_by_symbol.get(ep.symbol, ()),
                 policy=self.policy,
+                evidence_observed_at=evidence_observed_at,
+                outcome_minutes=minute_inputs.get(ep.episode_id, PbuOutcomeMinutes()) if minute_enabled else None,
             )
+            if (
+                minute_enabled and advanced.state is PbuWatchState.INVALIDATED
+                and now < ep.expires_at + MINUTE_REPAIR_GRACE
+                and advanced.coverage_gap_reason in (
+                    "missing_expiry_minute_evidence", "missing_entry_spanning_1h_bar", "entry_hour_barrier_ambiguous",
+                )
+            ):
+                # Retain any verified entry repair while the bounded expiry request retries.
+                advanced = replace(ep, entry_minute_bars=advanced.entry_minute_bars, minute_expiry_pending=True)
+                deferred_minute_expiries += 1
+            if minute_enabled and ep.rebound_evidence is not None and advanced.state is not PbuWatchState.WATCHING:
+                advanced = replace(advanced, outcome_measurement_version=MINUTE_OUTCOME_VERSION)
             updated_episodes.append(advanced)
             if advanced.state is PbuWatchState.WATCHING:
                 active_after.append(advanced)
@@ -311,7 +412,14 @@ class PostBlowoffUnwindWatchService:
                 now=now,
                 policy=self.policy,
                 prior_staging_cycles=prior_cycles,
+                evidence_observed_at=evidence_observed_at,
             )
+            if rebound_capture:
+                new_ep = replace(
+                    new_ep, rebound_evidence=capture_rebound_evidence(
+                        ev.rel_ret_6h_vs_btc, bars, btc_raw or (), now,
+                    ),
+                )
             updated_episodes.append(new_ep)
             active_after.append(new_ep)
             active_symbols_after.add(sym)
@@ -370,6 +478,10 @@ class PostBlowoffUnwindWatchService:
             "fetch_failures": len(fetch_failures),
             "rejection_counts": dict(sorted(rejection_counts.items())),
         }
+        if rebound_capture:
+            cycle_summary["rebound_research_capture"] = True
+        if minute_enabled:
+            cycle_summary.update(minute_counts, minute_expiries_pending=deferred_minute_expiries)
         await asyncio.to_thread(
             self.store.save_cycle,
             cycle_summary,
@@ -381,6 +493,49 @@ class PostBlowoffUnwindWatchService:
         )
         return cycle_summary
 
+    def _watchlist_status(self, episode: PbuWatchEpisode, now: datetime) -> str:
+        if episode.state is not PbuWatchState.WATCHING:
+            return "resolved"
+        if episode.minute_expiry_pending:
+            return "outcome_pending"
+        if now >= episode.expires_at:
+            return "window_ended"
+        if episode.policy_version != self.policy.version:
+            return "prior_policy"
+        if not episode.coverage_complete or episode.updated_at > now:
+            return "evidence_unavailable"
+        if now - episode.updated_at > self._watchlist_max_age:
+            return "observation_stale"
+        if episode.breakdown_trigger is None:
+            return "no_recorded_trigger"
+        if episode.breakdown_observation is None:
+            return "awaiting_breakdown"
+        signal = PbuHandoffSignal.from_episode(episode.as_dict())
+        if signal is None or signal.observed_at > now:
+            return "evidence_unavailable"
+        if now - signal.observed_at > MAX_SIGNAL_AGE:
+            return "handoff_window_ended"
+        if self.settings.post_blowoff_unwind_watch_enabled and self.settings.pbu_handoff_capture_enabled:
+            return "eligible_for_shadow_recheck"
+        return "breakdown_observed"
+
+    @property
+    def _watchlist_max_age(self) -> timedelta:
+        return timedelta(hours=self.settings.screener_interval_hours, minutes=15)
+
+    def episode_view(self, episode_id: str) -> dict[str, Any] | None:
+        episode = self.store.get_episode(episode_id)
+        if episode is None:
+            return None
+        return {
+            "record_kind": "pbu_shadow_episode",
+            "current_policy_version": self.policy.version,
+            "episode": {
+                **episode.as_dict(),
+                "watchlist_status": self._watchlist_status(episode, datetime.now(UTC)),
+            },
+        }
+
     def snapshot(self, *, limit: int = 100) -> dict[str, Any]:
         # Include active episodes independently of terminal-history pagination.
         active_eps = self.store.active_episodes()
@@ -391,8 +546,15 @@ class PostBlowoffUnwindWatchService:
             if ep.episode_id not in seen:
                 combined.append(ep)
                 seen.add(ep.episode_id)
-        active = [ep.as_dict() for ep in active_eps]
-        resolved = [ep.as_dict() for ep in combined if ep.state is not PbuWatchState.WATCHING]
+        now = datetime.now(UTC)
+        active = [
+            {**ep.as_dict(), "watchlist_status": self._watchlist_status(ep, now)}
+            for ep in active_eps
+        ]
+        resolved = [
+            {**ep.as_dict(), "watchlist_status": "resolved"}
+            for ep in combined if ep.state is not PbuWatchState.WATCHING
+        ]
         latest = self.store.latest_cycle()
         early_watch = (
             list(latest.get("early_watch_candidates") or ())
@@ -406,6 +568,28 @@ class PostBlowoffUnwindWatchService:
         )
         version_matched = [ep for ep in combined if ep.policy_version == self.policy.version]
         persisted_staging = list(self.store.recent_staging_records(max_age_hours=24).values())
+        stages: list[dict[str, Any]] = []
+        if (
+            self.settings.post_blowoff_unwind_watch_enabled
+            and latest is not None
+            and latest.get("status") == "ok"
+            and latest.get("policy_version") == self.policy.version
+        ):
+            observed_at = utc(latest["evaluated_at"])
+            if timedelta(0) <= now - observed_at < self._watchlist_max_age:
+                active_symbols = {ep.symbol for ep in active_eps}
+                for row in [*staging, *early_watch]:
+                    symbol = row["symbol"]
+                    if symbol in active_symbols:
+                        continue
+                    active_symbols.add(symbol)
+                    stages.append({
+                        "symbol": symbol,
+                        "stage": row["stage"],
+                        "reason": row["reason"],
+                        "observed_at": observed_at.isoformat(),
+                        "expires_at": (observed_at + self._watchlist_max_age).isoformat(),
+                    })
         return {
             "enabled": bool(self.settings.post_blowoff_unwind_watch_enabled),
             "shadow_only": True,
@@ -419,6 +603,7 @@ class PostBlowoffUnwindWatchService:
             "persisted_staging": persisted_staging[:30],
             "active": active,
             "resolved": resolved,
+            "watchlist_stages": stages,
             "funnel": {
                 "early_watch": early_watch,
                 "exhaustion_staging": staging,

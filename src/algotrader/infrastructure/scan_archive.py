@@ -147,6 +147,25 @@ class LocalScanArchive:
             raise ArchiveIntegrityError("invalid scan record")
         return result
 
+    def write_pbu_handoff_frame(self, scan_id: str, frame: dict[str, Any]) -> None:
+        scan = self.root / "scans" / validated_id(scan_id)
+        if not (scan / "manifest.json").is_file():
+            raise ArchiveIntegrityError("PBU handoff requires a saved scan")
+        if frame.get("scan_id") != scan_id or len(canonical_bytes(frame)) > 128 * 1024:
+            raise ValueError("invalid PBU handoff frame")
+        self._write(scan / "pbu-handoff", frame)
+
+    def read_pbu_handoff_frame(self, scan_id: str) -> dict[str, Any] | None:
+        target = self.root / "scans" / validated_id(scan_id) / "pbu-handoff"
+        if not target.exists():
+            return None
+        if (target / "payload.json").stat().st_size > 128 * 1024:
+            raise ArchiveIntegrityError("PBU handoff frame exceeds its size cap")
+        frame = self._read(target)
+        if not isinstance(frame, dict) or frame.get("scan_id") != scan_id:
+            raise ArchiveIntegrityError("invalid PBU handoff frame")
+        return frame
+
     def scan_ids(self) -> tuple[str, ...]:
         directory = self.root / "scans"
         if not directory.exists():
@@ -199,6 +218,9 @@ class LocalScanArchive:
                 mtime = manifest_path.stat().st_mtime
                 manifest = json.loads(manifest_path.read_bytes())
                 size_bytes = int(manifest.get("bytes", 0))
+                handoff_path = path / "pbu-handoff" / "payload.json"
+                if handoff_path.is_file():
+                    size_bytes += handoff_path.stat().st_size
             except (OSError, ValueError, TypeError):
                 try:
                     mtime = path.stat().st_mtime

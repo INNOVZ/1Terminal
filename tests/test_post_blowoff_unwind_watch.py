@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +35,7 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
+from algotrader.domain.pbu_outcome_minutes import MINUTE_OUTCOME_VERSION
 from algotrader.domain.post_blowoff_unwind_watch import (
     PbuFunnelStage,
     PbuTrack,
@@ -432,6 +434,8 @@ def test_pbu_macd_1h_falling_gate_and_telemetry_persistence(tmp_path: Path) -> N
         legacy_payload = json.loads(row[0])
         for key in ("breakdown_rvol_12h", "volume_decay_ratio", "rsi_1h", "rsi_drop_from_peak_48h", "macd_hist_1h"):
             legacy_payload.pop(key, None)
+        legacy_payload.pop("breakdown_trigger", None)
+        legacy_payload.pop("breakdown_observation", None)
         conn.execute(
             "UPDATE pbu_shadow_episodes SET payload = ? WHERE episode_id = ?",
             (json.dumps(legacy_payload), ep.episode_id),
@@ -444,6 +448,8 @@ def test_pbu_macd_1h_falling_gate_and_telemetry_persistence(tmp_path: Path) -> N
     assert legacy_reloaded.rsi_1h is None
     assert legacy_reloaded.rsi_drop_from_peak_48h is None
     assert legacy_reloaded.macd_hist_1h is None
+    assert legacy_reloaded.breakdown_trigger is None
+    assert legacy_reloaded.breakdown_observation is None
 
 
 def test_pbu_rejects_quiet_range_illiquid_and_non_rolling_setups() -> None:
@@ -578,6 +584,113 @@ def test_pbu_rejects_quiet_range_illiquid_and_non_rolling_setups() -> None:
     )
     assert not ev_cap.qualified
     assert ev_cap.reason == "overextended_capitulation_floor"
+
+
+def test_pbu_breakdown_is_frozen_and_only_a_covered_post_enrollment_close_confirms(tmp_path: Path) -> None:
+    candles = _blowoff_unwind_candles(T0)
+    tick = D("0.0001")
+    evaluation = evaluate_pbu_candidate(
+        "OUSDT", list(reversed(candles)), now=T0, quote=_quote("OUSDT", "1.1200"),
+        tick_size=tick, market_breadth_24h_pct=D("40"),
+    )
+    trigger = evaluation.breakdown_trigger
+    assert evaluation.qualified and trigger is not None
+    assert 2 <= len(trigger.source_bars) <= 4
+    assert trigger.source_bars[0].close > trigger.source_bars[0].open
+    assert trigger.source_bars[-1].close < trigger.source_bars[-1].open
+    assert trigger.source_bars[-1].closed_at == candles[-1].closed_at
+    shelf = min(bar.low for bar in trigger.source_bars)
+    assert trigger.price % tick == 0
+    assert trigger.price < shelf <= trigger.price + tick
+    froze_at = T0 + timedelta(seconds=8)
+    episode = create_pbu_episode(
+        symbol="OUSDT", base_asset="O", evaluation=evaluation, now=T0,
+        evidence_observed_at=froze_at,
+    )
+    assert episode.breakdown_trigger == replace(trigger, frozen_at=froze_at)
+    assert episode.target_price < trigger.price < episode.stop_price
+
+    def hourly(index: int, close: Decimal) -> Candle:
+        opened = T0 + timedelta(hours=index)
+        return Candle(
+            opened_at=opened, closed_at=opened + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=trigger.price + tick * 2, high=trigger.price + tick * 3,
+            low=trigger.price - tick, close=close, volume=D("1000"), closed=True,
+        )
+
+    wick, cross = hourly(0, trigger.price + tick), hourly(1, trigger.price)
+    now = T0 + timedelta(hours=2)
+    for bars, checked_at in (
+        ([wick], now),  # wick only
+        ([wick, cross], now - timedelta(minutes=1)),  # even if provider labels future close as closed
+        ([cross], now),  # incomplete history
+        ([wick, replace(cross, high=episode.stop_price)], now),  # terminal wick in confirmation bar
+        ([wick, replace(cross, low=episode.target_price)], now),  # target already reached
+    ):
+        result = advance_pbu_episode(episode, now=checked_at, quote=None, closed_1h_bars=bars)
+        assert result.breakdown_observation is None
+
+    observed = advance_pbu_episode(
+        episode, now=now, quote=None, closed_1h_bars=[wick, cross],
+        evidence_observed_at=now + timedelta(seconds=4),
+    )
+    assert observed.breakdown_trigger == episode.breakdown_trigger
+    assert observed.breakdown_observation is not None
+    assert observed.breakdown_observation.bar_closed_at == cross.closed_at
+    assert observed.breakdown_observation.close_price == trigger.price
+    assert observed.breakdown_observation.observed_at == now + timedelta(seconds=4)
+    store = PostBlowoffUnwindWatchStore(tmp_path / "trigger.sqlite3")
+    store.save_cycle({"cycle_id": "c", "evaluated_at": now.isoformat(), "status": "ok"}, [observed])
+    loaded = PostBlowoffUnwindWatchStore(store.path).get_episode(episode.episode_id)
+    assert loaded == observed
+    assert loaded is not None
+    later = advance_pbu_episode(
+        loaded, now=now + timedelta(hours=1), quote=None,
+        closed_1h_bars=[wick, cross, hourly(2, trigger.price - tick)],
+    )
+    assert later.breakdown_trigger == loaded.breakdown_trigger
+    assert later.breakdown_observation == loaded.breakdown_observation
+
+    capture = PostBlowoffUnwindWatchService(
+        store, Settings(post_blowoff_unwind_watch_enabled=True, pbu_handoff_capture_enabled=True),
+    )
+    assert capture._watchlist_status(loaded, now) == "evidence_unavailable"
+    assert capture._watchlist_status(loaded, now + timedelta(seconds=5)) == "eligible_for_shadow_recheck"
+    assert capture._watchlist_status(replace(loaded, coverage_complete=False), now + timedelta(seconds=5)) == (
+        "evidence_unavailable"
+    )
+    no_capture = PostBlowoffUnwindWatchService(store, Settings(pbu_handoff_capture_enabled=False))
+    assert no_capture._watchlist_status(loaded, now + timedelta(seconds=5)) == "breakdown_observed"
+    after_handoff = now + timedelta(minutes=91)
+    assert capture._watchlist_status(replace(loaded, updated_at=after_handoff), after_handoff) == (
+        "handoff_window_ended"
+    )
+
+
+def test_pbu_partial_enrollment_hour_cannot_confirm_or_turn_an_already_broken_level_into_a_new_cross() -> None:
+    enrolled = T0 + timedelta(minutes=10)
+    evaluation = evaluate_pbu_candidate(
+        "OUSDT", _blowoff_unwind_candles(T0), now=enrolled,
+        quote=_quote("OUSDT", "1.1200", now=enrolled), tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40"),
+    )
+    episode = create_pbu_episode(symbol="OUSDT", base_asset="O", evaluation=evaluation, now=enrolled)
+    trigger = episode.breakdown_trigger
+    assert trigger is not None
+    bars = [
+        Candle(
+            opened_at=T0 + timedelta(hours=i),
+            closed_at=T0 + timedelta(hours=i + 1) - timedelta(milliseconds=1),
+            open=trigger.price, high=trigger.price + D("0.0002"), low=trigger.price - D("0.0002"),
+            close=trigger.price + offset, volume=D("1000"), closed=True,
+        )
+        for i, offset in enumerate((D("-0.0001"), D("-0.0001"), D("0.0001"), D("-0.0001")))
+    ]
+    below = advance_pbu_episode(episode, now=T0 + timedelta(hours=2), quote=None, closed_1h_bars=bars)
+    assert below.breakdown_observation is None
+    recross = advance_pbu_episode(below, now=T0 + timedelta(hours=4), quote=None, closed_1h_bars=bars)
+    assert recross.breakdown_observation is not None
+    assert recross.breakdown_observation.bar_closed_at == bars[-1].closed_at
 
 
 def test_pbu_advance_conservative_same_bar_stop_target_and_24h_expiry() -> None:
@@ -1125,15 +1238,21 @@ class _FakePbuMarket:
 
 
 @pytest.mark.asyncio
-async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("minute_enabled", "rebound_enabled"), [(False, False), (False, True), (True, True)])
+async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(
+    tmp_path: Path, minute_enabled: bool, rebound_enabled: bool,
+) -> None:
     db_path = tmp_path / "pbu_state.sqlite3"
     store = PostBlowoffUnwindWatchStore(db_path)
     assert (os.stat(db_path).st_mode & 0o777) == 0o600
-    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    settings = Settings(
+        state_db_path=db_path, post_blowoff_unwind_watch_enabled=True,
+        pbu_minute_outcomes_enabled=minute_enabled, pbu_rebound_research_enabled=rebound_enabled,
+    )
     service = PostBlowoffUnwindWatchService(store, settings)
 
     # Cycle 1: BLURUSDT qualifies, QUIETUSDT fails range, THINUSDT fails $20M vol
-    insts = [_inst("BLURUSDT"), _inst("QUIETUSDT"), _inst("THINUSDT")]
+    insts = [_inst("BLURUSDT"), _inst("QUIETUSDT"), _inst("THINUSDT"), _inst("BTCUSDT")]
     q1 = [
         _quote("BLURUSDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-20"),
         _quote("QUIETUSDT", "1.0400", now=T0, vol_24h="40000000", chg_24h="-10"),
@@ -1141,7 +1260,10 @@ async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(tmp_path: Path
     ]
     c_blur = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
     c_quiet = _blowoff_unwind_candles(T0, peak=1.15, low_base=1.00, final_close=1.04)
-    market1 = _FakePbuMarket(insts, q1, {"BLURUSDT": c_blur, "QUIETUSDT": c_quiet, "THINUSDT": c_blur})
+    c_blur[-1] = replace(c_blur[-1], quote_volume=D("100"), taker_buy_quote_volume=D("60"))
+    market1 = _FakePbuMarket(
+        insts, q1, {"BLURUSDT": c_blur, "QUIETUSDT": c_quiet, "THINUSDT": c_blur, "BTCUSDT": c_blur},
+    )
 
     cyc1 = await service.run_cycle(market1, evaluated_at=T0)
     assert cyc1["status"] == "ok"
@@ -1149,7 +1271,17 @@ async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(tmp_path: Path
     assert cyc1["active_count"] == 1
     assert cyc1["shadow_only"] is True
     assert cyc1["live_radar_unaffected"] is True
-    assert market1.candle_calls == 2  # THINUSDT excluded in Stage 0!
+    assert market1.candle_calls == 3  # Same baseline and benchmark requests with or without capture.
+    evidence = store.active_episodes()[0].rebound_evidence
+    if minute_enabled and rebound_enabled:
+        assert cyc1["rebound_research_capture"] is True
+        assert evidence is not None
+        assert evidence.relative_pp == 0
+        assert evidence.taker_buy_sell_ratio == D("1.5")
+        assert evidence.decision == "entered"
+    else:
+        assert "rebound_research_capture" not in cyc1
+        assert evidence is None
 
     snap1 = service.snapshot()
     assert len(snap1["active"]) == 1
@@ -1217,6 +1349,9 @@ async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(tmp_path: Path
     assert snap2["summary"]["target_reached"] == 1
     assert snap2["summary"]["positive_resolved"] == 1
     assert snap2["summary"]["mean_realized_r"] > 1.8
+    frozen, = PostBlowoffUnwindWatchStore.read_research_window(db_path, start=T0, end=t4)
+    assert frozen.rebound_evidence == evidence
+    assert frozen.outcome_measurement_version == (MINUTE_OUTCOME_VERSION if evidence else None)
 
 
 def test_pbu_store_refuses_symlinks(tmp_path: Path) -> None:
@@ -1957,6 +2092,13 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         "now": t0,
     }
 
+    class CycleClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return m_holder["now"].astimezone(tz)
+
+    monkeypatch.setattr("algotrader.application.post_blowoff_unwind_watch.datetime", CycleClock)
+
     async def _fake_runtime() -> Any:
         return SimpleNamespace(settings=settings, futures_market=m_holder["market"])
 
@@ -1984,6 +2126,13 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         assert b1["staging_count"] == 1
         assert b1["enrolled_count"] == 0
         assert b1["btc_ret_6h_pct"] is not None
+        stage_snapshot = (await client.get("/api/screener/pbu-watch")).json()
+        assert stage_snapshot["active"] == []
+        assert [stage["symbol"] for stage in stage_snapshot["watchlist_stages"]] == ["E2EUSDT"]
+        assert stage_snapshot["watchlist_stages"][0]["stage"] == "exhaustion_staging"
+        m_holder["now"] = t0 + timedelta(hours=1, minutes=16)
+        stale_snapshot = (await client.get("/api/screener/pbu-watch")).json()
+        assert stale_snapshot["watchlist_stages"] == []
 
         # Cycle 2 (t1): Graduate E2EUSDT -> confirmed TIER_A active watch
         raw_c2 = _blowoff_unwind_candles(t1, peak=1.60, low_base=1.00, final_close=1.12, bars_count=90)
@@ -2010,9 +2159,30 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         assert len(snap2["active"]) == 1
         ep_dict = snap2["active"][0]
         assert ep_dict["symbol"] == "E2EUSDT"
+        assert ep_dict["watchlist_status"] == "awaiting_breakdown"
+        assert snap2["watchlist_stages"] == []
         assert ep_dict["conviction_tier"] == "tier_a"
         assert ep_dict["prior_staging_cycles"] == 1
         target_px = D(str(ep_dict["target_price"]))
+        detail_url = f"/api/screener/pbu-watch?episode_id={ep_dict['episode_id']}"
+        detail = await client.get(detail_url)
+        assert detail.status_code == 200
+        assert detail.json() == {
+            "record_kind": "pbu_shadow_episode",
+            "current_policy_version": snap2["policy_version"],
+            "episode": ep_dict,
+        }
+        trigger = ep_dict["breakdown_trigger"]
+        assert trigger["frozen_at"] == t1.isoformat()
+        floor = min(D(bar["low"]) for bar in trigger["source_bars"])
+        trigger_price = D(trigger["price"])
+        assert trigger_price % D("0.0001") == 0
+        assert trigger_price < floor <= trigger_price + D("0.0001")
+        assert ep_dict["breakdown_observation"] is None
+        unknown = await client.get("/api/screener/pbu-watch?episode_id=00000000-0000-0000-0000-000000000000")
+        assert unknown.status_code == 404
+        malformed = await client.get("/api/screener/pbu-watch?episode_id=E2EUSDT")
+        assert malformed.status_code == 422
 
         # Cycle 3 (t2): Closed post-entry bar hits target -> TARGET_REACHED, summary updated, cooldown blocks re-enroll
         hit_bar = Candle(
@@ -2046,8 +2216,16 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         assert snap3["active"] == []
         assert len(snap3["resolved"]) == 1
         assert snap3["resolved"][0]["state"] == "target_reached"
+        assert snap3["resolved"][0]["watchlist_status"] == "resolved"
         assert snap3["summary"]["target_reached"] == 1
         assert snap3["summary"]["by_tier"]["tier_a"]["positive_rate_pct"] == 100.0
+        resolved_detail = await client.get(detail_url)
+        assert resolved_detail.status_code == 200
+        assert resolved_detail.json()["episode"] == snap3["resolved"][0]
+        for price_key in ("entry_price", "stop_price", "target_price"):
+            assert resolved_detail.json()["episode"][price_key] == ep_dict[price_key]
+        assert resolved_detail.json()["episode"]["breakdown_trigger"] == trigger
+        assert resolved_detail.json()["episode"]["breakdown_observation"] is None
 
 
 def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
@@ -2058,6 +2236,9 @@ def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
     atlas_svc = compose["services"]["atlas"]
     env = atlas_svc["environment"]
     assert env["ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED"] == "${ATLAS_POST_BLOWOFF_UNWIND_WATCH_ENABLED:-true}"
+    assert env["ATLAS_PBU_MINUTE_OUTCOMES_ENABLED"] == "${ATLAS_PBU_MINUTE_OUTCOMES_ENABLED:-true}"
+    assert env["ATLAS_PBU_REBOUND_RESEARCH_ENABLED"] == "${ATLAS_PBU_REBOUND_RESEARCH_ENABLED:-true}"
+    assert env["ATLAS_PBU_HANDOFF_CAPTURE_ENABLED"] == "${ATLAS_PBU_HANDOFF_CAPTURE_ENABLED:-true}"
     assert env["ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES"] == "${ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES:-0}"
     assert atlas_svc["read_only"] is True
     assert atlas_svc["cap_drop"] == ["ALL"]
@@ -2066,6 +2247,9 @@ def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
     # Code-level Settings defaults remain safely disabled/strict when env is unset
     default_settings = Settings(_env_file=None)  # type: ignore[call-arg]
     assert default_settings.post_blowoff_unwind_watch_enabled is False
+    assert default_settings.pbu_minute_outcomes_enabled is False
+    assert default_settings.pbu_rebound_research_enabled is False
+    assert default_settings.pbu_handoff_capture_enabled is False
     assert default_settings.watchlist_unknown_telemetry_grace_cycles == 0
 
     proxy_read = Path("frontend/app/api/[...path]/route.ts").read_text()

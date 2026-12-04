@@ -87,6 +87,7 @@ export interface ChartProps {
   triggerBasis?: string;
   tickSize?: number;
   inspectCandles?: boolean;
+  shadowBracket?: boolean;
 }
 
 type PriceLine = ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]>;
@@ -100,6 +101,7 @@ function TradingChart({
   triggerBasis,
   tickSize,
   inspectCandles = false,
+  shadowBracket = false,
   pocPrice,
   vahPrice,
   valPrice,
@@ -812,7 +814,7 @@ function TradingChart({
       ? preservePublishedLevels
         ? breakoutTrigger
         : Number((breakoutTrigger * scaleFactor).toFixed(6))
-      : Number((currentPrice * 1.03).toFixed(6));
+      : shadowBracket ? 0 : Number((currentPrice * 1.03).toFixed(6));
     const effectiveTargets =
       targets && targets.length > 0
         ? targets.map((t) =>
@@ -865,7 +867,7 @@ function TradingChart({
           })
         );
       }
-      if (inspectCandles && analysis?.range) {
+      if (inspectCandles && !shadowBracket && analysis?.range) {
         const { high, low } = analysis.range;
         for (const level of [
           { price: high, color: "#f49d0d", title: "20-bar Breakout Ref." },
@@ -903,13 +905,15 @@ function TradingChart({
             lineWidth: 2,
             lineStyle: 2,
             axisLabelVisible: true,
-            title: isTriggered ? "LOCKED STOP LOSS" : "STOP LOSS",
+            title: shadowBracket ? "REFERENCE STOP" : isTriggered ? "LOCKED STOP LOSS" : "STOP LOSS",
           })
         );
       }
       if (effectiveEntry && effectiveEntry > 0) {
         const entryTitle =
-          isTriggered && triggerBasis === "retest"
+          shadowBracket
+            ? "REFERENCE ENTRY"
+            : isTriggered && triggerBasis === "retest"
             ? "TRIGGERED ENTRY (RETEST)"
             : preservePublishedLevels
               ? "SUGGESTED ENTRY"
@@ -926,8 +930,9 @@ function TradingChart({
         );
       }
       if (effectiveTrigger && effectiveTrigger > 0) {
-        const triggerTitle =
-          isTriggered && triggerBasis === "breakout"
+        const triggerTitle = shadowBracket
+          ? isTriggered ? "BREAKDOWN OBSERVED" : "1H BREAKDOWN TRIGGER"
+          : isTriggered && triggerBasis === "breakout"
             ? direction === "short"
               ? "TRIGGERED BREAKDOWN"
               : "TRIGGERED BREAKOUT"
@@ -954,7 +959,7 @@ function TradingChart({
               lineWidth: 1,
               lineStyle: 2,
               axisLabelVisible: true,
-              title: `TARGET ${idx + 1}`,
+            title: shadowBracket ? "REFERENCE TARGET" : `TARGET ${idx + 1}`,
             })
           );
         }
@@ -978,6 +983,7 @@ function TradingChart({
     candleInterval,
     candlesVersion,
     inspectCandles,
+    shadowBracket,
     analysis,
   ]);
 

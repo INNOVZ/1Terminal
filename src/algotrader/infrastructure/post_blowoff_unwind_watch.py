@@ -7,18 +7,23 @@ import os
 import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from algotrader.domain.models import Candle
+from algotrader.domain.pbu_rebound import PbuReboundEvidence
 from algotrader.domain.post_blowoff_unwind_watch import (
     POLICY_VERSION,
+    PbuBreakdownObservation,
+    PbuBreakdownTrigger,
     PbuTrack,
     PbuWatchEpisode,
     PbuWatchState,
 )
+from algotrader.domain.scan_observations import decode_value, encode_value
 
 
 class _SaveCancelledError(Exception):
@@ -168,6 +173,7 @@ class PostBlowoffUnwindWatchStore:
             "peak_mfe_pct": str(ep.peak_mfe_pct),
             "worst_mae_pct": str(ep.worst_mae_pct),
             "resolved_at": ep.resolved_at.isoformat() if ep.resolved_at else None,
+            "resolved_price_as_of": ep.resolved_price_as_of.isoformat() if ep.resolved_price_as_of else None,
             "resolved_price": str(ep.resolved_price) if ep.resolved_price is not None else None,
             "resolved_return_pct": (
                 str(ep.resolved_return_pct) if ep.resolved_return_pct is not None else None
@@ -178,12 +184,39 @@ class PostBlowoffUnwindWatchStore:
             "coverage_gap_reason": ep.coverage_gap_reason,
             "evaluation_count": ep.evaluation_count,
             "policy_version": ep.policy_version,
+            "breakdown_trigger": ep.breakdown_trigger.as_dict() if ep.breakdown_trigger else None,
+            "breakdown_observation": ep.breakdown_observation.as_dict() if ep.breakdown_observation else None,
+            "entry_minute_bars": encode_value(ep.entry_minute_bars) if ep.entry_minute_bars else None,
+            "minute_expiry_pending": ep.minute_expiry_pending,
         }
+        if ep.rebound_evidence is not None:
+            evidence = ep.rebound_evidence
+            raw["rebound_evidence"] = {
+                "version": evidence.version,
+                "relative_pp": str(evidence.relative_pp) if evidence.relative_pp is not None else None,
+                "taker_buy_sell_ratio": (
+                    str(evidence.taker_buy_sell_ratio) if evidence.taker_buy_sell_ratio is not None else None
+                ),
+                "signal_bar_closed_at": (
+                    evidence.signal_bar_closed_at.isoformat() if evidence.signal_bar_closed_at else None
+                ),
+            }
+            raw["outcome_measurement_version"] = ep.outcome_measurement_version
         return json.dumps(raw, sort_keys=True, allow_nan=False)
 
     @staticmethod
     def _deserialize_episode(payload: str) -> PbuWatchEpisode:
         d = json.loads(payload)
+        evidence = d.get("rebound_evidence")
+        rebound = (
+            PbuReboundEvidence(
+                evidence["version"],
+                Decimal(evidence["relative_pp"]) if evidence["relative_pp"] is not None else None,
+                Decimal(evidence["taker_buy_sell_ratio"]) if evidence["taker_buy_sell_ratio"] is not None else None,
+                datetime.fromisoformat(evidence["signal_bar_closed_at"]) if evidence["signal_bar_closed_at"] else None,
+            )
+            if evidence is not None else None
+        )
         return PbuWatchEpisode(
             episode_id=str(d["episode_id"]),
             symbol=str(d["symbol"]),
@@ -248,6 +281,10 @@ class PostBlowoffUnwindWatchStore:
             resolved_price=(
                 Decimal(str(d["resolved_price"])) if d.get("resolved_price") is not None else None
             ),
+            resolved_price_as_of=(
+                datetime.fromisoformat(d["resolved_price_as_of"]).astimezone(UTC)
+                if d.get("resolved_price_as_of") else None
+            ),
             resolved_return_pct=(
                 Decimal(str(d["resolved_return_pct"]))
                 if d.get("resolved_return_pct") is not None
@@ -259,7 +296,53 @@ class PostBlowoffUnwindWatchStore:
             coverage_gap_reason=d.get("coverage_gap_reason"),
             evaluation_count=int(d.get("evaluation_count", 1)),
             policy_version=str(d.get("policy_version", POLICY_VERSION)),
+            breakdown_trigger=(
+                PbuBreakdownTrigger.from_dict(d["breakdown_trigger"])
+                if d.get("breakdown_trigger") is not None else None
+            ),
+            breakdown_observation=(
+                PbuBreakdownObservation.from_dict(d["breakdown_observation"])
+                if d.get("breakdown_observation") is not None else None
+            ),
+            entry_minute_bars=tuple(
+                bar for bar in (decode_value(d["entry_minute_bars"]) if d.get("entry_minute_bars") else ())
+                if isinstance(bar, Candle)
+            ),
+            minute_expiry_pending=bool(d.get("minute_expiry_pending", False)),
+            rebound_evidence=rebound,
+            outcome_measurement_version=d.get("outcome_measurement_version"),
         )
+
+    @classmethod
+    def read_research_window(
+        cls, path: Path, *, start: datetime, end: datetime,
+    ) -> list[PbuWatchEpisode]:
+        """Read a single SQLite snapshot of the retained ledger, without initializing the store."""
+        if start.utcoffset() is None or end.utcoffset() is None:
+            raise ValueError("research window must use timezone-aware timestamps")
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+        if start >= end:
+            raise ValueError("research window must have a positive duration")
+        # The read limit guards against accidental use of an unrelated or unbounded ledger.
+        limit = 4096
+        with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                """
+                SELECT payload, state FROM pbu_shadow_episodes
+                WHERE enrolled_at >= ? AND enrolled_at < ?
+                ORDER BY enrolled_at, episode_id LIMIT ?
+                """,
+                (start.isoformat(), end.isoformat(), limit + 1),
+            ).fetchall()
+        if len(rows) > limit:
+            raise ValueError("research window exceeds the retained-ledger read limit")
+        episodes = []
+        for payload, state in rows:
+            episode = cls._deserialize_episode(payload)
+            if episode.state.value != state:
+                raise ValueError(f"inconsistent PBU episode state: {episode.episode_id}")
+            episodes.append(episode)
+        return episodes
 
     def active_episodes(self) -> list[PbuWatchEpisode]:
         with self._lock, self._connect() as conn:
@@ -268,6 +351,14 @@ class PostBlowoffUnwindWatchStore:
                 (PbuWatchState.WATCHING.value,),
             ).fetchall()
         return [self._deserialize_episode(row["payload"]) for row in rows]
+
+    def get_episode(self, episode_id: str) -> PbuWatchEpisode | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM pbu_shadow_episodes WHERE episode_id = ?",
+                (episode_id,),
+            ).fetchone()
+        return self._deserialize_episode(row["payload"]) if row is not None else None
 
     def latest_enrolled_by_symbol(self) -> dict[str, datetime]:
         with self._lock, self._connect() as conn:
