@@ -88,6 +88,7 @@ export interface ChartProps {
   tickSize?: number;
   inspectCandles?: boolean;
   shadowBracket?: boolean;
+  stagedBracket?: boolean;
 }
 
 type PriceLine = ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]>;
@@ -102,6 +103,7 @@ function TradingChart({
   tickSize,
   inspectCandles = false,
   shadowBracket = false,
+  stagedBracket = false,
   pocPrice,
   vahPrice,
   valPrice,
@@ -905,13 +907,15 @@ function TradingChart({
             lineWidth: 2,
             lineStyle: 2,
             axisLabelVisible: true,
-            title: shadowBracket ? "REFERENCE STOP" : isTriggered ? "LOCKED STOP LOSS" : "STOP LOSS",
+            title: stagedBracket ? "EST. STOP" : shadowBracket ? "REFERENCE STOP" : isTriggered ? "LOCKED STOP LOSS" : "STOP LOSS",
           })
         );
       }
       if (effectiveEntry && effectiveEntry > 0) {
         const entryTitle =
-          shadowBracket
+          stagedBracket
+            ? "EST. ENTRY"
+            : shadowBracket
             ? "REFERENCE ENTRY"
             : isTriggered && triggerBasis === "retest"
             ? "TRIGGERED ENTRY (RETEST)"
@@ -930,7 +934,9 @@ function TradingChart({
         );
       }
       if (effectiveTrigger && effectiveTrigger > 0) {
-        const triggerTitle = shadowBracket
+        const triggerTitle = stagedBracket
+          ? "EST. TRIGGER (UNFROZEN)"
+          : shadowBracket
           ? isTriggered ? "BREAKDOWN OBSERVED" : "1H BREAKDOWN TRIGGER"
           : isTriggered && triggerBasis === "breakout"
             ? direction === "short"
@@ -952,7 +958,15 @@ function TradingChart({
       }
       (effectiveTargets || []).forEach((t, idx) => {
         if (t > 0) {
-          const targetTitle = shadowBracket
+          const targetTitle = stagedBracket
+            ? effectiveTargets.length === 3
+              ? idx === 0
+                ? "EST. T1 (1R)"
+                : idx === 1
+                  ? "EST. T2 (2R)"
+                  : "EST. T3 (3R)"
+              : `EST. T${idx + 1}`
+            : shadowBracket
             ? effectiveTargets.length === 3
               ? idx === 0
                 ? "TARGET 1 (1R)"
@@ -993,6 +1007,7 @@ function TradingChart({
     candlesVersion,
     inspectCandles,
     shadowBracket,
+    stagedBracket,
     analysis,
   ]);
 

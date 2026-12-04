@@ -38,6 +38,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
+    is_actionable_pbu_watchlist_stage,
     select_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
@@ -604,17 +605,14 @@ class PostBlowoffUnwindWatchService:
                         continue
                     active_symbols.add(symbol)
                     stage_checklist = build_pbu_stage_checklist(row)
+                    is_wl_stage = is_actionable_pbu_watchlist_stage(row)
                     stages.append({
                         "symbol": symbol,
                         "stage": row["stage"],
                         "reason": row["reason"],
                         "observed_at": observed_at.isoformat(),
                         "expires_at": (observed_at + self._watchlist_max_age).isoformat(),
-                        "radar_lane": (
-                            "WATCHLIST"
-                            if row["stage"] == PbuFunnelStage.EXHAUSTION_STAGING.value
-                            else "SHADOW_ONLY"
-                        ),
+                        "radar_lane": "WATCHLIST" if is_wl_stage else "SHADOW_ONLY",
                         "last_price": row.get("last_price"),
                         "tick_size": row.get("tick_size"),
                         "projected_entry": row.get("projected_entry"),
@@ -636,6 +634,18 @@ class PostBlowoffUnwindWatchService:
                         "gates_passed": sum(1 for item in stage_checklist if item.get("passed") is True),
                         "gates_total": len(stage_checklist),
                     })
+
+                def _stage_sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+                    lane_rank = 0 if item.get("radar_lane") == "WATCHLIST" else 1
+                    px = item.get("last_price")
+                    e20 = item.get("ema20_1h")
+                    if isinstance(px, (int, float)) and isinstance(e20, (int, float)) and px > 0 and e20 > 0:
+                        dist_e20 = abs((e20 - px) / e20)
+                    else:
+                        dist_e20 = 9.99
+                    return (lane_rank, dist_e20, str(item.get("symbol", "")))
+
+                stages.sort(key=_stage_sort_key)
         return {
             "enabled": bool(self.settings.post_blowoff_unwind_watch_enabled),
             "shadow_only": True,

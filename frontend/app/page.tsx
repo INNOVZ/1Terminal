@@ -2389,6 +2389,7 @@ function RadarPageContent() {
                 symbol={inspectedView.symbol}
                 direction={pbuView || activePbuStage ? "short" : "long"}
                 shadowBracket={Boolean(pbuView || activePbuStage)}
+                stagedBracket={Boolean(!pbuView && activePbuStage)}
                 isTriggered={Boolean(pbuView?.episode.breakdown_observation)}
                 triggerBasis={pbuView?.episode.breakdown_observation ? "breakout" : undefined}
                 preservePublishedLevels={true}

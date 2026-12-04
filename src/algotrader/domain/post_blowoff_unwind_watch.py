@@ -132,7 +132,7 @@ class PbuWatchPolicy:
     horizon_hours: int = 24
     cooldown_hours: int = 48
     # Bounded capacities
-    max_active_watches: int = 20
+    max_active_watches: int = 30
     max_candidates_per_cycle: int = 40
     stage0_loser_slots: int = 25
     stage0_gainer_slots: int = 10
@@ -846,6 +846,37 @@ PBU_GRADUATION_WAIT_HOURS = Decimal("4.0")
 PBU_GRADUATION_MIN_NET_RR = Decimal("1.50")
 PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
 PBU_GRADUATION_FRICTION = Decimal("0.002")
+PBU_WATCHLIST_STAGE_MIN_DRAWDOWN_PCT = Decimal("-50.0")
+PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT = Decimal("8.0")
+
+
+def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
+    """Return True iff a staged PBU candidate is coiled near 1H EMA20 (not capitulated/oversold/rebounding)."""
+    if row.get("stage") != PbuFunnelStage.EXHAUSTION_STAGING.value:
+        return False
+    if row.get("reason") != "awaiting_ordered_ema20_retest":
+        return False
+    rsi_val = row.get("rsi_1h")
+    if isinstance(rsi_val, (int, float)) and rsi_val < 30.0:
+        return False
+    dd_val = row.get("drawdown_from_peak_pct")
+    if isinstance(dd_val, (int, float)) and Decimal(str(dd_val)) < PBU_WATCHLIST_STAGE_MIN_DRAWDOWN_PCT:
+        return False
+    rel_btc = row.get("rel_ret_6h_vs_btc")
+    if isinstance(rel_btc, (int, float)) and Decimal(str(rel_btc)) >= PBU_GRADUATION_MAX_REL_6H_PP:
+        return False
+    last_px = row.get("last_price")
+    ema20 = row.get("ema20_1h")
+    if (
+        isinstance(last_px, (int, float))
+        and isinstance(ema20, (int, float))
+        and last_px > 0
+        and ema20 > 0
+    ):
+        below_ema20_pct = (ema20 - last_px) / ema20 * 100.0
+        if Decimal(str(below_ema20_pct)) > PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT:
+            return False
+    return True
 
 
 def _pbu_remaining_net_rr(

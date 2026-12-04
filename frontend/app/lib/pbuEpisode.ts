@@ -149,7 +149,21 @@ export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
 
 export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
   if (stage.radar_lane === "SHADOW_ONLY") return false;
-  return stage.stage === "exhaustion_staging";
+  if (stage.stage !== "exhaustion_staging") return false;
+  if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
+  if (typeof stage.rsi_1h === "number" && stage.rsi_1h < 30) return false;
+  if (typeof stage.drawdown_from_peak_pct === "number" && stage.drawdown_from_peak_pct < -50) return false;
+  if (typeof stage.rel_ret_6h_vs_btc === "number" && stage.rel_ret_6h_vs_btc >= 3) return false;
+  if (
+    typeof stage.last_price === "number" &&
+    typeof stage.ema20_1h === "number" &&
+    stage.last_price > 0 &&
+    stage.ema20_1h > 0 &&
+    ((stage.ema20_1h - stage.last_price) / stage.ema20_1h) * 100 > 8
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function pbuEffectiveTargets(episode: {

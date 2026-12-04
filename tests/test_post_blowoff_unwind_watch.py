@@ -2482,3 +2482,30 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert len(view["episode"]["targets"]) == 3
     # Expired episode never stays ON_RADAR
     assert pbu_radar_lane(live_ep, current_policy_version=ep.policy_version, now=live_ep.expires_at + timedelta(seconds=1)) == "SHADOW_ONLY"
+
+    # 6. Anti-capitulation & coiling hygiene on staged Watchlist items (blocks AIAUSDT-class cliffs & rebounds)
+    from algotrader.domain.post_blowoff_unwind_watch import is_actionable_pbu_watchlist_stage
+
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "rsi_1h": 41.1, "drawdown_from_peak_pct": -23.0, "rel_ret_6h_vs_btc": -0.62,
+        "last_price": 0.2307, "ema20_1h": 0.2383,
+    }) is True
+    # Oversold vertical capitulation cliff (RSI 18.6, -55.7% dd, -16.3% below EMA20) is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "oversold_awaiting_bounce",
+        "rsi_1h": 18.6, "drawdown_from_peak_pct": -55.7, "rel_ret_6h_vs_btc": -6.34,
+        "last_price": 0.03096, "ema20_1h": 0.03699,
+    }) is False
+    # Overextended > 8% below 1H EMA20 is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "rsi_1h": 30.7, "drawdown_from_peak_pct": -46.6, "rel_ret_6h_vs_btc": -2.45,
+        "last_price": 0.0003854, "ema20_1h": 0.0004210,
+    }) is False
+    # Rebound-vetoed staging (>= +3pp vs BTC) is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "rsi_1h": 45.4, "drawdown_from_peak_pct": -24.9, "rel_ret_6h_vs_btc": 5.15,
+        "last_price": 0.03745, "ema20_1h": 0.03818,
+    }) is False
