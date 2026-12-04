@@ -295,12 +295,20 @@ class PbuEvaluation:
     projected_levels: Mapping[str, Any] | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
+        below_ema80 = bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
+        inferred_tier = self.conviction_tier
+        if inferred_tier is None and below_ema80 is not None and self.volume_decay_ratio is not None:
+            inferred_tier = (
+                "tier_a"
+                if (below_ema80 and self.volume_decay_ratio <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay)
+                else "tier_b"
+            )
         payload: dict[str, Any] = {
             "symbol": self.symbol,
             "base_asset": base_asset,
             "stage": self.stage.value,
             "reason": self.reason,
-            "conviction_tier": self.conviction_tier,
+            "conviction_tier": inferred_tier,
             "last_price": float(last_price),
             "peak_price": float(self.peak_price) if self.peak_price is not None else None,
             "hours_since_peak": self.hours_since_peak,
@@ -846,15 +854,35 @@ PBU_GRADUATION_WAIT_HOURS = Decimal("4.0")
 PBU_GRADUATION_MIN_NET_RR = Decimal("1.50")
 PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
 PBU_GRADUATION_FRICTION = Decimal("0.002")
+PBU_GRADUATION_MIN_PRIOR_PUMP_PCT = Decimal("20.0")
 PBU_WATCHLIST_STAGE_MIN_DRAWDOWN_PCT = Decimal("-50.0")
 PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT = Decimal("8.0")
+PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT = Decimal("10.0")
 
 
 def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
-    """Return True iff a staged PBU candidate is coiled near 1H EMA20 (not capitulated/oversold/rebounding)."""
+    """Return True iff a staged PBU candidate is a Tier-A post-blowoff top gainer coiled near 1H EMA20."""
     if row.get("stage") != PbuFunnelStage.EXHAUSTION_STAGING.value:
         return False
     if row.get("reason") != "awaiting_ordered_ema20_retest":
+        return False
+    # Require genuine prior top-gainer blow-off pump (>= +20%)
+    pump_val = row.get("pre_peak_pump_pct")
+    if not isinstance(pump_val, (int, float)) or Decimal(str(pump_val)) < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
+        return False
+    # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
+    tier = row.get("conviction_tier")
+    below_ema80 = row.get("below_ema80")
+    vol_decay = row.get("volume_decay_ratio")
+    is_tier_a = (
+        tier == "tier_a"
+        or (
+            below_ema80 is True
+            and isinstance(vol_decay, (int, float))
+            and Decimal(str(vol_decay)) <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay
+        )
+    )
+    if not is_tier_a:
         return False
     rsi_val = row.get("rsi_1h")
     if isinstance(rsi_val, (int, float)) and rsi_val < 30.0:
@@ -874,7 +902,12 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
         and ema20 > 0
     ):
         below_ema20_pct = (ema20 - last_px) / ema20 * 100.0
-        if Decimal(str(below_ema20_pct)) > PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT:
+        max_below = (
+            PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT
+            if Decimal(str(pump_val)) >= DEFAULT_PBU_POLICY.steep_blowoff_min_pump_pct
+            else PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT
+        )
+        if Decimal(str(below_ema20_pct)) > max_below:
             return False
     return True
 
@@ -932,6 +965,10 @@ def evaluate_pbu_radar_graduation(
         return "SHADOW_ONLY", "coverage_or_policy_ineligible", rem_rr
     if episode.breakdown_trigger is None:
         return "SHADOW_ONLY", "no_frozen_breakdown_trigger", rem_rr
+    if episode.conviction_tier != "tier_a":
+        return "SHADOW_ONLY", "tier_b_shadow_only", rem_rr
+    if episode.pre_peak_pump_pct < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
+        return "SHADOW_ONLY", "prior_pump_below_20pct", rem_rr
     if (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
@@ -1019,6 +1056,7 @@ def build_pbu_episode_checklist(
     }
 
     is_tier_a = episode.conviction_tier == "tier_a"
+    has_prior_pump = episode.pre_peak_pump_pct >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
     decay_txt = (
         f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
         if episode.volume_decay_ratio is not None
@@ -1029,18 +1067,20 @@ def build_pbu_episode_checklist(
         if episode.rel_ret_6h_vs_btc is not None
         else "6h vs BTC N/A"
     )
+    pump_txt = f"Pump +{float(episode.pre_peak_pump_pct):.1f}%"
     rebound_vetoed = (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
     )
+    gate3_ok = is_tier_a and has_prior_pump and not rebound_vetoed
     gate3 = {
-        "title": "Rebound Guard & Exhaustion",
-        "passed": not rebound_vetoed,
-        "status": "failed" if rebound_vetoed else "passed",
+        "title": "Tier-A Blow-Off & Rebound Guard",
+        "passed": gate3_ok,
+        "status": "passed" if gate3_ok else "failed",
         "detail": (
-            f"Rebound veto (>= +3pp vs BTC) · {btc_txt} · {decay_txt}"
+            f"Rebound veto (>= +3pp vs BTC) · {btc_txt} · {pump_txt} · {decay_txt}"
             if rebound_vetoed
-            else f"{'TIER A' if is_tier_a else 'TIER B'} · {btc_txt} (< +3pp guard) · {decay_txt}"
+            else f"{'TIER A' if is_tier_a else 'TIER B (Shadow only)'} · {pump_txt} · {decay_txt} · {btc_txt}"
         ),
     }
 
@@ -1157,15 +1197,35 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             + (f" · 1H RSI {rsi_val}" if rsi_val is not None else "")
         ),
     }
-    gate3_ok = is_staging and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
+    pump_val = row.get("pre_peak_pump_pct")
+    vol_dec = row.get("volume_decay_ratio")
+    below_ema80 = row.get("below_ema80")
+    is_tier_a = (
+        row.get("conviction_tier") == "tier_a"
+        or (
+            below_ema80 is True
+            and isinstance(vol_dec, (int, float))
+            and Decimal(str(vol_dec)) <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay
+        )
+    )
+    has_pump = isinstance(pump_val, (int, float)) and Decimal(str(pump_val)) >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
+    rebound_vetoed = isinstance(btc_val, (int, float)) and Decimal(str(btc_val)) >= PBU_GRADUATION_MAX_REL_6H_PP
+    gate3_ok = (
+        is_staging
+        and is_tier_a
+        and has_pump
+        and not rebound_vetoed
+        and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
+    )
+    pump_txt = f"Pump +{pump_val:.1f}%" if isinstance(pump_val, (int, float)) else "Pump N/A"
+    dec_txt = f"Vol decay {vol_dec:.2f}×" if isinstance(vol_dec, (int, float)) else "Vol decay N/A"
+    btc_txt = f"6h vs BTC {btc_val:+.1f} pp" if isinstance(btc_val, (int, float)) else "6h vs BTC N/A"
     gate3 = {
-        "title": "Exhaustion & Conviction",
+        "title": "Tier-A Blow-Off & Rebound Guard",
         "passed": gate3_ok,
         "status": "passed" if gate3_ok else ("unknown" if row.get("reason") == "market_breadth_unavailable" else "failed"),
         "detail": (
-            f"Liquidity >= $20M · 6h vs BTC {btc_val:+.1f} pp"
-            if isinstance(btc_val, (int, float))
-            else "Liquidity >= $20M · Monitoring volume exhaustion"
+            f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {dec_txt} · {btc_txt}"
         ),
     }
     has_proj = isinstance(proj_trigger, (int, float)) and proj_trigger > 0

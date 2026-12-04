@@ -2367,7 +2367,14 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     )
     assert confirm_ev.qualified is True and confirm_ev.breakdown_trigger is not None
     ep = create_pbu_episode(symbol="GRDUSDT", base_asset="GRD", evaluation=confirm_ev, now=T0)
-    ep = replace(ep, rel_ret_6h_vs_btc=D("-2.5"))
+    ep = replace(
+        ep,
+        conviction_tier="tier_a",
+        below_ema80=True,
+        volume_decay_ratio=D("0.35"),
+        pre_peak_pump_pct=D("42.0"),
+        rel_ret_6h_vs_btc=D("-2.5"),
+    )
     ep_dict = ep.as_dict()
     assert len(ep_dict["targets"]) == 3
     assert ep_dict["targets"][1] == ep_dict["target_price"]
@@ -2387,7 +2394,19 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert expired_wait_lane == "SHADOW_ONLY"
     assert expired_wait_reason == "breakdown_window_4h_expired"
 
-    # 3c. Rebound veto (>= +3pp vs BTC) and legacy missing-trigger episodes stay SHADOW_ONLY
+    # 3c. TIER B, non-top-gainer (<20% pump), rebound veto (>= +3pp), and legacy missing-trigger stay SHADOW_ONLY
+    tier_b_lane, tier_b_reason, _ = evaluate_pbu_radar_graduation(
+        replace(ep, conviction_tier="tier_b"),
+        current_policy_version=ep.policy_version,
+        now=T0 + timedelta(minutes=5),
+    )
+    assert tier_b_lane == "SHADOW_ONLY" and tier_b_reason == "tier_b_shadow_only"
+    low_pump_lane, low_pump_reason, _ = evaluate_pbu_radar_graduation(
+        replace(ep, pre_peak_pump_pct=D("8.5")),
+        current_policy_version=ep.policy_version,
+        now=T0 + timedelta(minutes=5),
+    )
+    assert low_pump_lane == "SHADOW_ONLY" and low_pump_reason == "prior_pump_below_20pct"
     vetoed_lane, vetoed_reason, _ = evaluate_pbu_radar_graduation(
         replace(ep, rel_ret_6h_vs_btc=D("4.5")),
         current_policy_version=ep.policy_version,
@@ -2483,29 +2502,48 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     # Expired episode never stays ON_RADAR
     assert pbu_radar_lane(live_ep, current_policy_version=ep.policy_version, now=live_ep.expires_at + timedelta(seconds=1)) == "SHADOW_ONLY"
 
-    # 6. Anti-capitulation & coiling hygiene on staged Watchlist items (blocks AIAUSDT-class cliffs & rebounds)
+    # 6. TIER-A Top-Gainer blow-off hygiene on staged Watchlist items (blocks non-gainers, TIER B, cliffs & rebounds)
     from algotrader.domain.post_blowoff_unwind_watch import is_actionable_pbu_watchlist_stage
 
+    # Clean TIER A post-blowoff top gainer (MAGMAUSDT class: +28.6% pump, <EMA80, vdec 0.15, -2.3% below EMA20)
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 28.6, "below_ema80": True, "volume_decay_ratio": 0.152,
         "rsi_1h": 41.1, "drawdown_from_peak_pct": -23.0, "rel_ret_6h_vs_btc": -0.62,
         "last_price": 0.2307, "ema20_1h": 0.2383,
     }) is True
-    # Oversold vertical capitulation cliff (RSI 18.6, -55.7% dd, -16.3% below EMA20) is blocked!
-    assert is_actionable_pbu_watchlist_stage({
-        "stage": "exhaustion_staging", "reason": "oversold_awaiting_bounce",
-        "rsi_1h": 18.6, "drawdown_from_peak_pct": -55.7, "rel_ret_6h_vs_btc": -6.34,
-        "last_price": 0.03096, "ema20_1h": 0.03699,
-    }) is False
-    # Overextended > 8% below 1H EMA20 is blocked!
+    # Massive >=60% blow-off top gainer (MEMEUSDT class: +151.6% pump, TIER A vdec 0.044, -8.3% <= 10% below EMA20)
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 151.6, "below_ema80": True, "volume_decay_ratio": 0.044,
         "rsi_1h": 30.7, "drawdown_from_peak_pct": -46.6, "rel_ret_6h_vs_btc": -2.45,
-        "last_price": 0.0003854, "ema20_1h": 0.0004210,
+        "last_price": 0.0003854, "ema20_1h": 0.0004203,
+    }) is True
+    # Non-top-gainer slow bleed (GRAMUSDT class: only +5.5% prior pump) is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 5.5, "below_ema80": True, "volume_decay_ratio": 0.376,
+        "rsi_1h": 34.3, "drawdown_from_peak_pct": -18.4, "rel_ret_6h_vs_btc": 0.18,
+        "last_price": 0.8255, "ema20_1h": 0.8415,
+    }) is False
+    # TIER B (volume_decay_ratio > 0.70) is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 35.0, "below_ema80": True, "volume_decay_ratio": 1.25,
+        "rsi_1h": 40.0, "drawdown_from_peak_pct": -22.0, "rel_ret_6h_vs_btc": -1.0,
+        "last_price": 1.00, "ema20_1h": 1.03,
+    }) is False
+    # Oversold vertical capitulation cliff (AIAUSDT class: RSI 18.6, -55.7% dd, -16.3% below EMA20) is blocked!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "oversold_awaiting_bounce",
+        "pre_peak_pump_pct": 17.4, "below_ema80": True, "volume_decay_ratio": 1.484,
+        "rsi_1h": 18.6, "drawdown_from_peak_pct": -55.7, "rel_ret_6h_vs_btc": -6.34,
+        "last_price": 0.03096, "ema20_1h": 0.03699,
     }) is False
     # Rebound-vetoed staging (>= +3pp vs BTC) is blocked!
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 49.1, "below_ema80": True, "volume_decay_ratio": 0.126,
         "rsi_1h": 45.4, "drawdown_from_peak_pct": -24.9, "rel_ret_6h_vs_btc": 5.15,
         "last_price": 0.03745, "ema20_1h": 0.03818,
     }) is False

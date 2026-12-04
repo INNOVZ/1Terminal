@@ -98,6 +98,8 @@ export interface PbuWatchlistStage {
   projected_targets?: number[] | null;
   risk_pct?: number | null;
   risk_reward_ratio?: number | null;
+  conviction_tier?: "tier_a" | "tier_b" | string | null;
+  pre_peak_pump_pct?: number | null;
   drawdown_from_peak_pct?: number | null;
   range_48h_pct?: number | null;
   rsi_1h?: number | null;
@@ -151,6 +153,18 @@ export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
   if (stage.radar_lane === "SHADOW_ONLY") return false;
   if (stage.stage !== "exhaustion_staging") return false;
   if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
+  if (typeof stage.pre_peak_pump_pct === "number" && stage.pre_peak_pump_pct < 20) return false;
+  const isTierA =
+    stage.conviction_tier === "tier_a" ||
+    (stage.below_ema80 === true &&
+      typeof stage.volume_decay_ratio === "number" &&
+      stage.volume_decay_ratio <= 0.7);
+  if (
+    (stage.conviction_tier !== undefined && stage.conviction_tier !== null) ||
+    stage.below_ema80 !== undefined
+  ) {
+    if (!isTierA) return false;
+  }
   if (typeof stage.rsi_1h === "number" && stage.rsi_1h < 30) return false;
   if (typeof stage.drawdown_from_peak_pct === "number" && stage.drawdown_from_peak_pct < -50) return false;
   if (typeof stage.rel_ret_6h_vs_btc === "number" && stage.rel_ret_6h_vs_btc >= 3) return false;
@@ -158,10 +172,10 @@ export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
     typeof stage.last_price === "number" &&
     typeof stage.ema20_1h === "number" &&
     stage.last_price > 0 &&
-    stage.ema20_1h > 0 &&
-    ((stage.ema20_1h - stage.last_price) / stage.ema20_1h) * 100 > 8
+    stage.ema20_1h > 0
   ) {
-    return false;
+    const maxBelow = typeof stage.pre_peak_pump_pct === "number" && stage.pre_peak_pump_pct >= 60 ? 10 : 8;
+    if (((stage.ema20_1h - stage.last_price) / stage.ema20_1h) * 100 > maxBelow) return false;
   }
   return true;
 }

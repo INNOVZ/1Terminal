@@ -973,13 +973,13 @@ const PbuStageCard = memo(function PbuStageCard({
             fontFamily: "var(--font-mono)",
             padding: "1px 5px",
             borderRadius: "4px",
-            color: isStaging ? "#facc15" : "#94a3b8",
-            background: isStaging ? "rgba(250, 204, 21, 0.12)" : "rgba(148, 163, 184, 0.12)",
-            border: `1px solid ${isStaging ? "rgba(250, 204, 21, 0.32)" : "rgba(148, 163, 184, 0.24)"}`,
+            color: "#e9d5ff",
+            background: "rgba(139, 92, 246, 0.22)",
+            border: "1px solid rgba(167, 139, 250, 0.42)",
             flexShrink: 0,
           }}
         >
-          {isStaging ? "STAGING" : "EARLY"}
+          TIER A
         </span>
       </div>
 
@@ -1001,6 +1001,9 @@ const PbuStageCard = memo(function PbuStageCard({
             whiteSpace: "nowrap",
           }}
         >
+          {typeof item.pre_peak_pump_pct === "number"
+            ? `+${item.pre_peak_pump_pct.toFixed(0)}% pump · `
+            : ""}
           {item.reason.replaceAll("_", " ")}
         </span>
         {displayPrice !== null && displayPrice > 0 && (

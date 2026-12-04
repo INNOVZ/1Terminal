@@ -360,6 +360,14 @@ export default function PbuEpisodePanel({
           }}
         >
           <div style={rowStyle}>
+            <span style={{ color: "#94a3b8" }}>Prior blow-off pump</span>
+            <strong style={{ color: "#e9d5ff" }}>
+              {typeof staged.pre_peak_pump_pct === "number"
+                ? `+${staged.pre_peak_pump_pct.toFixed(1)}% · TIER A`
+                : "TIER A"}
+            </strong>
+          </div>
+          <div style={rowStyle}>
             <span style={{ color: "#94a3b8" }}>Peak drawdown</span>
             <span>{percent(staged.drawdown_from_peak_pct)}</span>
           </div>

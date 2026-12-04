@@ -621,6 +621,8 @@ class PostBlowoffUnwindWatchService:
                         "projected_targets": row.get("projected_targets"),
                         "risk_pct": row.get("risk_pct"),
                         "risk_reward_ratio": row.get("risk_reward_ratio"),
+                        "conviction_tier": row.get("conviction_tier"),
+                        "pre_peak_pump_pct": row.get("pre_peak_pump_pct"),
                         "drawdown_from_peak_pct": row.get("drawdown_from_peak_pct"),
                         "range_48h_pct": row.get("range_48h_pct"),
                         "rsi_1h": row.get("rsi_1h"),

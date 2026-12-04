@@ -95,6 +95,10 @@ test("isPbuRadarGraduated & isPbuMainWatchlist* separate Radar, coiled Watchlist
       observed_at: "2026-12-04T10:00:00+00:00",
       expires_at: "2026-12-04T11:15:00+00:00",
       radar_lane: "WATCHLIST",
+      conviction_tier: "tier_a",
+      pre_peak_pump_pct: 28.6,
+      below_ema80: true,
+      volume_decay_ratio: 0.152,
       rsi_1h: 41.1,
       drawdown_from_peak_pct: -23.0,
       rel_ret_6h_vs_btc: -0.62,
@@ -102,6 +106,24 @@ test("isPbuRadarGraduated & isPbuMainWatchlist* separate Radar, coiled Watchlist
       ema20_1h: 0.2383,
     }),
     true,
+  );
+  assert.equal(
+    isPbuMainWatchlistStage({
+      symbol: "GRAMUSDT",
+      stage: "exhaustion_staging",
+      reason: "awaiting_ordered_ema20_retest",
+      observed_at: "2026-12-04T10:00:00+00:00",
+      expires_at: "2026-12-04T11:15:00+00:00",
+      conviction_tier: "tier_a",
+      pre_peak_pump_pct: 5.5,
+      below_ema80: true,
+      volume_decay_ratio: 0.376,
+      rsi_1h: 34.3,
+      drawdown_from_peak_pct: -18.4,
+      last_price: 0.8255,
+      ema20_1h: 0.8415,
+    }),
+    false,
   );
   assert.equal(
     isPbuMainWatchlistStage({
