@@ -952,6 +952,15 @@ function TradingChart({
       }
       (effectiveTargets || []).forEach((t, idx) => {
         if (t > 0) {
+          const targetTitle = shadowBracket
+            ? effectiveTargets.length === 3
+              ? idx === 0
+                ? "TARGET 1 (1R)"
+                : idx === 1
+                  ? "TARGET 2 (2R)"
+                  : "TARGET 3 (3R)"
+              : `TARGET ${idx + 1}`
+            : `TARGET ${idx + 1}`;
           priceLinesRef.current.push(
             series.createPriceLine({
               price: t,
@@ -959,7 +968,7 @@ function TradingChart({
               lineWidth: 1,
               lineStyle: 2,
               axisLabelVisible: true,
-            title: shadowBracket ? "REFERENCE TARGET" : `TARGET ${idx + 1}`,
+              title: targetTitle,
             })
           );
         }

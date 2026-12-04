@@ -32,9 +32,12 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     PbuWatchPolicy,
     PbuWatchState,
     advance_pbu_episode,
+    build_pbu_episode_checklist,
+    build_pbu_stage_checklist,
     compute_market_breadth_24h_pct,
     create_pbu_episode,
     evaluate_pbu_candidate,
+    pbu_radar_lane,
     select_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
@@ -523,6 +526,27 @@ class PostBlowoffUnwindWatchService:
     def _watchlist_max_age(self) -> timedelta:
         return timedelta(hours=self.settings.screener_interval_hours, minutes=15)
 
+    def _decorate_episode(self, episode: PbuWatchEpisode, now: datetime) -> dict[str, Any]:
+        checklist = build_pbu_episode_checklist(
+            episode,
+            current_policy_version=self.policy.version,
+            now=now,
+        )
+        gates_passed = sum(1 for item in checklist if item.get("passed") is True)
+        lane = pbu_radar_lane(
+            episode,
+            current_policy_version=self.policy.version,
+            now=now,
+        )
+        return {
+            **episode.as_dict(),
+            "watchlist_status": self._watchlist_status(episode, now),
+            "radar_lane": lane,
+            "checklist": checklist,
+            "gates_passed": gates_passed,
+            "gates_total": len(checklist),
+        }
+
     def episode_view(self, episode_id: str) -> dict[str, Any] | None:
         episode = self.store.get_episode(episode_id)
         if episode is None:
@@ -530,10 +554,7 @@ class PostBlowoffUnwindWatchService:
         return {
             "record_kind": "pbu_shadow_episode",
             "current_policy_version": self.policy.version,
-            "episode": {
-                **episode.as_dict(),
-                "watchlist_status": self._watchlist_status(episode, datetime.now(UTC)),
-            },
+            "episode": self._decorate_episode(episode, datetime.now(UTC)),
         }
 
     def snapshot(self, *, limit: int = 100) -> dict[str, Any]:
@@ -547,12 +568,9 @@ class PostBlowoffUnwindWatchService:
                 combined.append(ep)
                 seen.add(ep.episode_id)
         now = datetime.now(UTC)
-        active = [
-            {**ep.as_dict(), "watchlist_status": self._watchlist_status(ep, now)}
-            for ep in active_eps
-        ]
+        active = [self._decorate_episode(ep, now) for ep in active_eps]
         resolved = [
-            {**ep.as_dict(), "watchlist_status": "resolved"}
+            self._decorate_episode(ep, now)
             for ep in combined if ep.state is not PbuWatchState.WATCHING
         ]
         latest = self.store.latest_cycle()
@@ -583,12 +601,34 @@ class PostBlowoffUnwindWatchService:
                     if symbol in active_symbols:
                         continue
                     active_symbols.add(symbol)
+                    stage_checklist = build_pbu_stage_checklist(row)
                     stages.append({
                         "symbol": symbol,
                         "stage": row["stage"],
                         "reason": row["reason"],
                         "observed_at": observed_at.isoformat(),
                         "expires_at": (observed_at + self._watchlist_max_age).isoformat(),
+                        "radar_lane": "WATCHLIST",
+                        "last_price": row.get("last_price"),
+                        "tick_size": row.get("tick_size"),
+                        "projected_entry": row.get("projected_entry"),
+                        "projected_stop": row.get("projected_stop"),
+                        "projected_trigger": row.get("projected_trigger"),
+                        "projected_targets": row.get("projected_targets"),
+                        "risk_pct": row.get("risk_pct"),
+                        "risk_reward_ratio": row.get("risk_reward_ratio"),
+                        "drawdown_from_peak_pct": row.get("drawdown_from_peak_pct"),
+                        "range_48h_pct": row.get("range_48h_pct"),
+                        "rsi_1h": row.get("rsi_1h"),
+                        "rel_ret_6h_vs_btc": row.get("rel_ret_6h_vs_btc"),
+                        "volume_decay_ratio": row.get("volume_decay_ratio"),
+                        "below_ema80": row.get("below_ema80"),
+                        "ema20_1h": row.get("ema20_1h"),
+                        "ema50_1h": row.get("ema50_1h"),
+                        "vwap_24h": row.get("vwap_24h"),
+                        "checklist": stage_checklist,
+                        "gates_passed": sum(1 for item in stage_checklist if item.get("passed") is True),
+                        "gates_total": len(stage_checklist),
                     })
         return {
             "enabled": bool(self.settings.post_blowoff_unwind_watch_enabled),

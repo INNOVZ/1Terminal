@@ -1,6 +1,12 @@
 "use client";
 
-import { pbuEpisodeHref, pbuWatchlistStatusLabel, type PbuShadowEpisode, type PbuWatchlistStage } from "../lib/pbuEpisode";
+import {
+  isPbuRadarGraduated,
+  pbuEpisodeHref,
+  pbuWatchlistStatusLabel,
+  type PbuShadowEpisode,
+  type PbuWatchlistStage,
+} from "../lib/pbuEpisode";
 import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
 
 import Link from "next/link";
@@ -695,20 +701,362 @@ export interface UniverseToken {
 }
 
 type SidebarFilter = "ALL" | "LONGS" | "SHORTS" | "WATCHLIST";
-const shortLanes = ["Active", "Radar", "Watchlist", "History"] as const;
+const shortLanes = ["All", "Radar", "Watchlist"] as const;
+
+const PbuEpisodeCard = memo(function PbuEpisodeCard({
+  ep,
+  lane,
+  isSelected,
+  livePrice,
+}: {
+  ep: PbuShadowEpisode;
+  lane: "RADAR" | "WATCHLIST";
+  isSelected: boolean;
+  livePrice?: number;
+}) {
+  const isTierA = ep.conviction_tier === "tier_a";
+  const isRadar = lane === "RADAR";
+  const displayPrice =
+    livePrice !== undefined && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : ep.latest_price;
+  const liveReturn =
+    ep.entry_price > 0 && displayPrice > 0
+      ? ((ep.entry_price - displayPrice) / ep.entry_price) * 100
+      : ep.current_return_pct;
+  const gatesPassed = ep.gates_passed ?? (isRadar ? 5 : ep.breakdown_trigger ? 4 : 3);
+  const gatesTotal = ep.gates_total ?? 5;
+  const trackShort =
+    ep.track === "fast_blowoff_failure" ? "FAST BLOWOFF" : "HTF FAILED RETEST";
+  const triggerPrice = ep.breakdown_trigger ? Number(ep.breakdown_trigger.price) : null;
+
+  return (
+    <Link
+      href={pbuEpisodeHref(ep.episode_id)}
+      scroll={false}
+      aria-current={isSelected ? "true" : undefined}
+      style={{
+        display: "block",
+        padding: "11px 13px",
+        borderRadius: "10px",
+        marginBottom: "8px",
+        cursor: "pointer",
+        textDecoration: "none",
+        background: isSelected
+          ? isRadar
+            ? "var(--bg-card-active)"
+            : "rgba(139, 92, 246, 0.16)"
+          : isRadar
+            ? "var(--bg-card)"
+            : "rgba(255, 255, 255, 0.025)",
+        border: `1px solid ${
+          isSelected
+            ? "rgba(167, 139, 250, 0.72)"
+            : isRadar
+              ? "rgba(167, 139, 250, 0.42)"
+              : isTierA
+                ? "rgba(167, 139, 250, 0.28)"
+                : "var(--border-subtle)"
+        }`,
+        transition: "all 0.15s ease",
+      }}
+    >
+      {/* Row 1: Symbol + SHORT + PBU Verification Icon + Return */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, flexWrap: "wrap" }}>
+          <span style={{ fontWeight: 800, fontSize: "13.5px", color: "var(--text-primary)" }}>
+            {ep.symbol}
+          </span>
+          <span
+            style={{
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "var(--accent-crimson)",
+              background: "rgba(239, 68, 68, 0.15)",
+              border: "1px solid rgba(239, 68, 68, 0.3)",
+            }}
+          >
+            SHORT
+          </span>
+          <span
+            title={`PBU Verification (${gatesPassed}/${gatesTotal} gates)`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "3px",
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "#e9d5ff",
+              background: "rgba(139, 92, 246, 0.22)",
+              border: "1px solid rgba(167, 139, 250, 0.48)",
+            }}
+          >
+            <ShieldCheck size={10} /> PBU
+          </span>
+        </div>
+        <span
+          title="Directional move from frozen PBU entry"
+          style={{
+            fontFamily: "var(--font-mono)",
+            fontSize: "12px",
+            fontWeight: 800,
+            color: liveReturn >= 0 ? "var(--accent-emerald)" : "var(--accent-crimson)",
+            flexShrink: 0,
+          }}
+        >
+          {liveReturn >= 0 ? "+" : ""}
+          {liveReturn.toFixed(2)}%
+        </span>
+      </div>
+
+      {/* Row 2: Strategy subtitle + Live Price */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "baseline",
+          marginTop: "5px",
+          gap: "8px",
+        }}
+      >
+        <div
+          style={{
+            fontSize: "10px",
+            fontWeight: 600,
+            color: "#c4b5fd",
+            letterSpacing: "0.03em",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          PBU · {trackShort}
+        </div>
+        <span
+          style={{
+            fontFamily: "var(--font-mono)",
+            fontSize: "12.5px",
+            fontWeight: 800,
+            color: "var(--text-primary)",
+            flexShrink: 0,
+          }}
+        >
+          ${formatCandidatePrice(displayPrice, ep.breakdown_trigger?.price_tick)}
+        </span>
+      </div>
+
+      {/* Row 3: Tier + Trigger / Targets + Graduation Status */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginTop: "7px",
+          paddingTop: "6px",
+          borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+          gap: "6px",
+          fontSize: "10px",
+          fontFamily: "var(--font-mono)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
+          <span
+            style={{
+              fontSize: "8.5px",
+              fontWeight: 800,
+              padding: "1px 4px",
+              borderRadius: "3px",
+              color: isTierA ? "#e9d5ff" : "#cbd5e1",
+              background: isTierA ? "rgba(139, 92, 246, 0.24)" : "rgba(148, 163, 184, 0.14)",
+              border: `1px solid ${isTierA ? "rgba(167, 139, 250, 0.42)" : "rgba(148, 163, 184, 0.24)"}`,
+            }}
+          >
+            {isTierA ? "TIER A" : "TIER B"}
+          </span>
+          <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {triggerPrice && triggerPrice > 0
+              ? `Trig $${formatCandidatePrice(triggerPrice, ep.breakdown_trigger?.price_tick)}`
+              : `T2 $${formatCandidatePrice(ep.target_price)}`}
+          </span>
+        </div>
+        <span
+          title={pbuWatchlistStatusLabel(ep.watchlist_status)}
+          style={{
+            fontWeight: 800,
+            whiteSpace: "nowrap",
+            flexShrink: 0,
+            color: isRadar ? "var(--accent-emerald)" : "#facc15",
+          }}
+        >
+          {isRadar ? "ON RADAR" : `${gatesPassed}/${gatesTotal} WATCH`}
+        </span>
+      </div>
+    </Link>
+  );
+});
+
+const PbuStageCard = memo(function PbuStageCard({
+  item,
+  isSelected,
+  livePrice,
+  onSelect,
+}: {
+  item: PbuWatchlistStage;
+  isSelected: boolean;
+  livePrice?: number;
+  onSelect: (stage: PbuWatchlistStage) => void;
+}) {
+  const isStaging = item.stage === "exhaustion_staging";
+  const displayPrice =
+    livePrice !== undefined && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : item.last_price ?? null;
+  const gatesPassed = item.gates_passed ?? (isStaging ? 2 : 0);
+  const gatesTotal = item.gates_total ?? 5;
+
+  return (
+    <button
+      type="button"
+      className="pbu-staged-card"
+      aria-current={isSelected ? "true" : undefined}
+      onClick={() => onSelect(item)}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, flexWrap: "wrap" }}>
+          <strong style={{ fontSize: "13px", fontWeight: 800, color: "var(--text-primary)" }}>
+            {item.symbol}
+          </strong>
+          <span
+            style={{
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "var(--accent-crimson)",
+              background: "rgba(239, 68, 68, 0.15)",
+              border: "1px solid rgba(239, 68, 68, 0.3)",
+            }}
+          >
+            SHORT
+          </span>
+          <span
+            title={`PBU Watchlist (${gatesPassed}/${gatesTotal} gates)`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "3px",
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "#e9d5ff",
+              background: "rgba(139, 92, 246, 0.22)",
+              border: "1px solid rgba(167, 139, 250, 0.45)",
+            }}
+          >
+            <ShieldCheck size={10} /> PBU
+          </span>
+        </div>
+        <span
+          style={{
+            fontSize: "9px",
+            fontWeight: 800,
+            fontFamily: "var(--font-mono)",
+            padding: "1px 5px",
+            borderRadius: "4px",
+            color: isStaging ? "#facc15" : "#94a3b8",
+            background: isStaging ? "rgba(250, 204, 21, 0.12)" : "rgba(148, 163, 184, 0.12)",
+            border: `1px solid ${isStaging ? "rgba(250, 204, 21, 0.32)" : "rgba(148, 163, 184, 0.24)"}`,
+            flexShrink: 0,
+          }}
+        >
+          {isStaging ? "STAGING" : "EARLY"}
+        </span>
+      </div>
+
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "baseline",
+          marginTop: "5px",
+          gap: "8px",
+        }}
+      >
+        <span
+          style={{
+            fontSize: "10px",
+            color: "var(--text-secondary)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {item.reason.replaceAll("_", " ")}
+        </span>
+        {displayPrice !== null && displayPrice > 0 && (
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: "12px",
+              fontWeight: 700,
+              color: "var(--text-primary)",
+              flexShrink: 0,
+            }}
+          >
+            ${formatCandidatePrice(displayPrice, item.tick_size)}
+          </span>
+        )}
+      </div>
+
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginTop: "6px",
+          paddingTop: "5px",
+          borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+          fontSize: "10px",
+          fontFamily: "var(--font-mono)",
+        }}
+      >
+        <span style={{ color: "var(--text-muted)" }}>
+          {item.projected_trigger && item.projected_trigger > 0
+            ? `Est. Trig $${formatCandidatePrice(item.projected_trigger, item.tick_size)}`
+            : isStaging
+              ? "Awaiting EMA20 retest"
+              : "Awaiting HTF bearish stack"}
+        </span>
+        <span style={{ color: "#c4b5fd", fontWeight: 700 }}>
+          {gatesPassed}/{gatesTotal} WATCH
+        </span>
+      </div>
+    </button>
+  );
+});
 
 export interface CandidateSidebarProps {
   opportunities: Opportunity[];
   watchlistEpisodes?: SidebarWatchlistEpisode[];
   shadowShorts?: PbuShadowEpisode[];
   pbuWatchlistStages?: PbuWatchlistStage[];
-  shadowHistory?: PbuShadowEpisode[];
   selectedPbuId?: string | null;
+  selectedPbuStageSymbol?: string | null;
   openShorts?: boolean;
   universeTokens?: UniverseToken[];
   activeSymbol: string;
   onSelect: (opp: Opportunity) => void;
   onSelectWatchlist?: (ep: SidebarWatchlistEpisode) => void;
+  onSelectPbuStage?: (stage: PbuWatchlistStage) => void;
   onInspectSymbol?: (symbol: string) => void;
   livePrices?: Record<string, number>;
   priceChanges24h?: Record<string, number>;
@@ -719,13 +1067,14 @@ function CandidateSidebar({
   watchlistEpisodes = [],
   shadowShorts = [],
   pbuWatchlistStages = [],
-  shadowHistory = [],
   selectedPbuId,
+  selectedPbuStageSymbol,
   openShorts,
   universeTokens = [],
   activeSymbol,
   onSelect,
   onSelectWatchlist,
+  onSelectPbuStage,
   onInspectSymbol,
   livePrices,
   priceChanges24h,
@@ -743,73 +1092,128 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  const filter: SidebarFilter = manualFilter ?? (
-    selectedPbuId || openShorts || (opportunities.length === 0 && (shadowShorts.length > 0 || pbuWatchlistStages.length > 0))
-      ? "SHORTS"
-      : opportunities.length === 0 && disjointWatchlist.length > 0 ? "WATCHLIST" : "ALL"
+  // Strict PBU Watchlist -> On-Radar graduation split (disjoint by episode)
+  const pbuRadarShorts = useMemo(
+    () => shadowShorts.filter((ep) => isPbuRadarGraduated(ep)),
+    [shadowShorts],
   );
-  const shortLane = manualShortLane ?? (selectedPbuId
-    ? shadowHistory.some((ep) => ep.episode_id === selectedPbuId) ? "History" : "Watchlist"
-    : "Active");
-  const showShortOverview = filter === "SHORTS" && shortLane === "Active";
-  const showShortWatch = filter === "SHORTS" && (shortLane === "Watchlist" || showShortOverview);
-  const showShortHistory = filter === "SHORTS" && shortLane === "History";
-  const pbuEpisodes = showShortHistory ? shadowHistory : shadowShorts;
-  const shortWatchCount = shadowShorts.length + pbuWatchlistStages.length
-    + disjointWatchlist.filter((ep) => ep.direction === "short").length;
+  const pbuWatchlistEpisodes = useMemo(
+    () => shadowShorts.filter((ep) => !isPbuRadarGraduated(ep)),
+    [shadowShorts],
+  );
+  const disjointPbuStages = useMemo(() => {
+    const activePbuSyms = new Set(shadowShorts.map((ep) => ep.symbol.toUpperCase()));
+    return pbuWatchlistStages.filter((s) => !activePbuSyms.has(s.symbol.toUpperCase()));
+  }, [shadowShorts, pbuWatchlistStages]);
+
+  const filter: SidebarFilter = manualFilter ?? (
+    selectedPbuId || selectedPbuStageSymbol || openShorts
+      ? "SHORTS"
+      : opportunities.length === 0 && pbuRadarShorts.length === 0
+        && (disjointWatchlist.length > 0 || pbuWatchlistEpisodes.length > 0 || disjointPbuStages.length > 0)
+        ? "WATCHLIST"
+        : "ALL"
+  );
+  const shortLane = manualShortLane ?? "All";
+
+  const showShortAll = filter === "SHORTS" && shortLane === "All";
+  const showShortRadar = filter === "SHORTS" && (shortLane === "Radar" || showShortAll);
+  const showShortWatch = filter === "SHORTS" && (shortLane === "Watchlist" || showShortAll);
 
   // Memoize counts across tabs to avoid re-filtering on every keystroke
   const counts = useMemo(() => {
     let longs = 0;
-    let shorts = 0;
+    let radarShorts5of5 = 0;
     for (let i = 0; i < opportunities.length; i++) {
       if (opportunities[i].direction?.toLowerCase() === "short") {
-        shorts++;
+        radarShorts5of5++;
       } else {
         longs++;
       }
     }
+    const watchlistShorts5of5 = disjointWatchlist.filter(
+      (ep) => ep.direction?.toLowerCase() === "short",
+    ).length;
+    const radarShortsTotal = radarShorts5of5 + pbuRadarShorts.length;
+    const watchlistShortsTotal =
+      watchlistShorts5of5 + pbuWatchlistEpisodes.length + disjointPbuStages.length;
     return {
-      all: opportunities.length,
+      all: opportunities.length + pbuRadarShorts.length,
       longs,
-      shorts,
-      watchlist: disjointWatchlist.length + shadowShorts.length + pbuWatchlistStages.length,
+      radarShorts: radarShortsTotal,
+      watchlistShorts: watchlistShortsTotal,
+      shorts: radarShortsTotal + watchlistShortsTotal,
+      watchlist: disjointWatchlist.length + pbuWatchlistEpisodes.length + disjointPbuStages.length,
     };
-  }, [opportunities, disjointWatchlist.length, shadowShorts.length, pbuWatchlistStages.length]);
+  }, [
+    opportunities,
+    disjointWatchlist,
+    pbuRadarShorts.length,
+    pbuWatchlistEpisodes.length,
+    disjointPbuStages.length,
+  ]);
 
-  // Memoize filtered candidates list (strict 5/5 Radar)
+  // Filtered 5/5 Radar opportunities
   const filteredOpps = useMemo(() => {
-    if (!isSearching && (filter === "WATCHLIST" || (filter === "SHORTS" && shortLane !== "Radar" && !showShortOverview))) return [];
+    if (!isSearching && (filter === "WATCHLIST" || (filter === "SHORTS" && !showShortRadar))) return [];
     return opportunities.filter((opp) => {
       if (normalizedQuery) {
         const sym = opp.symbol.toLowerCase();
         const base = (opp.base_asset || "").toLowerCase();
-        if (!sym.includes(normalizedQuery) && !base.includes(normalizedQuery)) {
-          return false;
-        }
-        return true;
+        return sym.includes(normalizedQuery) || base.includes(normalizedQuery);
       }
       const isShort = opp.direction?.toLowerCase() === "short";
       if (filter === "LONGS") return !isShort;
       if (filter === "SHORTS") return isShort;
       return true;
     });
-  }, [opportunities, normalizedQuery, isSearching, filter, shortLane, showShortOverview]);
+  }, [opportunities, normalizedQuery, isSearching, filter, showShortRadar]);
 
-  // Memoize filtered 48h Watchlist list (soft-evicted high-potential setups)
+  // Filtered PBU Radar-graduated shorts
+  const filteredPbuRadar = useMemo(() => {
+    if (!isSearching && filter !== "ALL" && !showShortRadar) return [];
+    return pbuRadarShorts.filter((ep) =>
+      normalizedQuery
+        ? ep.symbol.toLowerCase().includes(normalizedQuery) || ep.base_asset.toLowerCase().includes(normalizedQuery)
+        : true,
+    );
+  }, [pbuRadarShorts, normalizedQuery, isSearching, filter, showShortRadar]);
+
+  // Filtered 5/5 / 4/5 Watchlist episodes
   const filteredWatchlist = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
     return disjointWatchlist.filter((ep) =>
-      normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : !showShortWatch || ep.direction === "short",
+      normalizedQuery
+        ? ep.symbol.toLowerCase().includes(normalizedQuery)
+        : !showShortWatch || ep.direction?.toLowerCase() === "short",
     );
   }, [disjointWatchlist, normalizedQuery, isSearching, filter, showShortWatch]);
 
-  // Global search across the precise Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
+  // Filtered PBU Watchlist active episodes & staged candidates
+  const filteredPbuWatchlist = useMemo(() => {
+    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
+    return pbuWatchlistEpisodes.filter((ep) =>
+      normalizedQuery
+        ? ep.symbol.toLowerCase().includes(normalizedQuery) || ep.base_asset.toLowerCase().includes(normalizedQuery)
+        : true,
+    );
+  }, [pbuWatchlistEpisodes, normalizedQuery, isSearching, filter, showShortWatch]);
+
+  const filteredPbuStages = useMemo(() => {
+    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
+    return disjointPbuStages.filter((s) =>
+      normalizedQuery ? s.symbol.toLowerCase().includes(normalizedQuery) : true,
+    );
+  }, [disjointPbuStages, normalizedQuery, isSearching, filter, showShortWatch]);
+
+  // Global search across the Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
   const filteredUniverse = useMemo(() => {
     if (!isSearching || universeTokens.length === 0) return [];
     const seen = new Set<string>();
     for (const opp of opportunities) seen.add(opp.symbol.toUpperCase());
     for (const ep of disjointWatchlist) seen.add(ep.symbol.toUpperCase());
+    for (const ep of shadowShorts) seen.add(ep.symbol.toUpperCase());
+    for (const s of disjointPbuStages) seen.add(s.symbol.toUpperCase());
 
     const matches: { token: UniverseToken; rank: number }[] = [];
     for (const token of universeTokens) {
@@ -827,7 +1231,18 @@ function CandidateSidebar({
     }
     matches.sort((a, b) => a.rank - b.rank || a.token.symbol.localeCompare(b.token.symbol));
     return matches.slice(0, 30).map((m) => m.token);
-  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist]);
+  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, shadowShorts, disjointPbuStages]);
+
+  const handleSelectStage = useCallback(
+    (stage: PbuWatchlistStage) => {
+      if (onSelectPbuStage) {
+        onSelectPbuStage(stage);
+      } else {
+        onInspectSymbol?.(stage.symbol);
+      }
+    },
+    [onSelectPbuStage, onInspectSymbol],
+  );
 
   const handleSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -840,13 +1255,151 @@ function CandidateSidebar({
           onSelect(filteredOpps[0]);
         } else if (filteredWatchlist.length > 0 && onSelectWatchlist) {
           onSelectWatchlist(filteredWatchlist[0]);
+        } else if (filteredPbuStages.length > 0) {
+          handleSelectStage(filteredPbuStages[0]);
         } else if (filteredUniverse.length > 0 && onInspectSymbol) {
           onInspectSymbol(filteredUniverse[0].symbol);
         }
       }
     },
-    [isSearching, filteredOpps, filteredWatchlist, filteredUniverse, onSelect, onSelectWatchlist, onInspectSymbol],
+    [
+      isSearching,
+      filteredOpps,
+      filteredWatchlist,
+      filteredPbuStages,
+      filteredUniverse,
+      onSelect,
+      onSelectWatchlist,
+      handleSelectStage,
+      onInspectSymbol,
+    ],
   );
+
+  const renderWatchlistEpisodeCard = (ep: SidebarWatchlistEpisode) => {
+    const isShort = ep.direction?.toLowerCase() === "short";
+    const isPreIgnition = ep.radar_status_label === "PRE-IGNITION COIL" || ep.gates_passed === ep.gates_total;
+    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
+    const livePx = livePrices?.[ep.symbol] ?? ep.last_price;
+    const liveRet =
+      ep.signal_price > 0
+        ? (isShort ? -1 : 1) * ((livePx - ep.signal_price) / ep.signal_price) * 100
+        : ep.current_return_pct;
+    const effectiveMfe = Math.max(ep.peak_mfe_pct, liveRet);
+
+    return (
+      <div
+        key={ep.episode_id}
+        onClick={() => onSelectWatchlist?.(ep)}
+        style={{
+          padding: "11px 12px",
+          borderRadius: "10px",
+          marginBottom: "8px",
+          cursor: "pointer",
+          background: isSelected
+            ? "rgba(250, 204, 21, 0.11)"
+            : "rgba(255, 255, 255, 0.025)",
+          border: `1px solid ${
+            isSelected
+              ? "rgba(250, 204, 21, 0.55)"
+              : "rgba(250, 204, 21, 0.2)"
+          }`,
+          transition: "all 0.15s ease",
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>
+              {ep.symbol}
+            </span>
+            <span
+              style={{
+                fontSize: "9px",
+                fontWeight: 800,
+                padding: "1px 5px",
+                borderRadius: "4px",
+                color: isShort ? "var(--accent-crimson)" : "var(--accent-emerald)",
+                background: isShort
+                  ? "rgba(239, 68, 68, 0.15)"
+                  : "rgba(16, 185, 129, 0.15)",
+                border: `1px solid ${isShort ? "rgba(239, 68, 68, 0.3)" : "rgba(16, 185, 129, 0.3)"}`,
+              }}
+            >
+              {ep.direction.toUpperCase()}
+            </span>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "3px",
+                fontSize: "9px",
+                fontWeight: 800,
+                padding: "1px 5px",
+                borderRadius: "4px",
+                color: isPreIgnition ? "#10b981" : "#facc15",
+                background: isPreIgnition
+                  ? "rgba(16, 185, 129, 0.14)"
+                  : "rgba(250, 204, 21, 0.14)",
+                border: `1px solid ${isPreIgnition ? "rgba(16, 185, 129, 0.35)" : "rgba(250, 204, 21, 0.35)"}`,
+              }}
+            >
+              <ShieldCheck size={10} /> {ep.gates_passed}/{ep.gates_total}
+            </span>
+          </div>
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: "12px",
+              fontWeight: 800,
+              color: liveRet >= 0 ? "#10b981" : "#f87171",
+            }}
+          >
+            {liveRet >= 0 ? "+" : ""}
+            {liveRet.toFixed(2)}%
+          </span>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginTop: "5px",
+            fontSize: "11px",
+            fontFamily: "var(--font-mono)",
+          }}
+        >
+          <span style={{ color: "#e2e8f0", fontWeight: 700 }}>
+            ${formatCandidatePrice(livePx, ep.tick_size)}
+          </span>
+          <span style={{ color: "#10b981", fontSize: "10px", fontWeight: 700 }}>
+            MFE {effectiveMfe >= 0 ? "+" : ""}
+            {effectiveMfe.toFixed(1)}%
+          </span>
+        </div>
+
+        <div
+          style={{
+            marginTop: "5px",
+            fontSize: "10px",
+            fontFamily: "var(--font-mono)",
+            color: "#94a3b8",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+          }}
+          title={ep.soft_gate_summary || ep.eviction_reason || ""}
+        >
+          {isShort ? "S1–S5 · " : ""}
+          {ep.soft_gate_summary || `Soft exit: ${ep.eviction_reason || "flow dip"}`}
+        </div>
+      </div>
+    );
+  };
+
+  const showRadarSection = !isSearching && (filter === "ALL" || filter === "LONGS" || showShortRadar);
+  const showWatchlistSection = !isSearching && (filter === "WATCHLIST" || showShortWatch);
+  const totalRadarShown = filteredOpps.length + filteredPbuRadar.length;
+  const totalWatchlistShown = filteredWatchlist.length + filteredPbuWatchlist.length + filteredPbuStages.length;
 
   return (
     <aside
@@ -915,7 +1468,7 @@ function CandidateSidebar({
           )}
         </div>
 
-        {/* Filter Pills */}
+        {/* Top-Level Filter Pills */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", marginTop: "10px" }}>
           {(["ALL", "LONGS", "SHORTS", "WATCHLIST"] as const).map((tab) => {
             const isTabActive = filter === tab;
@@ -923,10 +1476,10 @@ function CandidateSidebar({
               tab === "ALL"
                 ? counts.all
                 : tab === "LONGS"
-                ? counts.longs
-                : tab === "SHORTS"
-                ? counts.shorts + shortWatchCount
-                : counts.watchlist;
+                  ? counts.longs
+                  : tab === "SHORTS"
+                    ? counts.shorts
+                    : counts.watchlist;
 
             return (
               <button
@@ -935,37 +1488,39 @@ function CandidateSidebar({
                 aria-pressed={isTabActive}
                 onClick={() => {
                   setManualFilter(tab);
-                  if (tab === "SHORTS") setManualShortLane("Active");
+                  if (tab === "SHORTS") setManualShortLane("All");
                 }}
                 style={{
                   background: isTabActive
                     ? tab === "WATCHLIST"
                       ? "rgba(250, 204, 21, 0.16)"
-                      : "rgba(244, 157, 13, 0.15)"
+                      : tab === "SHORTS"
+                        ? "rgba(239, 68, 68, 0.15)"
+                        : "rgba(244, 157, 13, 0.15)"
                     : "transparent",
                   color: isTabActive
                     ? tab === "SHORTS"
                       ? "var(--accent-crimson)"
                       : tab === "LONGS"
-                      ? "var(--accent-emerald)"
-                      : tab === "WATCHLIST"
-                      ? "#facc15"
-                      : "#f49d0d"
+                        ? "var(--accent-emerald)"
+                        : tab === "WATCHLIST"
+                          ? "#facc15"
+                          : "#f49d0d"
                     : tab === "WATCHLIST" && counts.watchlist > 0
-                    ? "#facc15"
-                    : "var(--text-muted)",
+                      ? "#facc15"
+                      : "var(--text-muted)",
                   border: `1px solid ${
                     isTabActive
                       ? tab === "SHORTS"
                         ? "rgba(239, 68, 68, 0.4)"
                         : tab === "LONGS"
-                        ? "rgba(16, 185, 129, 0.4)"
-                        : tab === "WATCHLIST"
-                        ? "rgba(250, 204, 21, 0.5)"
-                        : "rgba(244, 157, 13, 0.35)"
+                          ? "rgba(16, 185, 129, 0.4)"
+                          : tab === "WATCHLIST"
+                            ? "rgba(250, 204, 21, 0.5)"
+                            : "rgba(244, 157, 13, 0.35)"
                       : tab === "WATCHLIST" && counts.watchlist > 0
-                      ? "rgba(250, 204, 21, 0.25)"
-                      : "var(--border-subtle)"
+                        ? "rgba(250, 204, 21, 0.25)"
+                        : "var(--border-subtle)"
                   }`,
                   borderRadius: "6px",
                   padding: "3px 8px",
@@ -985,60 +1540,59 @@ function CandidateSidebar({
         </div>
       </div>
 
+      {/* Shorts Sub-Tabs: ONLY All | Radar | Watchlist */}
       {filter === "SHORTS" && !isSearching && (
-        <div role="group" aria-label="Short candidate views"
-          style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "8px 10px 0" }}>
-          {shortLanes.map((lane) => (
-            <button key={lane} type="button" aria-pressed={shortLane === lane}
-              onClick={() => setManualShortLane(lane)}
-              style={{
-                padding: "4px 8px",
-                borderRadius: 5,
-                fontSize: 11,
-                cursor: "pointer",
-                color: shortLane === lane ? "#e9d5ff" : "var(--text-secondary)",
-                border: "1px solid var(--border-subtle)",
-                background: shortLane === lane ? "rgba(167, 139, 250, 0.18)" : "transparent",
-              }}>
-              {lane === "Active" ? "Active"
-                : lane === "Radar" ? `Radar (${counts.shorts})`
-                : lane === "Watchlist" ? `Watchlist (${shortWatchCount})`
-                : `History (${shadowHistory.length})`}
-            </button>
-          ))}
+        <div
+          role="group"
+          aria-label="Short candidate views"
+          style={{
+            display: "flex",
+            gap: "6px",
+            padding: "8px 12px 2px",
+          }}
+        >
+          {shortLanes.map((lane) => {
+            const active = shortLane === lane;
+            return (
+              <button
+                key={lane}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setManualShortLane(lane)}
+                style={{
+                  flex: 1,
+                  padding: "4px 8px",
+                  borderRadius: "6px",
+                  fontSize: "10.5px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  color: active ? "#ffffff" : "var(--text-muted)",
+                  border: `1px solid ${active ? "rgba(239, 68, 68, 0.45)" : "var(--border-subtle)"}`,
+                  background: active ? "rgba(239, 68, 68, 0.16)" : "transparent",
+                  transition: "all 0.15s ease",
+                }}
+              >
+                {lane === "All"
+                  ? `All (${counts.shorts})`
+                  : lane === "Radar"
+                    ? `Radar (${counts.radarShorts})`
+                    : `Watchlist (${counts.watchlistShorts})`}
+              </button>
+            );
+          })}
         </div>
       )}
 
       {/* Candidate List */}
       <div className="candidate-list-container" style={{ flex: 1, overflowY: "auto", padding: "10px" }}>
-        {!isSearching && filter !== "WATCHLIST" && !showShortHistory
-          && (!showShortWatch || showShortOverview) && (
-          <section aria-label={filter === "SHORTS" ? "Qualified Radar shorts" : "Radar candidates"}>
-            {filter === "SHORTS" && <h2 className="short-candidate-heading">QUALIFIED RADAR SHORTS</h2>}
-            {filteredOpps.length === 0 ? (
-              <div style={{ textAlign: "center", padding: "16px", color: "var(--text-muted)", fontSize: "12px" }}>
-                {filter === "SHORTS" ? "No qualified Radar shorts." : "No tokens matching filter."}
-              </div>
-            ) : filteredOpps.map((opp) => (
-              <CandidateCard
-                key={opp.symbol}
-                opp={opp}
-                isActive={opp.symbol === activeSymbol}
-                onSelect={onSelect}
-                price={livePrices?.[opp.symbol]}
-                priceChange24h={priceChanges24h?.[opp.symbol]}
-              />
-            ))}
-          </section>
-        )}
         {isSearching ? (
-          filteredOpps.length === 0 && filteredWatchlist.length === 0 && filteredUniverse.length === 0 ? (
+          totalRadarShown === 0 && totalWatchlistShown === 0 && filteredUniverse.length === 0 ? (
             <div style={{ textAlign: "center", padding: "36px 14px", color: "var(--text-muted)", fontSize: "12px" }}>
               No tokens matching &ldquo;{search.trim()}&rdquo; in universe.
             </div>
           ) : (
             <>
-              {filteredOpps.length > 0 && (
+              {totalRadarShown > 0 && (
                 <div style={{ marginBottom: "10px" }}>
                   <div
                     style={{
@@ -1050,22 +1604,31 @@ function CandidateSidebar({
                       padding: "0 2px",
                     }}
                   >
-                    RADAR ({filteredOpps.length})
+                    RADAR ({totalRadarShown})
                   </div>
                   {filteredOpps.map((opp) => (
                     <CandidateCard
                       key={opp.symbol}
                       opp={opp}
-                      isActive={opp.symbol.toUpperCase() === activeSymbol.toUpperCase()}
+                      isActive={!selectedPbuId && !selectedPbuStageSymbol && opp.symbol.toUpperCase() === activeSymbol.toUpperCase()}
                       onSelect={onSelect}
                       price={livePrices?.[opp.symbol]}
                       priceChange24h={priceChanges24h?.[opp.symbol]}
                     />
                   ))}
+                  {filteredPbuRadar.map((ep) => (
+                    <PbuEpisodeCard
+                      key={ep.episode_id}
+                      ep={ep}
+                      lane="RADAR"
+                      isSelected={ep.episode_id === selectedPbuId}
+                      livePrice={livePrices?.[ep.symbol]}
+                    />
+                  ))}
                 </div>
               )}
 
-              {filteredWatchlist.length > 0 && (
+              {totalWatchlistShown > 0 && (
                 <div style={{ marginBottom: "10px" }}>
                   <div
                     style={{
@@ -1077,108 +1640,27 @@ function CandidateSidebar({
                       padding: "0 2px",
                     }}
                   >
-                    WATCHLIST ({filteredWatchlist.length})
+                    WATCHLIST ({totalWatchlistShown})
                   </div>
-                  {filteredWatchlist.map((ep) => {
-                    const isShort = ep.direction?.toLowerCase() === "short";
-                    const isPreIgnition = ep.radar_status_label === "PRE-IGNITION COIL";
-                    const isSelected = ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
-                    const livePx = livePrices?.[ep.symbol] ?? ep.last_price;
-                    const liveRet =
-                      ep.signal_price > 0
-                        ? (isShort ? -1 : 1) * ((livePx - ep.signal_price) / ep.signal_price) * 100
-                        : ep.current_return_pct;
-                    const effectiveMfe = Math.max(ep.peak_mfe_pct, liveRet);
-
-                    return (
-                      <div
-                        key={ep.episode_id}
-                        onClick={() => onSelectWatchlist?.(ep)}
-                        style={{
-                          padding: "11px 12px",
-                          borderRadius: "10px",
-                          marginBottom: "8px",
-                          cursor: "pointer",
-                          background: isSelected
-                            ? "rgba(250, 204, 21, 0.11)"
-                            : "rgba(255, 255, 255, 0.025)",
-                          border: `1px solid ${
-                            isSelected
-                              ? "rgba(250, 204, 21, 0.55)"
-                              : "rgba(250, 204, 21, 0.2)"
-                          }`,
-                          transition: "all 0.15s ease",
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
-                            <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>
-                              {ep.symbol}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: "9px",
-                                fontWeight: 800,
-                                padding: "1px 5px",
-                                borderRadius: "4px",
-                                color: isShort ? "#f87171" : "#10b981",
-                                background: isShort
-                                  ? "rgba(248, 113, 113, 0.14)"
-                                  : "rgba(16, 185, 129, 0.14)",
-                              }}
-                            >
-                              {ep.direction.toUpperCase()}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: "9px",
-                                fontWeight: 800,
-                                padding: "1px 5px",
-                                borderRadius: "4px",
-                                color: isPreIgnition ? "#38bdf8" : "#facc15",
-                                background: isPreIgnition
-                                  ? "rgba(56, 189, 248, 0.14)"
-                                  : "rgba(250, 204, 21, 0.14)",
-                                border: `1px solid ${isPreIgnition ? "rgba(56, 189, 248, 0.35)" : "rgba(250, 204, 21, 0.35)"}`,
-                              }}
-                            >
-                              {isPreIgnition ? "5/5 COIL" : `${ep.gates_passed}/${ep.gates_total} WATCH`}
-                            </span>
-                          </div>
-                          <span
-                            style={{
-                              fontFamily: "var(--font-mono)",
-                              fontSize: "12px",
-                              fontWeight: 800,
-                              color: liveRet >= 0 ? "#10b981" : "#f87171",
-                            }}
-                          >
-                            {liveRet >= 0 ? "+" : ""}
-                            {liveRet.toFixed(2)}%
-                          </span>
-                        </div>
-
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            marginTop: "5px",
-                            fontSize: "11px",
-                            fontFamily: "var(--font-mono)",
-                          }}
-                        >
-                          <span style={{ color: "#e2e8f0", fontWeight: 700 }}>
-                            ${formatCandidatePrice(livePx, ep.tick_size)}
-                          </span>
-                          <span style={{ color: "#10b981", fontSize: "10px", fontWeight: 700 }}>
-                            MFE {effectiveMfe >= 0 ? "+" : ""}
-                            {effectiveMfe.toFixed(1)}%
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {filteredWatchlist.map(renderWatchlistEpisodeCard)}
+                  {filteredPbuWatchlist.map((ep) => (
+                    <PbuEpisodeCard
+                      key={ep.episode_id}
+                      ep={ep}
+                      lane="WATCHLIST"
+                      isSelected={ep.episode_id === selectedPbuId}
+                      livePrice={livePrices?.[ep.symbol]}
+                    />
+                  ))}
+                  {filteredPbuStages.map((item) => (
+                    <PbuStageCard
+                      key={item.symbol}
+                      item={item}
+                      isSelected={selectedPbuStageSymbol?.toUpperCase() === item.symbol.toUpperCase()}
+                      livePrice={livePrices?.[item.symbol]}
+                      onSelect={handleSelectStage}
+                    />
+                  ))}
                 </div>
               )}
 
@@ -1197,7 +1679,7 @@ function CandidateSidebar({
                     UNIVERSE ({filteredUniverse.length})
                   </div>
                   {filteredUniverse.map((token) => {
-                    const isSelected = token.symbol.toUpperCase() === activeSymbol.toUpperCase();
+                    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && token.symbol.toUpperCase() === activeSymbol.toUpperCase();
                     return (
                       <div
                         key={token.symbol}
@@ -1256,299 +1738,100 @@ function CandidateSidebar({
               )}
             </>
           )
-        ) : filter === "WATCHLIST" || showShortWatch ? (
-          filteredWatchlist.length === 0 ? (showShortWatch || (filter === "WATCHLIST" && (shadowShorts.length > 0 || pbuWatchlistStages.length > 0))) ? null : (
-            <div style={{ textAlign: "center", padding: "36px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
-              No staged setups in the 48h Pre-Breakout Watchlist right now.
-              <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
-                Pre-ignition 5/5 coils awaiting velocity trigger and 4/4 structural setups on soft flow dips appear here automatically.
-              </div>
-            </div>
-          ) : (
-            <section aria-label={showShortWatch ? "Staged Watchlist shorts" : "Staged Watchlist setups"}>
-              {showShortWatch && <h2 className="short-candidate-heading">STAGED SHORTS</h2>}
-              {filteredWatchlist.map((ep) => {
-              const isShort = ep.direction?.toLowerCase() === "short";
-              const isPreIgnition = ep.radar_status_label === "PRE-IGNITION COIL";
-              const isSelected = ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
-              const livePx = livePrices?.[ep.symbol] ?? ep.last_price;
-              const liveRet =
-                ep.signal_price > 0
-                  ? (isShort ? -1 : 1) * ((livePx - ep.signal_price) / ep.signal_price) * 100
-                  : ep.current_return_pct;
-              const effectiveMfe = Math.max(ep.peak_mfe_pct, liveRet);
-
-              return (
-                <div
-                  key={ep.episode_id}
-                  onClick={() => onSelectWatchlist?.(ep)}
-                  style={{
-                    padding: "11px 12px",
-                    borderRadius: "10px",
-                    marginBottom: "8px",
-                    cursor: "pointer",
-                    background: isSelected
-                      ? "rgba(250, 204, 21, 0.11)"
-                      : "rgba(255, 255, 255, 0.025)",
-                    border: `1px solid ${
-                      isSelected
-                        ? "rgba(250, 204, 21, 0.55)"
-                        : "rgba(250, 204, 21, 0.2)"
-                    }`,
-                    transition: "all 0.15s ease",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
-                      <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>
-                        {ep.symbol}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: "9px",
-                          fontWeight: 800,
-                          padding: "1px 5px",
-                          borderRadius: "4px",
-                          color: isShort ? "#f87171" : "#10b981",
-                          background: isShort
-                            ? "rgba(248, 113, 113, 0.14)"
-                            : "rgba(16, 185, 129, 0.14)",
-                        }}
-                      >
-                        {ep.direction.toUpperCase()}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: "9px",
-                          fontWeight: 800,
-                          padding: "1px 5px",
-                          borderRadius: "4px",
-                          color: isPreIgnition ? "#38bdf8" : "#facc15",
-                          background: isPreIgnition
-                            ? "rgba(56, 189, 248, 0.14)"
-                            : "rgba(250, 204, 21, 0.14)",
-                          border: `1px solid ${isPreIgnition ? "rgba(56, 189, 248, 0.35)" : "rgba(250, 204, 21, 0.35)"}`,
-                        }}
-                      >
-                        {isPreIgnition ? "5/5 COIL" : `${ep.gates_passed}/${ep.gates_total} WATCH`}
-                      </span>
-                    </div>
-                    <span
-                      style={{
-                        fontFamily: "var(--font-mono)",
-                        fontSize: "12px",
-                        fontWeight: 800,
-                        color: liveRet >= 0 ? "#10b981" : "#f87171",
-                      }}
-                    >
-                      {liveRet >= 0 ? "+" : ""}
-                      {liveRet.toFixed(2)}%
-                    </span>
+        ) : (
+          <>
+            {showRadarSection && (
+              <section aria-label={filter === "SHORTS" ? "Radar shorts" : "Radar candidates"}>
+                {showShortAll && (
+                  <h2 className="short-candidate-heading">ON RADAR ({totalRadarShown})</h2>
+                )}
+                {totalRadarShown === 0 ? (
+                  <div style={{ textAlign: "center", padding: "18px 12px", color: "var(--text-muted)", fontSize: "12px" }}>
+                    {filter === "SHORTS"
+                      ? "No On-Radar shorts right now."
+                      : filter === "LONGS"
+                        ? "No On-Radar longs right now."
+                        : "No tokens on Radar right now."}
                   </div>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      marginTop: "5px",
-                      fontSize: "11px",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  >
-                    <span style={{ color: "#e2e8f0", fontWeight: 700 }}>
-                      ${formatCandidatePrice(livePx, ep.tick_size)}
-                    </span>
-                    <span style={{ color: "#10b981", fontSize: "10px", fontWeight: 700 }}>
-                      MFE {effectiveMfe >= 0 ? "+" : ""}
-                      {effectiveMfe.toFixed(1)}%
-                    </span>
-                  </div>
-
-                  <div
-                    style={{
-                      marginTop: "5px",
-                      fontSize: "10px",
-                      fontFamily: "var(--font-mono)",
-                      color: "#94a3b8",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                    title={ep.soft_gate_summary || ep.eviction_reason || ""}
-                  >
-                    {ep.soft_gate_summary || `Soft exit: ${ep.eviction_reason || "flow dip"}`}
-                  </div>
-                </div>
-              );
-              })}
-            </section>
-          )
-        ) : null}
-        {!isSearching && (filter === "WATCHLIST" || showShortWatch || showShortHistory) && (
-          <section aria-label={showShortHistory ? "PBU shadow history" : "PBU shadow shorts"}>
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: "8px",
-                marginBottom: "8px",
-                background: "rgba(139, 92, 246, 0.12)",
-                border: "1px solid rgba(167, 139, 250, 0.3)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "6px",
-              }}
-            >
-              <span style={{ fontSize: "9.5px", fontWeight: 800, color: "#e9d5ff", letterSpacing: "0.03em" }}>
-                {showShortHistory ? "PBU · HISTORY" : "PBU · SHADOW WATCHLIST"}
-              </span>
-              <Link
-                href="/watchlist?tab=shadow"
-                style={{ fontSize: "10px", fontWeight: 700, color: "#c4b5fd", textDecoration: "none", whiteSpace: "nowrap" }}
-              >
-                Full Funnel →
-              </Link>
-            </div>
-            {!showShortHistory && pbuWatchlistStages.map((item) => (
-              <button
-                type="button"
-                key={item.symbol}
-                className="pbu-staged-card"
-                onClick={() => onInspectSymbol?.(item.symbol)}
-              >
-                <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <strong>{item.symbol}</strong>
-                  <span
-                    style={{
-                      fontSize: "9px",
-                      fontWeight: 800,
-                      padding: "1px 5px",
-                      borderRadius: "4px",
-                      color: "#e9d5ff",
-                      background: "rgba(139, 92, 246, 0.25)",
-                      border: "1px solid rgba(167, 139, 250, 0.45)",
-                    }}
-                  >
-                    PBU
-                  </span>
-                </span>
-                <span>{item.stage === "exhaustion_staging" ? "Exhaustion staging" : "Early watch"}</span>
-                <span>{item.reason.replaceAll("_", " ")}</span>
-              </button>
-            ))}
-            {pbuEpisodes.length === 0 && (showShortHistory || pbuWatchlistStages.length === 0) ? (
-              <div style={{ textAlign: "center", padding: "32px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
-                {showShortHistory ? "No resolved PBU episodes." : "No active PBU shadow shorts."}
-                <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
-                  See the full PBU funnel for earlier candidates and outcomes.
-                </div>
-              </div>
-            ) : (
-              pbuEpisodes.map((ep) => {
-                const isSelected = ep.episode_id === selectedPbuId;
-                const isTierA = ep.conviction_tier === "tier_a";
-                const observedPrice = showShortHistory ? ep.resolved_price ?? ep.latest_price : ep.latest_price;
-                const modeledReturn = showShortHistory ? ep.resolved_return_pct : ep.current_return_pct;
-                return (
-                  <Link
-                    key={ep.episode_id}
-                    href={pbuEpisodeHref(ep.episode_id)}
-                    scroll={false}
-                    aria-current={isSelected ? "true" : undefined}
-                    style={{
-                      display: "block",
-                      padding: "10px 12px",
-                      borderRadius: "10px",
-                      marginBottom: "8px",
-                      cursor: "pointer",
-                      background: isSelected
-                        ? "rgba(139, 92, 246, 0.16)"
-                        : "rgba(255, 255, 255, 0.025)",
-                      border: `1px solid ${
-                        isSelected
-                          ? "rgba(167, 139, 250, 0.6)"
-                          : isTierA
-                          ? "rgba(167, 139, 250, 0.28)"
-                          : "rgba(248, 113, 113, 0.22)"
-                      }`,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0 }}>
-                        <span style={{ fontWeight: 800, fontSize: "13px", color: "#ffffff" }}>{ep.symbol}</span>
-                        <span
-                          style={{
-                            fontSize: "9px",
-                            fontWeight: 800,
-                            padding: "1px 5px",
-                            borderRadius: "4px",
-                            color: "#e9d5ff",
-                            background: "rgba(139, 92, 246, 0.25)",
-                            border: "1px solid rgba(167, 139, 250, 0.45)",
-                          }}
-                        >
-                          PBU
-                        </span>
-                        <span
-                          style={{
-                            fontSize: "9px",
-                            fontWeight: 800,
-                            padding: "1px 5px",
-                            borderRadius: "4px",
-                            color: "#f87171",
-                            background: "rgba(248, 113, 113, 0.14)",
-                          }}
-                        >
-                          SHORT
-                        </span>
-                        <span
-                          style={{
-                            fontSize: "9px",
-                            fontWeight: 800,
-                            padding: "1px 5px",
-                            borderRadius: "4px",
-                            color: isTierA ? "#d8b4fe" : "#cbd5e1",
-                            background: isTierA ? "rgba(139, 92, 246, 0.22)" : "rgba(148, 163, 184, 0.16)",
-                          }}
-                        >
-                          {isTierA ? "TIER A" : "TIER B"}
-                        </span>
-                      </div>
-                      <span
-                        title="Modeled move at last PBU evaluation"
-                        style={{
-                          fontFamily: "var(--font-mono)",
-                          fontSize: "12px",
-                          fontWeight: 800,
-                          color: modeledReturn === null ? "var(--text-muted)" : modeledReturn >= 0 ? "#10b981" : "#f87171",
-                        }}
-                      >
-                        {modeledReturn === null ? "Unavailable" : `${modeledReturn >= 0 ? "+" : ""}${modeledReturn.toFixed(2)}%`}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        marginTop: "5px",
-                        fontSize: "10.5px",
-                        fontFamily: "var(--font-mono)",
-                        color: "#94a3b8",
-                      }}
-                    >
-                      <span style={{ color: "#e2e8f0", fontWeight: 700 }}>${formatCandidatePrice(observedPrice)}</span>
-                      <span>
-                        E {formatCandidatePrice(ep.entry_price)} · T {formatCandidatePrice(ep.target_price)}
-                      </span>
-                    </div>
-                    <div className="pbu-episode-status">{pbuWatchlistStatusLabel(ep.watchlist_status)}</div>
-                  </Link>
-                );
-              })
+                ) : (
+                  <>
+                    {filteredOpps.map((opp) => (
+                      <CandidateCard
+                        key={opp.symbol}
+                        opp={opp}
+                        isActive={!selectedPbuId && !selectedPbuStageSymbol && opp.symbol === activeSymbol}
+                        onSelect={onSelect}
+                        price={livePrices?.[opp.symbol]}
+                        priceChange24h={priceChanges24h?.[opp.symbol]}
+                      />
+                    ))}
+                    {filteredPbuRadar.map((ep) => (
+                      <PbuEpisodeCard
+                        key={ep.episode_id}
+                        ep={ep}
+                        lane="RADAR"
+                        isSelected={ep.episode_id === selectedPbuId}
+                        livePrice={livePrices?.[ep.symbol]}
+                      />
+                    ))}
+                  </>
+                )}
+              </section>
             )}
-          </section>
+
+            {showWatchlistSection && (
+              <section aria-label={showShortWatch ? "Watchlist shorts" : "Watchlist setups"}>
+                {showShortAll && (
+                  <h2 className="short-candidate-heading" style={{ marginTop: "12px" }}>
+                    WATCHLIST ({totalWatchlistShown})
+                  </h2>
+                )}
+                {totalWatchlistShown === 0 ? (
+                  <div style={{ textAlign: "center", padding: "28px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
+                    No staged setups in the Watchlist right now.
+                    <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
+                      5/5 pre-ignition coils and PBU shorts awaiting breakdown confirmation appear here automatically.
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {filteredWatchlist.map(renderWatchlistEpisodeCard)}
+                    {filteredPbuWatchlist.map((ep) => (
+                      <PbuEpisodeCard
+                        key={ep.episode_id}
+                        ep={ep}
+                        lane="WATCHLIST"
+                        isSelected={ep.episode_id === selectedPbuId}
+                        livePrice={livePrices?.[ep.symbol]}
+                      />
+                    ))}
+                    {filteredPbuStages.map((item) => (
+                      <PbuStageCard
+                        key={item.symbol}
+                        item={item}
+                        isSelected={selectedPbuStageSymbol?.toUpperCase() === item.symbol.toUpperCase()}
+                        livePrice={livePrices?.[item.symbol]}
+                        onSelect={handleSelectStage}
+                      />
+                    ))}
+                  </>
+                )}
+                <div style={{ textAlign: "center", padding: "8px 4px 12px" }}>
+                  <Link
+                    href="/watchlist?tab=shadow"
+                    style={{
+                      fontSize: "10.5px",
+                      fontWeight: 700,
+                      color: "#c4b5fd",
+                      textDecoration: "none",
+                    }}
+                  >
+                    Full PBU Funnel &amp; History →
+                  </Link>
+                </div>
+              </section>
+            )}
+          </>
         )}
       </div>
     </aside>

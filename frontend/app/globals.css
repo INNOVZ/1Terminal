@@ -415,29 +415,47 @@ body {
 }
 
 .pbu-staged-card {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 4px 8px;
-  padding: 8px 10px;
+  display: block;
+  padding: 11px 12px;
   margin-bottom: 8px;
   width: 100%;
   text-align: left;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-primary);
+  border: 1px solid rgba(167, 139, 250, 0.22);
+  border-radius: 10px;
   cursor: pointer;
   font-size: 11px;
+  font-family: var(--font-main);
+  transition: all 0.15s ease;
 }
 
-.pbu-staged-card span,
+.pbu-staged-card:hover {
+  background: rgba(139, 92, 246, 0.1);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.pbu-staged-card[aria-current="true"] {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(167, 139, 250, 0.65);
+}
+
 .pbu-episode-status {
   color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.pbu-staged-card span:last-child {
-  grid-column: 1 / -1;
-}
-
-.pbu-episode-status {
+  font-size: 10.5px;
   margin-top: 6px;
+}
+
+.badge-pbu-verified {
+  background: rgba(139, 92, 246, 0.18);
+  color: #e9d5ff;
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }

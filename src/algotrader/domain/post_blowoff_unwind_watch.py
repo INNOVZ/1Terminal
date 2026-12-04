@@ -292,9 +292,10 @@ class PbuEvaluation:
     rel_ret_6h_vs_btc: Decimal | None = None
     conviction_tier: str | None = None
     breakdown_trigger: PbuBreakdownTrigger | None = None
+    projected_levels: Mapping[str, Any] | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "symbol": self.symbol,
             "base_asset": base_asset,
             "stage": self.stage.value,
@@ -342,10 +343,16 @@ class PbuEvaluation:
                 if self.rel_ret_6h_vs_btc is not None
                 else None
             ),
+            "ema20_1h": float(self.ema20_1h) if self.ema20_1h is not None else None,
+            "ema50_1h": float(self.ema50_1h) if self.ema50_1h is not None else None,
+            "vwap_24h": float(self.vwap_24h) if self.vwap_24h is not None else None,
             "below_ema80": (
                 bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
             ),
         }
+        if self.projected_levels:
+            payload.update(self.projected_levels)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -405,6 +412,16 @@ class PbuWatchEpisode:
     outcome_measurement_version: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
+        tick = self.breakdown_trigger.price_tick if self.breakdown_trigger else None
+        targets = compute_pbu_target_ladder(
+            self.entry_price, self.stop_price, self.target_price, tick=tick
+        )
+        risk_dist = self.stop_price - self.entry_price
+        rr_ratio = (
+            round(float((self.entry_price - self.target_price) / risk_dist), 2)
+            if risk_dist > ZERO and self.entry_price > self.target_price
+            else 0.0
+        )
         return {
             "episode_id": self.episode_id,
             "symbol": self.symbol,
@@ -419,6 +436,8 @@ class PbuWatchEpisode:
             "entry_price": float(self.entry_price),
             "stop_price": float(self.stop_price),
             "target_price": float(self.target_price),
+            "targets": [float(t) for t in targets],
+            "risk_reward_ratio": rr_ratio,
             "atr_1h": float(self.atr_1h),
             "risk_pct": round(float(self.risk_fraction * HUNDRED), 2),
             "peak_price": float(self.peak_price),
@@ -748,6 +767,291 @@ def _freeze_breakdown_trigger(
     )
 
 
+def compute_pbu_target_ladder(
+    entry: Decimal,
+    stop: Decimal,
+    target_2r: Decimal,
+    *,
+    tick: Decimal | None = None,
+) -> tuple[Decimal, ...]:
+    """Build strictly ordered 3-tier short targets `[T1 (1.0R), T2 (frozen 2.0R), T3 (3.0R)]`."""
+    if not all(v.is_finite() and v > ZERO for v in (entry, stop, target_2r)):
+        return ()
+    risk = stop - entry
+    if risk <= ZERO or target_2r >= entry:
+        return (target_2r,) if ZERO < target_2r < entry else ()
+
+    def _norm(px: Decimal) -> Decimal:
+        if tick is not None and tick.is_finite() and tick > ZERO:
+            return floor_to_increment(px, tick)
+        return px.quantize(Decimal("0.00000001"))
+
+    t1 = _norm(entry - risk)
+    t3 = _norm(entry - Decimal("3") * risk)
+    ordered: list[Decimal] = []
+    if target_2r < t1 < entry:
+        ordered.append(t1)
+    ordered.append(target_2r)
+    if ZERO < t3 < target_2r:
+        ordered.append(t3)
+    return tuple(ordered)
+
+
+def compute_pbu_stage_preview_levels(
+    *,
+    bars: Sequence[Candle],
+    quote: Quote,
+    tick_size: Decimal,
+    policy: PbuWatchPolicy,
+) -> dict[str, Any] | None:
+    """Compute non-binding structural short trigger & 3-tier targets for staged Watchlist cards."""
+    bracket, _ = _build_pbu_bracket(bars=bars, quote=quote, tick_size=tick_size, policy=policy)
+    if bracket is None or not bars:
+        return None
+    recent_low = min(c.low for c in bars[-4:])
+    raw_trigger = recent_low - Decimal("0.05") * bracket.atr_1h
+    trigger = floor_to_increment(raw_trigger, tick_size)
+    if trigger >= bracket.entry_price:
+        trigger = floor_to_increment(bracket.entry_price - Decimal("0.10") * bracket.atr_1h, tick_size)
+    if trigger >= bracket.entry_price:
+        trigger = floor_to_increment(bracket.entry_price - tick_size, tick_size)
+    if trigger <= bracket.target_price:
+        trigger = floor_to_increment(
+            bracket.entry_price - Decimal("0.25") * (bracket.entry_price - bracket.target_price),
+            tick_size,
+        )
+    if not bracket.target_price < trigger < bracket.entry_price:
+        return None
+    targets = compute_pbu_target_ladder(
+        bracket.entry_price, bracket.stop_price, bracket.target_price, tick=tick_size
+    )
+    risk_dist = bracket.stop_price - bracket.entry_price
+    rr_ratio = (
+        round(float((bracket.entry_price - bracket.target_price) / risk_dist), 2)
+        if risk_dist > ZERO
+        else 0.0
+    )
+    return {
+        "tick_size": str(tick_size),
+        "projected_entry": float(bracket.entry_price),
+        "projected_stop": float(bracket.stop_price),
+        "projected_trigger": float(trigger),
+        "projected_targets": [float(t) for t in targets],
+        "risk_pct": round(float(bracket.risk_fraction * HUNDRED), 2),
+        "risk_reward_ratio": rr_ratio,
+    }
+
+
+def pbu_radar_lane(
+    episode: PbuWatchEpisode,
+    *,
+    current_policy_version: str,
+    now: datetime,
+) -> str:
+    """Classify PBU episode into Watchlist -> On-Radar graduation lane (`WATCHLIST` | `ON_RADAR` | `RESOLVED`)."""
+    if episode.state is not PbuWatchState.WATCHING:
+        return "RESOLVED"
+    ref_now = now.astimezone(UTC)
+    if (
+        episode.policy_version == current_policy_version
+        and episode.coverage_complete
+        and episode.updated_at <= ref_now
+        and ref_now < episode.expires_at
+        and episode.breakdown_trigger is not None
+        and episode.breakdown_observation is not None
+    ):
+        return "ON_RADAR"
+    return "WATCHLIST"
+
+
+def build_pbu_episode_checklist(
+    episode: PbuWatchEpisode,
+    *,
+    current_policy_version: str,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Build 5-gate institutional verification checklist for a confirmed PBU short episode."""
+    ref_now = now.astimezone(UTC)
+    track_label = episode.track.value.replace("_", " ").title()
+    ema80_note = (
+        "Below 1H EMA80"
+        if episode.below_ema80 is True
+        else "Above 1H EMA80"
+        if episode.below_ema80 is False
+        else "EMA80 warmup"
+    )
+    gate1_ok = episode.policy_version == current_policy_version
+    gate1 = {
+        "title": "HTF Bearish Structure",
+        "passed": gate1_ok,
+        "status": "passed" if gate1_ok else "unknown",
+        "detail": (
+            f"{track_label} · Peak DD {float(episode.drawdown_from_peak_pct):.1f}% · "
+            f"48h Range {float(episode.range_48h_pct):.1f}% · {ema80_note}"
+        ),
+    }
+
+    rsi_txt = f"1H RSI {float(episode.rsi_1h):.1f}" if episode.rsi_1h is not None else "1H RSI N/A"
+    rvol_txt = (
+        f"12h RVOL {float(episode.breakdown_rvol_12h):.2f}×"
+        if episode.breakdown_rvol_12h is not None
+        else "12h RVOL N/A"
+    )
+    retest_ema = (
+        f" · Retest EMA20 ${episode.breakdown_trigger.retest_ema20}"
+        if episode.breakdown_trigger is not None
+        else ""
+    )
+    gate2 = {
+        "title": "Ordered EMA20 Retest",
+        "passed": True,
+        "status": "passed",
+        "detail": (
+            f"Green bounce touched 1H EMA20 + red rejection · {rsi_txt} · {rvol_txt}{retest_ema}"
+        ),
+    }
+
+    is_tier_a = episode.conviction_tier == "tier_a"
+    decay_txt = (
+        f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
+        if episode.volume_decay_ratio is not None
+        else "Vol decay N/A"
+    )
+    btc_txt = (
+        f"6h vs BTC {float(episode.rel_ret_6h_vs_btc):+.1f} pp"
+        if episode.rel_ret_6h_vs_btc is not None
+        else "6h vs BTC N/A"
+    )
+    gate3 = {
+        "title": "Exhaustion & Conviction",
+        "passed": True,
+        "status": "passed",
+        "detail": (
+            f"{'TIER A (High Exhaustion)' if is_tier_a else 'TIER B (Standard)'} · "
+            f"{decay_txt} · {btc_txt}"
+        ),
+    }
+
+    has_trigger = episode.breakdown_trigger is not None
+    gate4 = {
+        "title": "Frozen Trigger & Bracket",
+        "passed": has_trigger,
+        "status": "passed" if has_trigger else "unknown",
+        "detail": (
+            f"1H Breakdown Trigger ${episode.breakdown_trigger.price} · "
+            f"Risk {float(episode.risk_fraction * HUNDRED):.1f}% (3.5× 1H ATR)"
+            if episode.breakdown_trigger is not None
+            else (
+                f"Legacy pre-trigger episode · Risk {float(episode.risk_fraction * HUNDRED):.1f}% "
+                "(new episodes freeze 1H shelf trigger)"
+            )
+        ),
+    }
+
+    if episode.breakdown_observation is not None:
+        obs = episode.breakdown_observation
+        gate5 = {
+            "title": "1H Breakdown Graduation",
+            "passed": True,
+            "status": "passed",
+            "detail": (
+                f"Graduated to Radar · Closed ${obs.close_price} <= trigger at "
+                f"{obs.bar_closed_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')}"
+            ),
+        }
+    elif episode.state is not PbuWatchState.WATCHING:
+        gate5 = {
+            "title": "1H Breakdown Graduation",
+            "passed": False,
+            "status": "failed",
+            "detail": f"Episode resolved ({episode.state.value.replace('_', ' ')}) without 1H breakdown close",
+        }
+    elif not episode.coverage_complete or episode.updated_at > ref_now or episode.breakdown_trigger is None:
+        gate5 = {
+            "title": "1H Breakdown Graduation",
+            "passed": False,
+            "status": "unknown",
+            "detail": (
+                "Staged in Watchlist · No frozen 1H trigger on this legacy record"
+                if episode.breakdown_trigger is None
+                else "Staged in Watchlist · Awaiting complete 1H candle coverage"
+            ),
+        }
+    else:
+        gate5 = {
+            "title": "1H Breakdown Graduation",
+            "passed": False,
+            "status": "failed",
+            "detail": (
+                f"Staged in Watchlist · Awaiting closed 1H bar <= ${episode.breakdown_trigger.price} "
+                "to graduate to On-Radar"
+            ),
+        }
+
+    return [gate1, gate2, gate3, gate4, gate5]
+
+
+def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Build 5-gate verification checklist for a staged (`exhaustion_staging` / `early_watch`) PBU item."""
+    is_staging = row.get("stage") == PbuFunnelStage.EXHAUSTION_STAGING.value
+    reason = str(row.get("reason") or "awaiting_confirmation").replace("_", " ")
+    dd = row.get("drawdown_from_peak_pct")
+    rng = row.get("range_48h_pct")
+    rsi_val = row.get("rsi_1h")
+    btc_val = row.get("rel_ret_6h_vs_btc")
+    proj_trigger = row.get("projected_trigger")
+    risk_pct = row.get("risk_pct")
+
+    gate1 = {
+        "title": "HTF Bearish Structure",
+        "passed": is_staging,
+        "status": "passed" if is_staging else "failed",
+        "detail": (
+            f"Below 1H EMA20/EMA50 & 24h VWAP · Peak DD {dd}% · 48h Range {rng}%"
+            if is_staging
+            else f"Early Watch · Peak DD {dd}% · 48h Range {rng}% · {reason}"
+        ),
+    }
+    gate2 = {
+        "title": "Ordered EMA20 Retest",
+        "passed": False,
+        "status": "failed",
+        "detail": (
+            f"Pending ({reason})"
+            + (f" · 1H RSI {rsi_val}" if rsi_val is not None else "")
+        ),
+    }
+    gate3_ok = is_staging and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
+    gate3 = {
+        "title": "Exhaustion & Conviction",
+        "passed": gate3_ok,
+        "status": "passed" if gate3_ok else ("unknown" if row.get("reason") == "market_breadth_unavailable" else "failed"),
+        "detail": (
+            f"Liquidity >= $20M · 6h vs BTC {btc_val:+.1f} pp"
+            if isinstance(btc_val, (int, float))
+            else "Liquidity >= $20M · Monitoring volume exhaustion"
+        ),
+    }
+    has_proj = isinstance(proj_trigger, (int, float)) and proj_trigger > 0
+    gate4 = {
+        "title": "Trigger & Risk Bracket",
+        "passed": False,
+        "status": "unknown" if has_proj else "failed",
+        "detail": (
+            f"Projected 1H shelf trigger ${proj_trigger} · Est. risk {risk_pct}% (freezes on EMA20 rejection)"
+            if has_proj
+            else "Bracket freezes once ordered EMA20 retest & rejection confirm"
+        ),
+    }
+    gate5 = {
+        "title": "1H Breakdown Graduation",
+        "passed": False,
+        "status": "failed",
+        "detail": "Awaiting EMA20 rejection & closed 1H breakdown below frozen trigger to graduate to On-Radar",
+    }
+    return [gate1, gate2, gate3, gate4, gate5]
+
+
 def compute_market_breadth_24h_pct(quotes: Mapping[str, Quote]) -> Decimal | None:
     """Compute the percentage of fresh USD-M quotes that are positive over the last 24 hours."""
     total = 0
@@ -869,6 +1173,9 @@ def evaluate_pbu_candidate(
     has_prior_pump = pre_peak_pump_pct >= policy.min_prior_pump_pct
     has_high_vol_range = range_48h_pct >= policy.min_range_48h_pct
 
+    preview_levels = compute_pbu_stage_preview_levels(
+        bars=bars, quote=quote, tick_size=tick_size, policy=policy
+    )
     base_kwargs: dict[str, Any] = {
         "symbol": symbol,
         "peak_price": h48,
@@ -893,6 +1200,7 @@ def evaluate_pbu_candidate(
         "macd_hist_1h": macd_hist_1h,
         "macd_1h_falling": macd_1h_falling,
         "rel_ret_6h_vs_btc": rel_ret_6h_vs_btc,
+        "projected_levels": preview_levels,
     }
 
     # Evaluate confirmation according to `policy.confirmation_mode`.

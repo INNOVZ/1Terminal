@@ -1,3 +1,10 @@
+export interface PbuChecklistItem {
+  title: string;
+  passed: boolean;
+  status?: "passed" | "failed" | "unknown";
+  detail: string;
+}
+
 export interface PbuShadowEpisode {
   episode_id: string;
   symbol: string;
@@ -7,12 +14,15 @@ export interface PbuShadowEpisode {
   track: string;
   state: string;
   watchlist_status?: string;
+  radar_lane?: "ON_RADAR" | "WATCHLIST" | "RESOLVED" | string;
   enrolled_at: string;
   expires_at: string;
   updated_at: string;
   entry_price: number;
   stop_price: number;
   target_price: number;
+  targets?: number[];
+  risk_reward_ratio?: number;
   risk_pct: number;
   breakdown_rvol_12h: number | null;
   peak_price: number;
@@ -26,6 +36,7 @@ export interface PbuShadowEpisode {
   prior_staging_cycles: number;
   be_stop_armed: boolean;
   be_simulated_r: number | null;
+  range_48h_pct?: number;
   drawdown_from_peak_pct: number;
   quote_volume_24h: number;
   latest_price: number;
@@ -42,6 +53,9 @@ export interface PbuShadowEpisode {
   coverage_complete: boolean;
   coverage_gap_reason: string | null;
   policy_version: string;
+  checklist?: PbuChecklistItem[];
+  gates_passed?: number;
+  gates_total?: number;
   breakdown_trigger?: {
     price: string;
     price_tick: string;
@@ -73,23 +87,171 @@ export interface PbuWatchlistStage {
   reason: string;
   observed_at: string;
   expires_at: string;
+  radar_lane?: "WATCHLIST" | string;
+  last_price?: number | null;
+  tick_size?: string | null;
+  projected_entry?: number | null;
+  projected_stop?: number | null;
+  projected_trigger?: number | null;
+  projected_targets?: number[] | null;
+  risk_pct?: number | null;
+  risk_reward_ratio?: number | null;
+  drawdown_from_peak_pct?: number | null;
+  range_48h_pct?: number | null;
+  rsi_1h?: number | null;
+  rel_ret_6h_vs_btc?: number | null;
+  volume_decay_ratio?: number | null;
+  below_ema80?: boolean | null;
+  ema20_1h?: number | null;
+  ema50_1h?: number | null;
+  vwap_24h?: number | null;
+  checklist?: PbuChecklistItem[];
+  gates_passed?: number;
+  gates_total?: number;
+}
+
+export function isPbuRadarGraduated(episode: PbuShadowEpisode): boolean {
+  if (episode.state !== "watching") return false;
+  if (episode.radar_lane === "ON_RADAR") return true;
+  if (episode.radar_lane === "WATCHLIST" || episode.radar_lane === "RESOLVED") return false;
+  return Boolean(
+    episode.coverage_complete &&
+    episode.breakdown_trigger &&
+    episode.breakdown_observation,
+  );
+}
+
+export function pbuEffectiveTargets(episode: {
+  entry_price: number;
+  stop_price: number;
+  target_price: number;
+  targets?: number[] | null;
+}): number[] {
+  if (Array.isArray(episode.targets) && episode.targets.length > 0) {
+    return episode.targets.filter((t) => Number.isFinite(t) && t > 0);
+  }
+  const entry = Number(episode.entry_price);
+  const stop = Number(episode.stop_price);
+  const t2 = Number(episode.target_price);
+  if (!Number.isFinite(entry) || !Number.isFinite(stop) || !Number.isFinite(t2) || entry <= 0 || stop <= entry) {
+    return Number.isFinite(t2) && t2 > 0 ? [t2] : [];
+  }
+  const risk = stop - entry;
+  const t1 = entry - risk;
+  const t3 = entry - 3 * risk;
+  const out: number[] = [];
+  if (t1 < entry && t1 > t2) out.push(t1);
+  if (t2 > 0 && t2 < entry) out.push(t2);
+  if (t3 > 0 && t3 < t2) out.push(t3);
+  return out;
+}
+
+export function pbuEffectiveChecklist(episode: PbuShadowEpisode, currentPolicyVersion?: string): PbuChecklistItem[] {
+  if (Array.isArray(episode.checklist) && episode.checklist.length > 0) {
+    return episode.checklist;
+  }
+  const policyMatch = !currentPolicyVersion || episode.policy_version === currentPolicyVersion;
+  const hasTrigger = Boolean(episode.breakdown_trigger);
+  const hasObs = Boolean(episode.breakdown_observation);
+  return [
+    {
+      title: "HTF Bearish Structure",
+      passed: policyMatch,
+      status: policyMatch ? "passed" : "unknown",
+      detail: `${episode.track.replaceAll("_", " ")} · Peak DD ${episode.drawdown_from_peak_pct.toFixed(1)}%`,
+    },
+    {
+      title: "Ordered EMA20 Retest",
+      passed: true,
+      status: "passed",
+      detail: `Green bounce touched 1H EMA20 + red rejection · 1H RSI ${episode.rsi_1h?.toFixed(1) ?? "N/A"}`,
+    },
+    {
+      title: "Exhaustion & Conviction",
+      passed: true,
+      status: "passed",
+      detail: `${episode.conviction_tier === "tier_a" ? "TIER A" : "TIER B"} · 6h vs BTC ${episode.rel_ret_6h_vs_btc === null ? "N/A" : `${episode.rel_ret_6h_vs_btc > 0 ? "+" : ""}${episode.rel_ret_6h_vs_btc} pp`}`,
+    },
+    {
+      title: "Frozen Trigger & Bracket",
+      passed: hasTrigger,
+      status: hasTrigger ? "passed" : "unknown",
+      detail: hasTrigger
+        ? `1H Breakdown Trigger $${episode.breakdown_trigger!.price} · Risk ${episode.risk_pct.toFixed(1)}%`
+        : `Legacy pre-trigger episode · Risk ${episode.risk_pct.toFixed(1)}%`,
+    },
+    {
+      title: "1H Breakdown Graduation",
+      passed: hasObs,
+      status: hasObs ? "passed" : hasTrigger ? "failed" : "unknown",
+      detail: hasObs
+        ? `Graduated to Radar · Closed $${episode.breakdown_observation!.close_price}`
+        : hasTrigger
+          ? `Awaiting closed 1H bar <= $${episode.breakdown_trigger!.price} to graduate to On-Radar`
+          : "Staged in Watchlist · No frozen 1H trigger on this legacy record",
+    },
+  ];
+}
+
+export function pbuStageChecklist(stage: PbuWatchlistStage): PbuChecklistItem[] {
+  if (Array.isArray(stage.checklist) && stage.checklist.length > 0) {
+    return stage.checklist;
+  }
+  const isStaging = stage.stage === "exhaustion_staging";
+  const reason = stage.reason.replaceAll("_", " ");
+  return [
+    {
+      title: "HTF Bearish Structure",
+      passed: isStaging,
+      status: isStaging ? "passed" : "failed",
+      detail: isStaging
+        ? "Below 1H EMA20/EMA50 & 24h VWAP"
+        : `Early Watch · ${reason}`,
+    },
+    {
+      title: "Ordered EMA20 Retest",
+      passed: false,
+      status: "failed",
+      detail: `Pending (${reason})`,
+    },
+    {
+      title: "Exhaustion & Conviction",
+      passed: isStaging,
+      status: isStaging ? "passed" : "failed",
+      detail: "Liquidity >= $20M · Monitoring volume exhaustion",
+    },
+    {
+      title: "Trigger & Risk Bracket",
+      passed: false,
+      status: stage.projected_trigger ? "unknown" : "failed",
+      detail: stage.projected_trigger
+        ? `Projected 1H shelf trigger $${stage.projected_trigger} (freezes on EMA20 rejection)`
+        : "Bracket freezes once ordered EMA20 retest & rejection confirm",
+    },
+    {
+      title: "1H Breakdown Graduation",
+      passed: false,
+      status: "failed",
+      detail: "Awaiting EMA20 rejection & closed 1H breakdown below frozen trigger to graduate to On-Radar",
+    },
+  ];
 }
 
 const watchlistStatusLabels: Readonly<Record<string, string>> = {
-  resolved: "Resolved shadow episode",
+  resolved: "Resolved episode",
   outcome_pending: "Expiry evidence pending",
   window_ended: "Observation window ended",
   prior_policy: "Prior policy",
   evidence_unavailable: "Evidence incomplete",
   observation_stale: "Observation stale",
-  no_recorded_trigger: "No recorded trigger",
-  awaiting_breakdown: "Awaiting closed-bar breakdown",
-  handoff_window_ended: "Shadow recheck window ended",
-  eligible_for_shadow_recheck: "Breakdown observed · eligible for shadow recheck",
-  breakdown_observed: "Breakdown observed",
+  no_recorded_trigger: "Legacy record · awaiting new trigger cycle",
+  awaiting_breakdown: "Awaiting 1H breakdown trigger",
+  handoff_window_ended: "Breakdown observed · recheck window ended",
+  eligible_for_shadow_recheck: "1H breakdown confirmed · On-Radar",
+  breakdown_observed: "1H breakdown confirmed · On-Radar",
 };
 
 export function pbuWatchlistStatusLabel(status?: string): string {
   return (status && Object.hasOwn(watchlistStatusLabels, status) && watchlistStatusLabels[status])
-    || "Shadow observation";
+    || "PBU Watchlist";
 }

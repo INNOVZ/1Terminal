@@ -2321,3 +2321,101 @@ def test_pbu_v41_steep_blowoff_ema_lag_stages_and_confirms_only_on_ordered_ema20
     assert ev_ok.ema20_1h > ev_ok.ema50_1h
     assert ev_ok.track is PbuTrack.FAST_BLOWOFF_FAILURE
     assert ev_ok.stage is PbuFunnelStage.CONFIRMED_SHORT
+
+
+def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path: Path) -> None:
+    """Verify 3-tier short target ladder, 5-gate checklist, staged trigger preview, and Watchlist->On-Radar graduation."""
+    from algotrader.domain.post_blowoff_unwind_watch import (
+        PbuBreakdownObservation,
+        build_pbu_episode_checklist,
+        compute_pbu_target_ladder,
+        pbu_radar_lane,
+    )
+
+    # 1. Target ladder: strictly ordered stop > entry > T1 (1R) > T2 (exact 2R) > T3 (3R) > 0
+    ladder = compute_pbu_target_ladder(D("1.0000"), D("1.1000"), D("0.8000"), tick=D("0.0001"))
+    assert ladder == (D("0.9000"), D("0.8000"), D("0.7000"))
+
+    # 2. Staged candidate includes non-binding structural projected trigger & 3-tier targets
+    candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12, ret4_positive=True)
+    staged_ev = evaluate_pbu_candidate(
+        "STGUSDT",
+        candles,
+        now=T0,
+        quote=_quote("STGUSDT", "1.1200", now=T0, vol_24h="45000000"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+        btc_ret_6h_pct=D("0.5"),
+    )
+    assert staged_ev.stage is PbuFunnelStage.EXHAUSTION_STAGING
+    summary = staged_ev.stage_summary_dict(base_asset="STG", last_price=D("1.1200"))
+    assert summary["projected_stop"] > summary["projected_entry"] > summary["projected_trigger"] > 0
+    assert len(summary["projected_targets"]) == 3
+    assert summary["projected_targets"][0] > summary["projected_targets"][1] > summary["projected_targets"][2] > 0
+
+    # 3. Confirmed episode starts in WATCHLIST (4/5 gates) and graduates to ON_RADAR (5/5 gates) on 1H breakdown
+    confirm_candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
+    confirm_ev = evaluate_pbu_candidate(
+        "GRDUSDT",
+        confirm_candles,
+        now=T0,
+        quote=_quote("GRDUSDT", "1.1200", now=T0, vol_24h="45000000"),
+        tick_size=D("0.0001"),
+        market_breadth_24h_pct=D("40.0"),
+        btc_ret_6h_pct=D("1.0"),
+    )
+    assert confirm_ev.qualified is True and confirm_ev.breakdown_trigger is not None
+    ep = create_pbu_episode(symbol="GRDUSDT", base_asset="GRD", evaluation=confirm_ev, now=T0)
+    ep_dict = ep.as_dict()
+    assert len(ep_dict["targets"]) == 3
+    assert ep_dict["targets"][1] == ep_dict["target_price"]
+    assert ep_dict["stop_price"] > ep_dict["entry_price"] > ep_dict["targets"][0] > ep_dict["targets"][1] > ep_dict["targets"][2] > 0
+
+    pre_lane = pbu_radar_lane(ep, current_policy_version=ep.policy_version, now=T0 + timedelta(minutes=5))
+    pre_checks = build_pbu_episode_checklist(ep, current_policy_version=ep.policy_version, now=T0 + timedelta(minutes=5))
+    assert pre_lane == "WATCHLIST"
+    assert len(pre_checks) == 5
+    assert sum(1 for c in pre_checks if c["passed"]) == 4
+    assert pre_checks[-1]["title"] == "1H Breakdown Graduation" and pre_checks[-1]["passed"] is False
+
+    grad_at = T0 + timedelta(hours=1)
+    grad_ep = replace(
+        ep,
+        updated_at=grad_at,
+        breakdown_observation=PbuBreakdownObservation(
+            bar_closed_at=grad_at,
+            observed_at=grad_at + timedelta(seconds=5),
+            close_price=confirm_ev.breakdown_trigger.price - D("0.0005"),
+        ),
+    )
+    post_lane = pbu_radar_lane(grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1))
+    post_checks = build_pbu_episode_checklist(grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1))
+    assert post_lane == "ON_RADAR"
+    assert sum(1 for c in post_checks if c["passed"]) == 5
+
+    # Service snapshot & episode_view expose radar_lane, checklist, gates_passed, gates_total
+    live_now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    live_ep = replace(
+        grad_ep,
+        enrolled_at=live_now - timedelta(hours=2),
+        updated_at=live_now - timedelta(minutes=5),
+        expires_at=live_now + timedelta(hours=22),
+    )
+    store = PostBlowoffUnwindWatchStore(tmp_path / "pbu_grad.sqlite3")
+    store.save_cycle(
+        {"cycle_id": "c1", "evaluated_at": live_now.isoformat(), "status": "ok", "policy_version": ep.policy_version},
+        [live_ep],
+    )
+    svc = PostBlowoffUnwindWatchService(
+        store,
+        Settings(_env_file=None, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+    )
+    view = svc.episode_view(live_ep.episode_id)
+    assert view is not None
+    assert view["episode"]["radar_lane"] == "ON_RADAR"
+    assert view["episode"]["gates_passed"] == 5
+    assert view["episode"]["gates_total"] == 5
+    assert len(view["episode"]["checklist"]) == 5
+    assert len(view["episode"]["targets"]) == 3
+    # Expired episode never stays ON_RADAR
+    assert pbu_radar_lane(live_ep, current_policy_version=ep.policy_version, now=live_ep.expires_at + timedelta(seconds=1)) == "WATCHLIST"
