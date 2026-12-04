@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  isPbuMainWatchlistEpisode,
+  isPbuMainWatchlistStage,
   isPbuRadarGraduated,
   pbuEpisodeHref,
   pbuWatchlistStatusLabel,
@@ -701,7 +703,6 @@ export interface UniverseToken {
 }
 
 type SidebarFilter = "ALL" | "LONGS" | "SHORTS" | "WATCHLIST";
-const shortLanes = ["All", "Radar", "Watchlist"] as const;
 
 const PbuEpisodeCard = memo(function PbuEpisodeCard({
   ep,
@@ -1081,7 +1082,6 @@ function CandidateSidebar({
 }: CandidateSidebarProps) {
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
-  const [manualShortLane, setManualShortLane] = useState<(typeof shortLanes)[number] | null>(null);
 
   const normalizedQuery = search.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -1092,35 +1092,47 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  // Strict PBU Watchlist -> On-Radar graduation split (disjoint by episode)
+  // Strict PBU Main Watchlist -> On-Radar graduation split (disjoint, excludes early_watch & shadow-only noise)
   const pbuRadarShorts = useMemo(
     () => shadowShorts.filter((ep) => isPbuRadarGraduated(ep)),
     [shadowShorts],
   );
-  const pbuWatchlistEpisodes = useMemo(
-    () => shadowShorts.filter((ep) => !isPbuRadarGraduated(ep)),
-    [shadowShorts],
-  );
+  const pbuWatchlistEpisodes = useMemo(() => {
+    const radarSyms = new Set([
+      ...opportunities.map((o) => o.symbol.toUpperCase()),
+      ...pbuRadarShorts.map((ep) => ep.symbol.toUpperCase()),
+    ]);
+    return shadowShorts.filter(
+      (ep) => isPbuMainWatchlistEpisode(ep) && !radarSyms.has(ep.symbol.toUpperCase()),
+    );
+  }, [opportunities, shadowShorts, pbuRadarShorts]);
   const disjointPbuStages = useMemo(() => {
-    const activePbuSyms = new Set(shadowShorts.map((ep) => ep.symbol.toUpperCase()));
-    return pbuWatchlistStages.filter((s) => !activePbuSyms.has(s.symbol.toUpperCase()));
-  }, [shadowShorts, pbuWatchlistStages]);
+    const occupied = new Set([
+      ...opportunities.map((o) => o.symbol.toUpperCase()),
+      ...pbuRadarShorts.map((ep) => ep.symbol.toUpperCase()),
+      ...pbuWatchlistEpisodes.map((ep) => ep.symbol.toUpperCase()),
+    ]);
+    return pbuWatchlistStages.filter(
+      (s) => isPbuMainWatchlistStage(s) && !occupied.has(s.symbol.toUpperCase()),
+    );
+  }, [opportunities, pbuRadarShorts, pbuWatchlistEpisodes, pbuWatchlistStages]);
 
-  const filter: SidebarFilter = manualFilter ?? (
-    selectedPbuId || selectedPbuStageSymbol || openShorts
-      ? "SHORTS"
-      : opportunities.length === 0 && pbuRadarShorts.length === 0
-        && (disjointWatchlist.length > 0 || pbuWatchlistEpisodes.length > 0 || disjointPbuStages.length > 0)
-        ? "WATCHLIST"
-        : "ALL"
+  const selectedPbuIsWatchlist = Boolean(
+    selectedPbuStageSymbol ||
+      (selectedPbuId && pbuWatchlistEpisodes.some((ep) => ep.episode_id === selectedPbuId)),
   );
-  const shortLane = manualShortLane ?? "All";
+  const filter: SidebarFilter = manualFilter ?? (
+    selectedPbuIsWatchlist
+      ? "WATCHLIST"
+      : selectedPbuId || openShorts
+        ? "SHORTS"
+        : opportunities.length === 0 && pbuRadarShorts.length === 0
+          && (disjointWatchlist.length > 0 || pbuWatchlistEpisodes.length > 0 || disjointPbuStages.length > 0)
+          ? "WATCHLIST"
+          : "ALL"
+  );
 
-  const showShortAll = filter === "SHORTS" && shortLane === "All";
-  const showShortRadar = filter === "SHORTS" && (shortLane === "Radar" || showShortAll);
-  const showShortWatch = filter === "SHORTS" && (shortLane === "Watchlist" || showShortAll);
-
-  // Memoize counts across tabs to avoid re-filtering on every keystroke
+  // Memoize counts across the 4 main tabs (All/Longs/Shorts = ON-RADAR only; Watchlist = single unified Watchlist)
   const counts = useMemo(() => {
     let longs = 0;
     let radarShorts5of5 = 0;
@@ -1131,23 +1143,16 @@ function CandidateSidebar({
         longs++;
       }
     }
-    const watchlistShorts5of5 = disjointWatchlist.filter(
-      (ep) => ep.direction?.toLowerCase() === "short",
-    ).length;
     const radarShortsTotal = radarShorts5of5 + pbuRadarShorts.length;
-    const watchlistShortsTotal =
-      watchlistShorts5of5 + pbuWatchlistEpisodes.length + disjointPbuStages.length;
     return {
       all: opportunities.length + pbuRadarShorts.length,
       longs,
-      radarShorts: radarShortsTotal,
-      watchlistShorts: watchlistShortsTotal,
-      shorts: radarShortsTotal + watchlistShortsTotal,
+      shorts: radarShortsTotal,
       watchlist: disjointWatchlist.length + pbuWatchlistEpisodes.length + disjointPbuStages.length,
     };
   }, [
     opportunities,
-    disjointWatchlist,
+    disjointWatchlist.length,
     pbuRadarShorts.length,
     pbuWatchlistEpisodes.length,
     disjointPbuStages.length,
@@ -1155,7 +1160,7 @@ function CandidateSidebar({
 
   // Filtered 5/5 Radar opportunities
   const filteredOpps = useMemo(() => {
-    if (!isSearching && (filter === "WATCHLIST" || (filter === "SHORTS" && !showShortRadar))) return [];
+    if (!isSearching && filter === "WATCHLIST") return [];
     return opportunities.filter((opp) => {
       if (normalizedQuery) {
         const sym = opp.symbol.toLowerCase();
@@ -1167,44 +1172,42 @@ function CandidateSidebar({
       if (filter === "SHORTS") return isShort;
       return true;
     });
-  }, [opportunities, normalizedQuery, isSearching, filter, showShortRadar]);
+  }, [opportunities, normalizedQuery, isSearching, filter]);
 
-  // Filtered PBU Radar-graduated shorts
+  // Filtered PBU Radar-graduated shorts (shown under All & Shorts ONLY)
   const filteredPbuRadar = useMemo(() => {
-    if (!isSearching && filter !== "ALL" && !showShortRadar) return [];
+    if (!isSearching && filter !== "ALL" && filter !== "SHORTS") return [];
     return pbuRadarShorts.filter((ep) =>
       normalizedQuery
         ? ep.symbol.toLowerCase().includes(normalizedQuery) || ep.base_asset.toLowerCase().includes(normalizedQuery)
         : true,
     );
-  }, [pbuRadarShorts, normalizedQuery, isSearching, filter, showShortRadar]);
+  }, [pbuRadarShorts, normalizedQuery, isSearching, filter]);
 
-  // Filtered 5/5 / 4/5 Watchlist episodes
+  // Filtered 5/5 / 4/5 Watchlist episodes (shown under single main Watchlist tab)
   const filteredWatchlist = useMemo(() => {
-    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
+    if (!isSearching && filter !== "WATCHLIST") return [];
     return disjointWatchlist.filter((ep) =>
-      normalizedQuery
-        ? ep.symbol.toLowerCase().includes(normalizedQuery)
-        : !showShortWatch || ep.direction?.toLowerCase() === "short",
+      normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : true,
     );
-  }, [disjointWatchlist, normalizedQuery, isSearching, filter, showShortWatch]);
+  }, [disjointWatchlist, normalizedQuery, isSearching, filter]);
 
-  // Filtered PBU Watchlist active episodes & staged candidates
+  // Filtered PBU Main Watchlist armed episodes & exhaustion staging setups
   const filteredPbuWatchlist = useMemo(() => {
-    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
+    if (!isSearching && filter !== "WATCHLIST") return [];
     return pbuWatchlistEpisodes.filter((ep) =>
       normalizedQuery
         ? ep.symbol.toLowerCase().includes(normalizedQuery) || ep.base_asset.toLowerCase().includes(normalizedQuery)
         : true,
     );
-  }, [pbuWatchlistEpisodes, normalizedQuery, isSearching, filter, showShortWatch]);
+  }, [pbuWatchlistEpisodes, normalizedQuery, isSearching, filter]);
 
   const filteredPbuStages = useMemo(() => {
-    if (!isSearching && filter !== "WATCHLIST" && !showShortWatch) return [];
+    if (!isSearching && filter !== "WATCHLIST") return [];
     return disjointPbuStages.filter((s) =>
       normalizedQuery ? s.symbol.toLowerCase().includes(normalizedQuery) : true,
     );
-  }, [disjointPbuStages, normalizedQuery, isSearching, filter, showShortWatch]);
+  }, [disjointPbuStages, normalizedQuery, isSearching, filter]);
 
   // Global search across the Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
   const filteredUniverse = useMemo(() => {
@@ -1212,7 +1215,8 @@ function CandidateSidebar({
     const seen = new Set<string>();
     for (const opp of opportunities) seen.add(opp.symbol.toUpperCase());
     for (const ep of disjointWatchlist) seen.add(ep.symbol.toUpperCase());
-    for (const ep of shadowShorts) seen.add(ep.symbol.toUpperCase());
+    for (const ep of pbuRadarShorts) seen.add(ep.symbol.toUpperCase());
+    for (const ep of pbuWatchlistEpisodes) seen.add(ep.symbol.toUpperCase());
     for (const s of disjointPbuStages) seen.add(s.symbol.toUpperCase());
 
     const matches: { token: UniverseToken; rank: number }[] = [];
@@ -1231,7 +1235,7 @@ function CandidateSidebar({
     }
     matches.sort((a, b) => a.rank - b.rank || a.token.symbol.localeCompare(b.token.symbol));
     return matches.slice(0, 30).map((m) => m.token);
-  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, shadowShorts, disjointPbuStages]);
+  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, pbuRadarShorts, pbuWatchlistEpisodes, disjointPbuStages]);
 
   const handleSelectStage = useCallback(
     (stage: PbuWatchlistStage) => {
@@ -1396,8 +1400,8 @@ function CandidateSidebar({
     );
   };
 
-  const showRadarSection = !isSearching && (filter === "ALL" || filter === "LONGS" || showShortRadar);
-  const showWatchlistSection = !isSearching && (filter === "WATCHLIST" || showShortWatch);
+  const showRadarSection = !isSearching && filter !== "WATCHLIST";
+  const showWatchlistSection = !isSearching && filter === "WATCHLIST";
   const totalRadarShown = filteredOpps.length + filteredPbuRadar.length;
   const totalWatchlistShown = filteredWatchlist.length + filteredPbuWatchlist.length + filteredPbuStages.length;
 
@@ -1486,10 +1490,7 @@ function CandidateSidebar({
                 key={tab}
                 type="button"
                 aria-pressed={isTabActive}
-                onClick={() => {
-                  setManualFilter(tab);
-                  if (tab === "SHORTS") setManualShortLane("All");
-                }}
+                onClick={() => setManualFilter(tab)}
                 style={{
                   background: isTabActive
                     ? tab === "WATCHLIST"
@@ -1539,49 +1540,6 @@ function CandidateSidebar({
           })}
         </div>
       </div>
-
-      {/* Shorts Sub-Tabs: ONLY All | Radar | Watchlist */}
-      {filter === "SHORTS" && !isSearching && (
-        <div
-          role="group"
-          aria-label="Short candidate views"
-          style={{
-            display: "flex",
-            gap: "6px",
-            padding: "8px 12px 2px",
-          }}
-        >
-          {shortLanes.map((lane) => {
-            const active = shortLane === lane;
-            return (
-              <button
-                key={lane}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setManualShortLane(lane)}
-                style={{
-                  flex: 1,
-                  padding: "4px 8px",
-                  borderRadius: "6px",
-                  fontSize: "10.5px",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                  color: active ? "#ffffff" : "var(--text-muted)",
-                  border: `1px solid ${active ? "rgba(239, 68, 68, 0.45)" : "var(--border-subtle)"}`,
-                  background: active ? "rgba(239, 68, 68, 0.16)" : "transparent",
-                  transition: "all 0.15s ease",
-                }}
-              >
-                {lane === "All"
-                  ? `All (${counts.shorts})`
-                  : lane === "Radar"
-                    ? `Radar (${counts.radarShorts})`
-                    : `Watchlist (${counts.watchlistShorts})`}
-              </button>
-            );
-          })}
-        </div>
-      )}
 
       {/* Candidate List */}
       <div className="candidate-list-container" style={{ flex: 1, overflowY: "auto", padding: "10px" }}>
@@ -1742,9 +1700,6 @@ function CandidateSidebar({
           <>
             {showRadarSection && (
               <section aria-label={filter === "SHORTS" ? "Radar shorts" : "Radar candidates"}>
-                {showShortAll && (
-                  <h2 className="short-candidate-heading">ON RADAR ({totalRadarShown})</h2>
-                )}
                 {totalRadarShown === 0 ? (
                   <div style={{ textAlign: "center", padding: "18px 12px", color: "var(--text-muted)", fontSize: "12px" }}>
                     {filter === "SHORTS"
@@ -1780,12 +1735,7 @@ function CandidateSidebar({
             )}
 
             {showWatchlistSection && (
-              <section aria-label={showShortWatch ? "Watchlist shorts" : "Watchlist setups"}>
-                {showShortAll && (
-                  <h2 className="short-candidate-heading" style={{ marginTop: "12px" }}>
-                    WATCHLIST ({totalWatchlistShown})
-                  </h2>
-                )}
+              <section aria-label="Main watchlist setups">
                 {totalWatchlistShown === 0 ? (
                   <div style={{ textAlign: "center", padding: "28px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
                     No staged setups in the Watchlist right now.

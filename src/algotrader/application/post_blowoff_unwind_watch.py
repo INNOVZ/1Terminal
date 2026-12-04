@@ -37,7 +37,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     compute_market_breadth_24h_pct,
     create_pbu_episode,
     evaluate_pbu_candidate,
-    pbu_radar_lane,
+    evaluate_pbu_radar_graduation,
     select_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
@@ -533,7 +533,7 @@ class PostBlowoffUnwindWatchService:
             now=now,
         )
         gates_passed = sum(1 for item in checklist if item.get("passed") is True)
-        lane = pbu_radar_lane(
+        lane, grad_reason, rem_rr = evaluate_pbu_radar_graduation(
             episode,
             current_policy_version=self.policy.version,
             now=now,
@@ -542,6 +542,8 @@ class PostBlowoffUnwindWatchService:
             **episode.as_dict(),
             "watchlist_status": self._watchlist_status(episode, now),
             "radar_lane": lane,
+            "graduation_reason": grad_reason,
+            "remaining_net_rr": float(rem_rr) if rem_rr is not None else None,
             "checklist": checklist,
             "gates_passed": gates_passed,
             "gates_total": len(checklist),
@@ -608,7 +610,11 @@ class PostBlowoffUnwindWatchService:
                         "reason": row["reason"],
                         "observed_at": observed_at.isoformat(),
                         "expires_at": (observed_at + self._watchlist_max_age).isoformat(),
-                        "radar_lane": "WATCHLIST",
+                        "radar_lane": (
+                            "WATCHLIST"
+                            if row["stage"] == PbuFunnelStage.EXHAUSTION_STAGING.value
+                            else "SHADOW_ONLY"
+                        ),
                         "last_price": row.get("last_price"),
                         "tick_size": row.get("tick_size"),
                         "projected_entry": row.get("projected_entry"),

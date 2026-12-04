@@ -2329,6 +2329,7 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         PbuBreakdownObservation,
         build_pbu_episode_checklist,
         compute_pbu_target_ladder,
+        evaluate_pbu_radar_graduation,
         pbu_radar_lane,
     )
 
@@ -2353,7 +2354,7 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert len(summary["projected_targets"]) == 3
     assert summary["projected_targets"][0] > summary["projected_targets"][1] > summary["projected_targets"][2] > 0
 
-    # 3. Confirmed episode starts in WATCHLIST (4/5 gates) and graduates to ON_RADAR (5/5 gates) on 1H breakdown
+    # 3. Confirmed episode starts in WATCHLIST (4/5 gates) and graduates to ON_RADAR (5/5 gates) on timely 1H breakdown
     confirm_candles = _blowoff_unwind_candles(T0, peak=1.60, low_base=1.00, final_close=1.12)
     confirm_ev = evaluate_pbu_candidate(
         "GRDUSDT",
@@ -2366,6 +2367,7 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     )
     assert confirm_ev.qualified is True and confirm_ev.breakdown_trigger is not None
     ep = create_pbu_episode(symbol="GRDUSDT", base_asset="GRD", evaluation=confirm_ev, now=T0)
+    ep = replace(ep, rel_ret_6h_vs_btc=D("-2.5"))
     ep_dict = ep.as_dict()
     assert len(ep_dict["targets"]) == 3
     assert ep_dict["targets"][1] == ep_dict["target_price"]
@@ -2376,8 +2378,30 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert pre_lane == "WATCHLIST"
     assert len(pre_checks) == 5
     assert sum(1 for c in pre_checks if c["passed"]) == 4
-    assert pre_checks[-1]["title"] == "1H Breakdown Graduation" and pre_checks[-1]["passed"] is False
+    assert "1H Breakdown Graduation" in pre_checks[-1]["title"] and pre_checks[-1]["passed"] is False
 
+    # 3b. After 4h without breakdown, episode exits Main Watchlist to SHADOW_ONLY (never clutters Watchlist)
+    expired_wait_lane, expired_wait_reason, _ = evaluate_pbu_radar_graduation(
+        ep, current_policy_version=ep.policy_version, now=T0 + timedelta(hours=4, minutes=1)
+    )
+    assert expired_wait_lane == "SHADOW_ONLY"
+    assert expired_wait_reason == "breakdown_window_4h_expired"
+
+    # 3c. Rebound veto (>= +3pp vs BTC) and legacy missing-trigger episodes stay SHADOW_ONLY
+    vetoed_lane, vetoed_reason, _ = evaluate_pbu_radar_graduation(
+        replace(ep, rel_ret_6h_vs_btc=D("4.5")),
+        current_policy_version=ep.policy_version,
+        now=T0 + timedelta(minutes=5),
+    )
+    assert vetoed_lane == "SHADOW_ONLY" and vetoed_reason == "rebound_veto_rel6h_above_3pp"
+    legacy_lane, legacy_reason, _ = evaluate_pbu_radar_graduation(
+        replace(ep, breakdown_trigger=None),
+        current_policy_version=ep.policy_version,
+        now=T0 + timedelta(minutes=5),
+    )
+    assert legacy_lane == "SHADOW_ONLY" and legacy_reason == "no_frozen_breakdown_trigger"
+
+    # 4. Timely 1H breakdown (<= 4h) with remaining Net R:R >= 1.50 graduates to ON_RADAR!
     grad_at = T0 + timedelta(hours=1)
     grad_ep = replace(
         ep,
@@ -2388,18 +2412,55 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
             close_price=confirm_ev.breakdown_trigger.price - D("0.0005"),
         ),
     )
-    post_lane = pbu_radar_lane(grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1))
+    post_lane, post_reason, rem_rr = evaluate_pbu_radar_graduation(
+        grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1)
+    )
     post_checks = build_pbu_episode_checklist(grad_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1))
     assert post_lane == "ON_RADAR"
+    assert post_reason == "graduated_1h_breakdown_confirmed"
+    assert rem_rr is not None and rem_rr >= D("1.50")
     assert sum(1 for c in post_checks if c["passed"]) == 5
 
-    # Service snapshot & episode_view expose radar_lane, checklist, gates_passed, gates_total
+    # 4b. Overextended confirming close (remaining Net R:R < 1.50) is withheld to SHADOW_ONLY (anti-chasing!)
+    chased_ep = replace(
+        grad_ep,
+        breakdown_observation=PbuBreakdownObservation(
+            bar_closed_at=grad_at,
+            observed_at=grad_at + timedelta(seconds=5),
+            close_price=ep.target_price + (ep.entry_price - ep.target_price) * D("0.30"),
+        ),
+    )
+    chased_lane, chased_reason, _ = evaluate_pbu_radar_graduation(
+        chased_ep, current_policy_version=ep.policy_version, now=grad_at + timedelta(minutes=1)
+    )
+    assert chased_lane == "SHADOW_ONLY" and chased_reason == "remaining_net_rr_below_1_50"
+
+    # 4c. Late breakdown (> 4h after signal) is withheld to SHADOW_ONLY
+    late_ep = replace(
+        grad_ep,
+        breakdown_observation=PbuBreakdownObservation(
+            bar_closed_at=T0 + timedelta(hours=5),
+            observed_at=T0 + timedelta(hours=5, seconds=5),
+            close_price=confirm_ev.breakdown_trigger.price - D("0.0005"),
+        ),
+    )
+    late_lane, late_reason, _ = evaluate_pbu_radar_graduation(
+        late_ep, current_policy_version=ep.policy_version, now=T0 + timedelta(hours=5, minutes=1)
+    )
+    assert late_lane == "SHADOW_ONLY" and late_reason == "confirmation_late_over_4h"
+
+    # 5. Service snapshot & episode_view expose radar_lane, graduation_reason, remaining_net_rr, checklist
     live_now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     live_ep = replace(
         grad_ep,
         enrolled_at=live_now - timedelta(hours=2),
         updated_at=live_now - timedelta(minutes=5),
         expires_at=live_now + timedelta(hours=22),
+        breakdown_observation=PbuBreakdownObservation(
+            bar_closed_at=live_now - timedelta(hours=1),
+            observed_at=live_now - timedelta(minutes=59),
+            close_price=confirm_ev.breakdown_trigger.price - D("0.0005"),
+        ),
     )
     store = PostBlowoffUnwindWatchStore(tmp_path / "pbu_grad.sqlite3")
     store.save_cycle(
@@ -2413,9 +2474,11 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     view = svc.episode_view(live_ep.episode_id)
     assert view is not None
     assert view["episode"]["radar_lane"] == "ON_RADAR"
+    assert view["episode"]["graduation_reason"] == "graduated_1h_breakdown_confirmed"
+    assert view["episode"]["remaining_net_rr"] >= 1.5
     assert view["episode"]["gates_passed"] == 5
     assert view["episode"]["gates_total"] == 5
     assert len(view["episode"]["checklist"]) == 5
     assert len(view["episode"]["targets"]) == 3
     # Expired episode never stays ON_RADAR
-    assert pbu_radar_lane(live_ep, current_policy_version=ep.policy_version, now=live_ep.expires_at + timedelta(seconds=1)) == "WATCHLIST"
+    assert pbu_radar_lane(live_ep, current_policy_version=ep.policy_version, now=live_ep.expires_at + timedelta(seconds=1)) == "SHADOW_ONLY"

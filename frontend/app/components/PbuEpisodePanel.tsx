@@ -417,22 +417,33 @@ export default function PbuEpisodePanel({
     (riskDist > 0 ? Number(((episode.entry_price - episode.target_price) / riskDist).toFixed(2)) : 2.0);
   const isTierA = episode.conviction_tier === "tier_a";
 
+  const isShadowOnly = !resolved && episode.radar_lane === "SHADOW_ONLY";
   const statusPillText = resolved
     ? episode.state.replaceAll("_", " ").toUpperCase()
     : graduated
       ? "ON RADAR · BREAKDOWN"
-      : "WATCHLIST · AWAITING TRIGGER";
+      : isShadowOnly
+        ? "SHADOW LEDGER ONLY"
+        : "WATCHLIST · ARMED (<= 4H)";
   const statusColor = resolved
     ? episode.state === "target_reached"
       ? "#10b981"
       : "#f87171"
     : graduated
       ? "#10b981"
-      : "#facc15";
+      : isShadowOnly
+        ? "#94a3b8"
+        : "#facc15";
 
   const telemetryRows: [string, string][] = [
     ["Track", episode.track.replaceAll("_", " ")],
     ["Policy", episode.policy_version],
+    ...(episode.graduation_reason
+      ? [["Graduation gate", episode.graduation_reason.replaceAll("_", " ")] as [string, string]]
+      : []),
+    ...(episode.remaining_net_rr !== null && episode.remaining_net_rr !== undefined
+      ? [["Remaining Net R:R", `${episode.remaining_net_rr.toFixed(2)}:1 (min 1.50)`] as [string, string]]
+      : []),
     ["Peak to signal", percent(episode.drawdown_from_peak_pct)],
     ["6h return vs BTC", episode.rel_ret_6h_vs_btc === null ? "Unavailable" : `${episode.rel_ret_6h_vs_btc > 0 ? "+" : ""}${episode.rel_ret_6h_vs_btc} pp`],
     ["12h breakdown RVOL", episode.breakdown_rvol_12h === null ? "Unavailable" : `${episode.breakdown_rvol_12h}×`],

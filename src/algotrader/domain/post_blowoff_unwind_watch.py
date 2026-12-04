@@ -842,26 +842,99 @@ def compute_pbu_stage_preview_levels(
     }
 
 
+PBU_GRADUATION_WAIT_HOURS = Decimal("4.0")
+PBU_GRADUATION_MIN_NET_RR = Decimal("1.50")
+PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
+PBU_GRADUATION_FRICTION = Decimal("0.002")
+
+
+def _pbu_remaining_net_rr(
+    *,
+    reference_price: Decimal,
+    stop_price: Decimal,
+    target_price: Decimal,
+) -> Decimal | None:
+    if not all(v.is_finite() and v > ZERO for v in (reference_price, stop_price, target_price)):
+        return None
+    if not target_price < reference_price < stop_price:
+        return None
+    friction = reference_price * PBU_GRADUATION_FRICTION
+    denom = stop_price - reference_price + friction
+    if denom <= ZERO:
+        return None
+    return ((reference_price - target_price - friction) / denom).quantize(Decimal("0.01"))
+
+
+def evaluate_pbu_radar_graduation(
+    episode: PbuWatchEpisode,
+    *,
+    current_policy_version: str,
+    now: datetime,
+) -> tuple[str, str, Decimal | None]:
+    """Evaluate causal PBU Main Watchlist -> On-Radar graduation (29d validated: PF 1.71, 63.6% WR).
+
+    Returns `(radar_lane, graduation_reason, remaining_net_rr)`:
+      - `ON_RADAR`: Active v4.1 episode that closed a 1H bar <= frozen breakdown_trigger within 4h
+        of enrollment, with remaining net R:R >= 1.50 (after 0.2% friction) and rel_ret_6h_vs_btc < +3pp.
+      - `WATCHLIST`: Active v4.1 episode with a frozen 1H breakdown_trigger, still inside the 4h
+        breakdown window with remaining net R:R >= 1.50 and rel_ret_6h_vs_btc < +3pp.
+      - `SHADOW_ONLY`: Legacy pre-trigger records, expired >4h windows, overextended R:R < 1.50,
+        or rebound-vetoed episodes (tracked in shadow ledger, kept out of Main Watchlist & Radar).
+      - `RESOLVED`: Terminal episode (target reached, stop breached, expired, or invalidated).
+    """
+    if episode.state is not PbuWatchState.WATCHING:
+        return "RESOLVED", f"episode_{episode.state.value}", None
+    ref_now = now.astimezone(UTC)
+    obs = episode.breakdown_observation
+    ref_px = obs.close_price if obs is not None else episode.latest_price
+    rem_rr = _pbu_remaining_net_rr(
+        reference_price=ref_px,
+        stop_price=episode.stop_price,
+        target_price=episode.target_price,
+    )
+    if (
+        episode.policy_version != current_policy_version
+        or not episode.coverage_complete
+        or episode.updated_at > ref_now
+        or ref_now >= episode.expires_at
+    ):
+        return "SHADOW_ONLY", "coverage_or_policy_ineligible", rem_rr
+    if episode.breakdown_trigger is None:
+        return "SHADOW_ONLY", "no_frozen_breakdown_trigger", rem_rr
+    if (
+        episode.rel_ret_6h_vs_btc is not None
+        and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
+    ):
+        return "SHADOW_ONLY", "rebound_veto_rel6h_above_3pp", rem_rr
+
+    enrolled_utc = episode.enrolled_at.astimezone(UTC)
+    if obs is not None:
+        delay_hours = (obs.bar_closed_at.astimezone(UTC) - enrolled_utc).total_seconds() / 3600.0
+        if delay_hours <= 0 or Decimal(str(delay_hours)) > PBU_GRADUATION_WAIT_HOURS:
+            return "SHADOW_ONLY", "confirmation_late_over_4h", rem_rr
+        if rem_rr is None or rem_rr < PBU_GRADUATION_MIN_NET_RR:
+            return "SHADOW_ONLY", "remaining_net_rr_below_1_50", rem_rr
+        return "ON_RADAR", "graduated_1h_breakdown_confirmed", rem_rr
+
+    elapsed_hours = (ref_now - enrolled_utc).total_seconds() / 3600.0
+    if Decimal(str(elapsed_hours)) > PBU_GRADUATION_WAIT_HOURS:
+        return "SHADOW_ONLY", "breakdown_window_4h_expired", rem_rr
+    if rem_rr is None or rem_rr < PBU_GRADUATION_MIN_NET_RR:
+        return "SHADOW_ONLY", "remaining_net_rr_below_1_50", rem_rr
+    return "WATCHLIST", "armed_awaiting_1h_breakdown", rem_rr
+
+
 def pbu_radar_lane(
     episode: PbuWatchEpisode,
     *,
     current_policy_version: str,
     now: datetime,
 ) -> str:
-    """Classify PBU episode into Watchlist -> On-Radar graduation lane (`WATCHLIST` | `ON_RADAR` | `RESOLVED`)."""
-    if episode.state is not PbuWatchState.WATCHING:
-        return "RESOLVED"
-    ref_now = now.astimezone(UTC)
-    if (
-        episode.policy_version == current_policy_version
-        and episode.coverage_complete
-        and episode.updated_at <= ref_now
-        and ref_now < episode.expires_at
-        and episode.breakdown_trigger is not None
-        and episode.breakdown_observation is not None
-    ):
-        return "ON_RADAR"
-    return "WATCHLIST"
+    """Classify PBU episode into graduation lane (`WATCHLIST` | `ON_RADAR` | `SHADOW_ONLY` | `RESOLVED`)."""
+    lane, _, _ = evaluate_pbu_radar_graduation(
+        episode, current_policy_version=current_policy_version, now=now
+    )
+    return lane
 
 
 def build_pbu_episode_checklist(
@@ -872,6 +945,9 @@ def build_pbu_episode_checklist(
 ) -> list[dict[str, Any]]:
     """Build 5-gate institutional verification checklist for a confirmed PBU short episode."""
     ref_now = now.astimezone(UTC)
+    lane, grad_reason, rem_rr = evaluate_pbu_radar_graduation(
+        episode, current_policy_version=current_policy_version, now=ref_now
+    )
     track_label = episode.track.value.replace("_", " ").title()
     ema80_note = (
         "Below 1H EMA80"
@@ -922,36 +998,44 @@ def build_pbu_episode_checklist(
         if episode.rel_ret_6h_vs_btc is not None
         else "6h vs BTC N/A"
     )
+    rebound_vetoed = (
+        episode.rel_ret_6h_vs_btc is not None
+        and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
+    )
     gate3 = {
-        "title": "Exhaustion & Conviction",
-        "passed": True,
-        "status": "passed",
+        "title": "Rebound Guard & Exhaustion",
+        "passed": not rebound_vetoed,
+        "status": "failed" if rebound_vetoed else "passed",
         "detail": (
-            f"{'TIER A (High Exhaustion)' if is_tier_a else 'TIER B (Standard)'} · "
-            f"{decay_txt} · {btc_txt}"
+            f"Rebound veto (>= +3pp vs BTC) · {btc_txt} · {decay_txt}"
+            if rebound_vetoed
+            else f"{'TIER A' if is_tier_a else 'TIER B'} · {btc_txt} (< +3pp guard) · {decay_txt}"
         ),
     }
 
     has_trigger = episode.breakdown_trigger is not None
+    rr_ok = rem_rr is not None and rem_rr >= PBU_GRADUATION_MIN_NET_RR
+    rr_txt = f"Net R:R {float(rem_rr):.2f}:1" if rem_rr is not None else "Net R:R N/A"
+    gate4_ok = has_trigger and rr_ok
     gate4 = {
-        "title": "Frozen Trigger & Bracket",
-        "passed": has_trigger,
-        "status": "passed" if has_trigger else "unknown",
+        "title": "Trigger & Net R:R (>= 1.50)",
+        "passed": gate4_ok,
+        "status": "passed" if gate4_ok else ("unknown" if not has_trigger else "failed"),
         "detail": (
-            f"1H Breakdown Trigger ${episode.breakdown_trigger.price} · "
-            f"Risk {float(episode.risk_fraction * HUNDRED):.1f}% (3.5× 1H ATR)"
+            f"1H Trigger ${episode.breakdown_trigger.price} · {rr_txt} · "
+            f"Risk {float(episode.risk_fraction * HUNDRED):.1f}%"
             if episode.breakdown_trigger is not None
             else (
-                f"Legacy pre-trigger episode · Risk {float(episode.risk_fraction * HUNDRED):.1f}% "
-                "(new episodes freeze 1H shelf trigger)"
+                f"Legacy pre-trigger record · {rr_txt} · "
+                f"Risk {float(episode.risk_fraction * HUNDRED):.1f}%"
             )
         ),
     }
 
-    if episode.breakdown_observation is not None:
+    if lane == "ON_RADAR" and episode.breakdown_observation is not None:
         obs = episode.breakdown_observation
         gate5 = {
-            "title": "1H Breakdown Graduation",
+            "title": "1H Breakdown Graduation (<= 4h)",
             "passed": True,
             "status": "passed",
             "detail": (
@@ -961,30 +1045,51 @@ def build_pbu_episode_checklist(
         }
     elif episode.state is not PbuWatchState.WATCHING:
         gate5 = {
-            "title": "1H Breakdown Graduation",
+            "title": "1H Breakdown Graduation (<= 4h)",
             "passed": False,
             "status": "failed",
-            "detail": f"Episode resolved ({episode.state.value.replace('_', ' ')}) without 1H breakdown close",
+            "detail": f"Episode resolved ({episode.state.value.replace('_', ' ')})",
+        }
+    elif grad_reason == "confirmation_late_over_4h":
+        gate5 = {
+            "title": "1H Breakdown Graduation (<= 4h)",
+            "passed": False,
+            "status": "failed",
+            "detail": "Breakdown occurred > 4h after signal (confirmation late; shadow-only)",
+        }
+    elif grad_reason == "breakdown_window_4h_expired":
+        gate5 = {
+            "title": "1H Breakdown Graduation (<= 4h)",
+            "passed": False,
+            "status": "failed",
+            "detail": "4h Watchlist breakdown window expired without 1H cross (shadow-only)",
         }
     elif not episode.coverage_complete or episode.updated_at > ref_now or episode.breakdown_trigger is None:
         gate5 = {
-            "title": "1H Breakdown Graduation",
+            "title": "1H Breakdown Graduation (<= 4h)",
             "passed": False,
             "status": "unknown",
             "detail": (
-                "Staged in Watchlist · No frozen 1H trigger on this legacy record"
+                "Legacy pre-trigger record (shadow ledger only)"
                 if episode.breakdown_trigger is None
-                else "Staged in Watchlist · Awaiting complete 1H candle coverage"
+                else "Awaiting complete 1H candle coverage"
             ),
+        }
+    elif episode.breakdown_observation is not None:
+        gate5 = {
+            "title": "1H Breakdown Graduation (<= 4h)",
+            "passed": False,
+            "status": "failed",
+            "detail": f"Breakdown observed, withheld from Radar ({grad_reason.replace('_', ' ')})",
         }
     else:
         gate5 = {
-            "title": "1H Breakdown Graduation",
+            "title": "1H Breakdown Graduation (<= 4h)",
             "passed": False,
             "status": "failed",
             "detail": (
-                f"Staged in Watchlist · Awaiting closed 1H bar <= ${episode.breakdown_trigger.price} "
-                "to graduate to On-Radar"
+                f"Armed in Watchlist · Awaiting closed 1H bar <= ${episode.breakdown_trigger.price} "
+                "within 4h to graduate to Radar"
             ),
         }
 

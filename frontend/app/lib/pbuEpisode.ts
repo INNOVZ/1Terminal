@@ -14,7 +14,9 @@ export interface PbuShadowEpisode {
   track: string;
   state: string;
   watchlist_status?: string;
-  radar_lane?: "ON_RADAR" | "WATCHLIST" | "RESOLVED" | string;
+  radar_lane?: "ON_RADAR" | "WATCHLIST" | "SHADOW_ONLY" | "RESOLVED" | string;
+  graduation_reason?: string | null;
+  remaining_net_rr?: number | null;
   enrolled_at: string;
   expires_at: string;
   updated_at: string;
@@ -113,12 +115,41 @@ export interface PbuWatchlistStage {
 export function isPbuRadarGraduated(episode: PbuShadowEpisode): boolean {
   if (episode.state !== "watching") return false;
   if (episode.radar_lane === "ON_RADAR") return true;
-  if (episode.radar_lane === "WATCHLIST" || episode.radar_lane === "RESOLVED") return false;
+  if (
+    episode.radar_lane === "WATCHLIST" ||
+    episode.radar_lane === "SHADOW_ONLY" ||
+    episode.radar_lane === "RESOLVED"
+  ) {
+    return false;
+  }
   return Boolean(
     episode.coverage_complete &&
     episode.breakdown_trigger &&
     episode.breakdown_observation,
   );
+}
+
+export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
+  if (episode.state !== "watching") return false;
+  if (episode.radar_lane === "WATCHLIST") return true;
+  if (
+    episode.radar_lane === "ON_RADAR" ||
+    episode.radar_lane === "SHADOW_ONLY" ||
+    episode.radar_lane === "RESOLVED"
+  ) {
+    return false;
+  }
+  // Fallback when radar_lane is absent: require frozen 1H trigger and not yet broken down
+  return Boolean(
+    episode.coverage_complete &&
+    episode.breakdown_trigger &&
+    !episode.breakdown_observation,
+  );
+}
+
+export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
+  if (stage.radar_lane === "SHADOW_ONLY") return false;
+  return stage.stage === "exhaustion_staging";
 }
 
 export function pbuEffectiveTargets(episode: {
