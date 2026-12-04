@@ -399,8 +399,8 @@ export default function ShadowShortWatchSection() {
                   style={{
                     padding: "14px",
                     borderRadius: "12px",
-                    background: "rgba(255, 255, 255, 0.025)",
-                    border: `1px solid ${isTierA ? "rgba(167, 139, 250, 0.35)" : "rgba(248, 113, 113, 0.25)"}`,
+                    background: "var(--bg-card)",
+                    border: "1px solid var(--border-subtle)",
                     display: "flex",
                     flexDirection: "column",
                     gap: "10px",
@@ -416,8 +416,8 @@ export default function ShadowShortWatchSection() {
                             fontWeight: 800,
                             padding: "2px 6px",
                             borderRadius: "4px",
-                            background: isTierA ? "rgba(139, 92, 246, 0.22)" : "rgba(148, 163, 184, 0.16)",
-                            color: isTierA ? "#d8b4fe" : "#cbd5e1",
+                            background: isTierA ? "rgba(239, 68, 68, 0.15)" : "rgba(148, 163, 184, 0.16)",
+                            color: isTierA ? "var(--accent-crimson)" : "#cbd5e1",
                           }}
                         >
                           {isTierA ? "TIER A" : "TIER B"}
@@ -517,7 +517,7 @@ export default function ShadowShortWatchSection() {
                         display: "inline-flex",
                         alignItems: "center",
                         gap: "4px",
-                        color: "#c4b5fd",
+                        color: "var(--accent-crimson)",
                         fontWeight: 700,
                         textDecoration: "none",
                         whiteSpace: "nowrap",

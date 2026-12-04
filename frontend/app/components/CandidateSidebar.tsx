@@ -740,9 +740,8 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
         marginBottom: "8px",
         cursor: "pointer",
         textDecoration: "none",
-        background: isSelected ? "rgba(139, 92, 246, 0.16)" : "rgba(255, 255, 255, 0.025)",
-        border: `1px solid ${isSelected ? "rgba(167, 139, 250, 0.72)"
-          : isTierA ? "rgba(167, 139, 250, 0.28)" : "var(--border-subtle)"}`,
+        background: isSelected ? "var(--bg-card-active)" : "var(--bg-card)",
+        border: `1px solid ${isSelected ? "var(--accent-crimson)" : "var(--border-subtle)"}`,
         transition: "all 0.15s ease",
       }}
     >
@@ -777,9 +776,9 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
               padding: "1px 5px",
               borderRadius: "4px",
               letterSpacing: "0.04em",
-              color: "#e9d5ff",
-              background: "rgba(139, 92, 246, 0.22)",
-              border: "1px solid rgba(167, 139, 250, 0.48)",
+              color: "var(--accent-crimson)",
+              background: "rgba(239, 68, 68, 0.15)",
+              border: "1px solid rgba(239, 68, 68, 0.3)",
             }}
           >
             <ShieldCheck size={10} /> PBU
@@ -814,7 +813,7 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
           style={{
             fontSize: "10px",
             fontWeight: 600,
-            color: "#c4b5fd",
+            color: "var(--accent-crimson)",
             letterSpacing: "0.03em",
             overflow: "hidden",
             textOverflow: "ellipsis",
@@ -857,9 +856,9 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
               fontWeight: 800,
               padding: "1px 4px",
               borderRadius: "3px",
-              color: isTierA ? "#e9d5ff" : "#cbd5e1",
-              background: isTierA ? "rgba(139, 92, 246, 0.24)" : "rgba(148, 163, 184, 0.14)",
-              border: `1px solid ${isTierA ? "rgba(167, 139, 250, 0.42)" : "rgba(148, 163, 184, 0.24)"}`,
+              color: isTierA ? "var(--accent-crimson)" : "#cbd5e1",
+              background: isTierA ? "rgba(239, 68, 68, 0.15)" : "rgba(148, 163, 184, 0.14)",
+              border: `1px solid ${isTierA ? "rgba(239, 68, 68, 0.3)" : "rgba(148, 163, 184, 0.24)"}`,
             }}
           >
             {isTierA ? "TIER A" : "TIER B"}
@@ -942,9 +941,9 @@ const PbuStageCard = memo(function PbuStageCard({
               padding: "1px 5px",
               borderRadius: "4px",
               letterSpacing: "0.04em",
-              color: "#e9d5ff",
-              background: "rgba(139, 92, 246, 0.22)",
-              border: "1px solid rgba(167, 139, 250, 0.45)",
+              color: "var(--accent-crimson)",
+              background: "rgba(239, 68, 68, 0.15)",
+              border: "1px solid rgba(239, 68, 68, 0.3)",
             }}
           >
             <ShieldCheck size={10} /> PBU
@@ -957,9 +956,9 @@ const PbuStageCard = memo(function PbuStageCard({
             fontFamily: "var(--font-mono)",
             padding: "1px 5px",
             borderRadius: "4px",
-            color: "#e9d5ff",
-            background: "rgba(139, 92, 246, 0.22)",
-            border: "1px solid rgba(167, 139, 250, 0.42)",
+            color: "var(--accent-crimson)",
+            background: "rgba(239, 68, 68, 0.15)",
+            border: "1px solid rgba(239, 68, 68, 0.3)",
             flexShrink: 0,
           }}
         >
@@ -1027,7 +1026,7 @@ const PbuStageCard = memo(function PbuStageCard({
               ? "Awaiting EMA20 retest"
               : "Awaiting HTF bearish stack"}
         </span>
-        <span style={{ color: "#c4b5fd", fontWeight: 700 }}>
+        <span style={{ color: "var(--accent-crimson)", fontWeight: 700 }}>
           STAGED PBU · {gatesPassed}/{gatesTotal}
         </span>
       </div>
@@ -1679,19 +1678,6 @@ function CandidateSidebar({
                     {renderPbuCards()}
                   </>
                 )}
-                <div style={{ textAlign: "center", padding: "8px 4px 12px" }}>
-                  <Link
-                    href="/watchlist?tab=shadow"
-                    style={{
-                      fontSize: "10.5px",
-                      fontWeight: 700,
-                      color: "#c4b5fd",
-                      textDecoration: "none",
-                    }}
-                  >
-                    Full PBU Funnel &amp; History →
-                  </Link>
-                </div>
               </section>
             )}
           </>
