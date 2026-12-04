@@ -1270,6 +1270,11 @@ function TradingChart({
         </div>
       </div>
 
+      {shadowBracket && !stagedBracket && !breakoutTrigger && (
+        <div style={{ padding: "4px 14px", color: "var(--text-secondary)", fontSize: "11px" }}>
+          This Shadow episode has no recorded 1H breakdown level.
+        </div>
+      )}
       {inspectCandles && (
         <div
           aria-label="Chart technical analysis"

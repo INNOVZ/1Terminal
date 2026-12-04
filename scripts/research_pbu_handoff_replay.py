@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from algotrader.adapters.external.models import MacroSentimentContext
 from algotrader.application.pbu_handoff_capture import FRAME_SCHEMA
@@ -51,12 +51,14 @@ SETTING_KEYS = {
 }
 
 
-def read_signals(bundle: dict[str, Any]) -> list[PbuHandoffSignal]:
+def read_signals(
+    bundle: dict[str, Any], *, entry_basis: Literal["breakdown", "rejection"] = "breakdown",
+) -> list[PbuHandoffSignal]:
     # Rolling windows can share the same episode. UUIDs differ between independent reruns.
     unique: dict[tuple[str, datetime], PbuHandoffSignal] = {}
     for window in bundle.values():
         for episode in window.get("episodes", ()):
-            signal = PbuHandoffSignal.from_episode(episode)
+            signal = PbuHandoffSignal.from_episode(episode, entry_basis=entry_basis)
             if signal is None:
                 continue
             key = signal.symbol, signal.enrolled_at
@@ -156,6 +158,8 @@ async def replay(
     bundle: dict[str, Any],
     archive: LocalScanArchive,
     radar_frames: dict[str, dict[str, Any]],
+    *,
+    entry_basis: Literal["breakdown", "rejection"] = "breakdown",
 ) -> dict[str, Any]:
     captures: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
@@ -164,6 +168,7 @@ async def replay(
     attempts = Counter()
     decided = set()
     input_gaps: Counter[str] = Counter()
+    capacity_deferred_checks = 0
     archived_scans = []
     # Scan IDs are random. Use the time metadata from the loaded records to order the event stream.
     for scan_id in archive.scan_ids():
@@ -191,7 +196,9 @@ async def replay(
     if radar_frames.keys() & captures.keys():
         raise ValueError("external Radar context overlaps archived PBU handoff context")
     radar_frames = radar_frames | captures
-    signals = read_signals(bundle | {f"capture:{key}": frame for key, frame in captures.items()})
+    signals = read_signals(
+        bundle | {f"capture:{key}": frame for key, frame in captures.items()}, entry_basis=entry_basis,
+    )
     pending = {signal.episode_id: signal for signal in signals}
     complete_frames = {scan_id: completed for _, scan_id, status, completed in archived_scans if status == "complete"}
     for scan_id, frame in radar_frames.items():
@@ -221,7 +228,11 @@ async def replay(
             continue
         for signal in due:
             usable_windows[signal.episode_id] += 1
-        for signal in due[:MAX_CHECKS_PER_FRAME]:
+        capacity_deferred_checks += max(0, len(due) - MAX_CHECKS_PER_FRAME)
+        # Keep the causal arrival order for ties. An earlier missing-input attempt cannot
+        # occupy the same slot ahead of a never-checked signal on every later frame.
+        ordered = sorted(due, key=lambda signal: attempts[signal.episode_id])
+        for signal in ordered[:MAX_CHECKS_PER_FRAME]:
             attempts[signal.episode_id] += 1
             known_issue = frame.get("unavailable_episodes", {}).get(signal.episode_id) if frame else None
             if known_issue:
@@ -300,6 +311,7 @@ async def replay(
         "signal_bundle_sha256": digest(bundle),
         "engine_identity": {key: value for key, value in screening_identity().items() if key != "source_files"},
         "archive_scan_statuses": dict(Counter(status for _, _, status, _ in archived_scans)),
+        "entry_basis": entry_basis,
         "unique_confirmed_pbu_signals": len(signals),
         "capacity_per_frame": MAX_CHECKS_PER_FRAME,
         "max_signal_age_minutes": MAX_SIGNAL_AGE.total_seconds() / 60,
@@ -311,6 +323,7 @@ async def replay(
         "unique_signals_with_decision": len(decided),
         "unique_attempted_signals_without_decision": len(attempts.keys() - decided),
         "archived_input_gap_attempt_counts": dict(sorted(input_gaps.items())),
+        "capacity_deferred_frame_checks": capacity_deferred_checks,
         "capture_overflow_records": sum(frame["capture_overflow"] for frame in captures.values()),
         "captures_with_truncated_episode_history": sum(
             frame.get("ledger_limit_hit") is True for frame in captures.values()
@@ -321,7 +334,7 @@ async def replay(
 
 async def offline_replay(args: argparse.Namespace, bundle: dict[str, Any], radar_frames: dict[str, Any]) -> dict[str, Any]:
     with offline():
-        return await replay(bundle, LocalScanArchive(args.archive), radar_frames)
+        return await replay(bundle, LocalScanArchive(args.archive), radar_frames, entry_basis=args.entry_basis)
 
 
 def main() -> None:
@@ -329,6 +342,7 @@ def main() -> None:
     parser.add_argument("--episodes", type=Path, help="Optional frozen Phase 2 replay bundle")
     parser.add_argument("--archive", type=Path, required=True, help="LocalScanArchive root")
     parser.add_argument("--radar-context", type=Path, help="Optional matched Radar and watchlist-veto baselines")
+    parser.add_argument("--entry-basis", choices=("breakdown", "rejection"), default="breakdown")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     bundle = read_json(args.episodes) if args.episodes else {}

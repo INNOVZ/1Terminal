@@ -19,6 +19,7 @@ import OperatorAuthModal from "./components/OperatorAuthModal";
 import SymbolInsightsPanel from "./components/SymbolInsightsPanel";
 import PbuEpisodePanel from "./components/PbuEpisodePanel";
 import {
+  pbuBreakdownLevel,
   pbuEffectiveTargets,
   pbuEpisodeHref,
   type PbuEpisodeView,
@@ -1979,7 +1980,9 @@ function RadarPageContent() {
             const pbuPrice =
               livePrices[pbuSym] ??
               (pbuView ? pbuView.episode.latest_price : activePbuStage?.last_price ?? 0);
-            const lane = pbuView?.episode.radar_lane === "WATCHLIST" || activePbuStage ? "WATCHLIST" : "SHADOW";
+            const pbuStatus = pbuView
+              ? pbuView.episode.state === "watching" ? "ACTIVE" : "RESOLVED"
+              : "STAGED";
             return (
               <div className="portal-header-desktop-metrics" style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <span style={{ fontSize: "16px", fontWeight: 800, color: "var(--text-primary)" }}>
@@ -2014,7 +2017,7 @@ function RadarPageContent() {
                     border: "1px solid rgba(250, 204, 21, 0.35)",
                   }}
                 >
-                  {lane}
+                  {pbuStatus}
                 </span>
               </div>
             );
@@ -2144,11 +2147,7 @@ function RadarPageContent() {
           {(pbuView || activePbuStage) && (() => {
             const rsiVal = pbuView ? pbuView.episode.rsi_1h : activePbuStage?.rsi_1h;
             const btcVal = pbuView ? pbuView.episode.rel_ret_6h_vs_btc : activePbuStage?.rel_ret_6h_vs_btc;
-            const trigPx = pbuView
-              ? pbuView.episode.breakdown_trigger
-                ? Number(pbuView.episode.breakdown_trigger.price)
-                : null
-              : activePbuStage?.projected_trigger ?? null;
+            const trigPx = pbuBreakdownLevel(pbuView?.episode, activePbuStage);
             const tickVal = pbuView?.episode.breakdown_trigger?.price_tick ?? activePbuStage?.tick_size;
             const rrVal = pbuView ? pbuView.episode.risk_reward_ratio ?? 2.0 : activePbuStage?.risk_reward_ratio ?? 2.0;
             return (
@@ -2162,9 +2161,9 @@ function RadarPageContent() {
                   fontFamily: "var(--font-mono)",
                 }}
               >
-                {trigPx !== null && trigPx > 0 && (
+                {trigPx !== undefined && (
                   <div>
-                    <span style={{ color: "var(--text-muted)" }}>1H Trigger: </span>
+                    <span style={{ color: "var(--text-muted)" }}>{pbuView ? "1H Breakdown: " : "Est. 1H Trigger: "}</span>
                     <strong style={{ color: "#f49d0d" }}>${formatCandidatePrice(trigPx, tickVal)}</strong>
                   </div>
                 )}
@@ -2406,12 +2405,9 @@ function RadarPageContent() {
                   activePbuStage?.projected_entry ??
                   Number(inspectedView.watchlist_view?.support_price || 0)
                 }
-                breakoutTrigger={Number(
-                  pbuView?.episode.breakdown_trigger?.price ??
-                    activePbuStage?.projected_trigger ??
-                    inspectedView.watchlist_view?.trigger_price ??
-                    0,
-                )}
+                breakoutTrigger={pbuView || activePbuStage
+                  ? pbuBreakdownLevel(pbuView?.episode, activePbuStage)
+                  : Number(inspectedView.watchlist_view?.trigger_price ?? 0)}
                 stopPrice={
                   pbuView?.episode.stop_price ??
                   activePbuStage?.projected_stop ??
@@ -2435,7 +2431,7 @@ function RadarPageContent() {
                 onToggleRightPanel={handleToggleRightPanel}
                 showLevels={showLevels}
                 onToggleLevels={handleToggleLevels}
-                showTargets={inspectedView.record_kind !== "chart_inspection" && showTargets}
+                showTargets={showTargets && (Boolean(pbuView || activePbuStage) || inspectedView.record_kind !== "chart_inspection")}
                 onToggleTargets={handleToggleTargets}
                 showVolume={showVolume}
                 onToggleVolume={handleToggleVolume}

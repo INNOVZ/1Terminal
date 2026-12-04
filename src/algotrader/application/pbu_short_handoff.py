@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from algotrader.adapters.external.models import MacroSentimentContext
 from algotrader.application.bearish_continuation import publication_inputs_current
@@ -23,7 +23,13 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
-from algotrader.domain.post_blowoff_unwind_watch import BREAKDOWN_RULE_VERSION, PbuBreakdownTrigger
+from algotrader.domain.post_blowoff_unwind_watch import (
+    BREAKDOWN_RULE_VERSION,
+    DEFAULT_PBU_POLICY,
+    PbuBreakdownSourceBar,
+    PbuBreakdownTrigger,
+    has_verified_pbu_prior_pump,
+)
 from algotrader.domain.precision import ceil_to_increment
 from algotrader.domain.scan_observations import ScanDecisionJournal
 from algotrader.domain.screener_policy import publication_rejection_reasons
@@ -57,25 +63,25 @@ class PbuHandoffSignal:
     confirming_bar_at: datetime
     confirming_close: Decimal
 
+    entry_basis: Literal["breakdown", "rejection"] = "breakdown"
+    rejection_source_bars: tuple[PbuBreakdownSourceBar, ...] = ()
+
     @classmethod
-    def from_episode(cls, episode: Mapping[str, Any]) -> PbuHandoffSignal | None:
+    def from_episode(
+        cls, episode: Mapping[str, Any], *, entry_basis: Literal["breakdown", "rejection"] = "breakdown",
+    ) -> PbuHandoffSignal | None:
         evidence = episode.get("breakdown_trigger")
-        observation = episode.get("breakdown_observation")
-        if not evidence or not observation or evidence.get("rule_version") != BREAKDOWN_RULE_VERSION:
+        if not evidence or evidence.get("rule_version") != BREAKDOWN_RULE_VERSION:
             return None
         plan = PbuBreakdownTrigger.from_dict(evidence)
         enrolled_at, expires_at = utc(episode["enrolled_at"]), utc(episode["expires_at"])
         frozen_at = utc(evidence["frozen_at"])
-        closed_at, observed_at = utc(observation["bar_closed_at"]), utc(observation["observed_at"])
-        trigger, stop, target, close = (
-            plan.price, Decimal(str(episode["stop_price"])), Decimal(str(episode["target_price"])),
-            Decimal(observation["close_price"]),
-        )
+        trigger, stop, target = plan.price, Decimal(str(episode["stop_price"])), Decimal(str(episode["target_price"]))
         if (
             episode.get("shadow_only") is not True or episode.get("direction") != "short"
-            or not enrolled_at <= frozen_at < closed_at <= observed_at < expires_at
-            or not all(value.is_finite() for value in (trigger, stop, target, close))
-            or not 0 < target < close <= trigger < stop
+            or not enrolled_at <= frozen_at < expires_at
+            or not all(value.is_finite() for value in (trigger, stop, target))
+            or not 0 < target < trigger < stop
         ):
             return None
         bars = plan.source_bars
@@ -95,9 +101,33 @@ class PbuHandoffSignal:
             or trigger != ceil_to_increment(min(bar.low for bar in bars), plan.price_tick) - plan.price_tick
         ):
             return None
+        if entry_basis == "rejection":
+            retest, rejection = bars[0], bars[-1]
+            if (
+                episode.get("conviction_tier") != "tier_a"
+                or not has_verified_pbu_prior_pump(episode.get("pre_peak_pump_pct"))
+                or not timedelta(0) <= enrolled_at - rejection.closed_at <= timedelta(minutes=15)
+                or retest.high < plan.retest_ema20 * DEFAULT_PBU_POLICY.retest_ema20_tolerance
+                or rejection.close >= bars[-2].close
+                or not target < rejection.close < stop
+            ):
+                return None
+            closed_at, observed_at, close = rejection.closed_at, frozen_at, rejection.close
+        else:
+            observation = episode.get("breakdown_observation")
+            if not observation:
+                return None
+            closed_at, observed_at = utc(observation["bar_closed_at"]), utc(observation["observed_at"])
+            close = Decimal(observation["close_price"])
+            if not (
+                frozen_at < closed_at <= observed_at < expires_at
+                and close.is_finite() and target < close <= trigger
+            ):
+                return None
         return cls(
             episode["episode_id"], episode["symbol"], episode["base_asset"],
             enrolled_at, expires_at, observed_at, trigger, stop, target, closed_at, close,
+            entry_basis, bars if entry_basis == "rejection" else (),
         )
 
 
@@ -171,11 +201,11 @@ async def evaluate_pbu_short_handoff(
     def result(status: str, *reasons: str, **details: Any) -> dict[str, Any]:
         return {
             "status": status, "reasons": list(reasons), "episode_id": signal.episode_id,
-            "symbol": signal.symbol, "decision_at": now.isoformat(), **details,
+            "symbol": signal.symbol, "decision_at": now.isoformat(), "entry_basis": signal.entry_basis, **details,
         }
 
     if now < signal.observed_at:
-        return result("unavailable", "breakdown_not_known_at_decision")
+        return result("unavailable", f"{signal.entry_basis}_not_known_at_decision")
     if now >= signal.expires_at or now - signal.observed_at > MAX_SIGNAL_AGE:
         return result("expired", "handoff_window_ended")
     if radar is not None:
@@ -209,8 +239,10 @@ async def evaluate_pbu_short_handoff(
         return result("withheld", "insufficient_liquidity")
     if quote.ask >= signal.stop or quote.bid <= signal.target:
         return result("invalidated", "pbu_bracket_no_longer_intact")
-    if quote.bid > signal.trigger:
+    if signal.entry_basis == "breakdown" and quote.bid > signal.trigger:
         return result("withheld", "price_reclaimed_breakdown_trigger")
+    if signal.entry_basis == "rejection" and quote.bid > signal.confirming_close:
+        return result("withheld", "price_reclaimed_rejection_close")
 
     numbers = (
         derivatives.funding_rate, derivatives.basis_rate, derivatives.open_interest,
@@ -246,6 +278,15 @@ async def evaluate_pbu_short_handoff(
     confirmation = next((bar for bar in hourly if bar.closed_at == signal.confirming_bar_at), None)
     if confirmation is None or confirmation.close != signal.confirming_close:
         return result("unavailable", "confirming_close_unverified")
+    if signal.entry_basis == "rejection":
+        sources = {bar.closed_at: bar for bar in hourly}
+        if any(
+            not (bar := sources.get(source.closed_at))
+            or (bar.opened_at, bar.open, bar.high, bar.low, bar.close)
+            != (source.opened_at, source.open, source.high, source.low, source.close)
+            for source in signal.rejection_source_bars
+        ) or not signal.rejection_source_bars:
+            return result("unavailable", "rejection_source_bars_unverified")
     for bar in hourly:
         if bar.closed_at > signal.enrolled_at and (bar.high >= signal.stop or bar.low <= signal.target):
             if bar.opened_at < signal.enrolled_at:
@@ -290,7 +331,7 @@ async def evaluate_pbu_short_handoff(
     details.update(
         reference_bid=str(quote.bid), stop=str(setup.suggested_stop),
         targets=[str(target) for target in setup.suggested_targets],
-        minutes_since_breakdown=(now - signal.observed_at).total_seconds() / 60,
+        **{f"minutes_since_{signal.entry_basis}": (now - signal.observed_at).total_seconds() / 60},
     )
     return result(
         "qualified_radar_context_unknown" if radar is None else "would_publish",

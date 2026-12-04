@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Check, CircleHelp, ShieldCheck, X } from "lucide-react";
 import { formatCandidatePrice } from "./CandidateSidebar";
 import {
+  pbuBreakdownLevel,
   pbuEffectiveChecklist,
   pbuEffectiveTargets,
   pbuStageChecklist,
@@ -190,7 +191,7 @@ export default function PbuEpisodePanel({
           </span>
           <span className="badge-pbu-verified">
             <ShieldCheck size={12} />
-            PBU · {passCount}/{totalCount}
+            PBU checks · {passCount}/{totalCount}
           </span>
         </div>
 
@@ -359,14 +360,11 @@ export default function PbuEpisodePanel({
           }}
         >
           <div style={rowStyle}>
-            <span style={{ color: "#94a3b8" }}>Prior blow-off pump</span>
+            <span style={{ color: "#94a3b8" }}>Recent blow-off pump (72h)</span>
             <strong style={{ color: "#e9d5ff" }}>
-              {typeof staged.htf_pump_14d_pct === "number" &&
-              (typeof staged.pre_peak_pump_pct !== "number" || staged.htf_pump_14d_pct > staged.pre_peak_pump_pct)
-                ? `+${staged.htf_pump_14d_pct.toFixed(1)}% (14d) · TIER A`
-                : typeof staged.pre_peak_pump_pct === "number"
-                  ? `+${staged.pre_peak_pump_pct.toFixed(1)}% · TIER A`
-                  : "TIER A"}
+              {typeof staged.pre_peak_pump_pct === "number"
+                ? `+${staged.pre_peak_pump_pct.toFixed(1)}%`
+                : "Unavailable"}
             </strong>
           </div>
           <div style={rowStyle}>
@@ -398,7 +396,8 @@ export default function PbuEpisodePanel({
   const { episode, current_policy_version } = view!;
   const resolved = episode.state !== "watching";
   const trigger = episode.breakdown_trigger;
-  const observation = episode.breakdown_observation;
+  const breakdownLevel = pbuBreakdownLevel(episode);
+  const observation = breakdownLevel === undefined ? undefined : episode.breakdown_observation;
   const checklist = pbuEffectiveChecklist(episode, current_policy_version);
   const passCount = episode.gates_passed ?? checklist.filter((c) => c.passed).length;
   const totalCount = episode.gates_total ?? checklist.length;
@@ -429,7 +428,7 @@ export default function PbuEpisodePanel({
   const isWatchlist = episode.radar_lane === "WATCHLIST";
   const statusPillText = resolved
     ? episode.state.replaceAll("_", " ").toUpperCase()
-    : isWatchlist ? "PBU WATCHLIST" : "SHADOW TRACKING";
+    : "ACTIVE PBU";
   const statusColor = resolved
     ? episode.state === "target_reached" ? "#10b981" : "#f87171"
     : isWatchlist ? "#facc15" : "#94a3b8";
@@ -441,7 +440,7 @@ export default function PbuEpisodePanel({
       ? [["Graduation gate", episode.graduation_reason.replaceAll("_", " ")] as [string, string]]
       : []),
     ...(episode.remaining_net_rr !== null && episode.remaining_net_rr !== undefined
-      ? [["Remaining Net R:R", `${episode.remaining_net_rr.toFixed(2)}:1 (min 1.50)`] as [string, string]]
+      ? [["Remaining Shadow Net R:R", `${episode.remaining_net_rr.toFixed(2)}:1`] as [string, string]]
       : []),
     ["Peak to signal", percent(episode.drawdown_from_peak_pct)],
     ["6h return vs BTC", episode.rel_ret_6h_vs_btc === null ? "Unavailable" : `${episode.rel_ret_6h_vs_btc > 0 ? "+" : ""}${episode.rel_ret_6h_vs_btc} pp`],
@@ -497,7 +496,7 @@ export default function PbuEpisodePanel({
         </span>
         <span className="badge-pbu-verified">
           <ShieldCheck size={12} />
-          PBU · {passCount}/{totalCount}
+          PBU checks · {passCount}/{totalCount}
         </span>
       </div>
 
@@ -566,7 +565,7 @@ export default function PbuEpisodePanel({
           <strong style={{ color: "#facc15" }}>{price(episode.entry_price)}</strong>
         </div>
         <div style={rowStyle}>
-          <span style={{ color: "#94a3b8" }}>SHORT directional move</span>
+          <span style={{ color: "#94a3b8" }}>Move from shadow entry</span>
           <strong
             style={{
               color:
@@ -588,6 +587,22 @@ export default function PbuEpisodePanel({
             <strong style={{ color: "#f87171" }}>{percent(episode.worst_mae_pct)}</strong>
           </span>
         </div>
+        <div style={rowStyle}>
+          <span style={{ color: "#94a3b8" }}>1H breakdown level</span>
+          <strong style={{ color: breakdownLevel === undefined ? "#94a3b8" : "#facc15" }}>
+            {breakdownLevel === undefined ? "No level recorded" : price(breakdownLevel)}
+          </strong>
+        </div>
+        <div style={rowStyle}>
+          <span style={{ color: "#94a3b8" }}>Breakdown status</span>
+          <strong>{breakdownLevel === undefined ? "Unavailable for this episode"
+            : observation ? "1H close observed"
+            : resolved ? "No confirming close recorded" : "Awaiting a qualifying 1H close"}</strong>
+        </div>
+        {!resolved && <div style={rowStyle}>
+          <span style={{ color: "#94a3b8" }}>PBU Radar publication</span>
+          <strong>Research only</strong>
+        </div>}
         {observation && (
           <div style={rowStyle}>
             <span style={{ color: "#94a3b8" }}>1H breakdown close</span>
@@ -835,7 +850,7 @@ export default function PbuEpisodePanel({
           </div>
         ))}
         <p style={{ fontSize: "10px", color: "#94a3b8", marginTop: "8px", lineHeight: 1.45 }}>
-          PBU uses frozen 3.5× 1H ATR stops and closed-bar 1H breakdown triggers for Watchlist → On-Radar graduation.
+          A closed 1H candle through the frozen breakdown level confirms the trigger. Shorts Radar requires a separate qualification check.
         </p>
       </div>
     </aside>

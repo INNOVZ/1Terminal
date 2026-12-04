@@ -878,7 +878,6 @@ PBU_GRADUATION_MIN_LIVE_NET_RR = Decimal("1.25")
 PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
 PBU_GRADUATION_FRICTION = Decimal("0.002")
 PBU_GRADUATION_MIN_PRIOR_PUMP_PCT = Decimal("20.0")
-PBU_GRADUATION_MIN_HTF_14D_PUMP_PCT = Decimal("30.0")
 PBU_WATCHLIST_STAGE_MIN_DRAWDOWN_PCT = Decimal("-50.0")
 PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT = Decimal("8.0")
 PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT = Decimal("10.0")
@@ -930,20 +929,12 @@ def compute_pbu_htf_14d_context(
     return pump_14d, dd_14d, pos_14d
 
 
-def has_verified_pbu_prior_pump(
-    pre_peak_pump_pct: Decimal | float | int | None,
-    htf_pump_14d_pct: Decimal | float | int | None = None,
-) -> bool:
-    """True iff symbol had a verified blow-off pump (>=20% in 72h OR >=30% in 14d HTF)."""
-    if isinstance(pre_peak_pump_pct, (Decimal, int, float)):
-        p72 = pre_peak_pump_pct if isinstance(pre_peak_pump_pct, Decimal) else Decimal(str(pre_peak_pump_pct))
-        if p72.is_finite() and p72 >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
-            return True
-    if isinstance(htf_pump_14d_pct, (Decimal, int, float)):
-        p14 = htf_pump_14d_pct if isinstance(htf_pump_14d_pct, Decimal) else Decimal(str(htf_pump_14d_pct))
-        if p14.is_finite() and p14 >= PBU_GRADUATION_MIN_HTF_14D_PUMP_PCT:
-            return True
-    return False
+def has_verified_pbu_prior_pump(pre_peak_pump_pct: Decimal | float | int | None) -> bool:
+    """The Watchlist requires a recent 72-hour pump of at least 20%."""
+    if not isinstance(pre_peak_pump_pct, (Decimal, int, float)) or isinstance(pre_peak_pump_pct, bool):
+        return False
+    pump = Decimal(str(pre_peak_pump_pct))
+    return pump.is_finite() and pump >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
 
 
 def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
@@ -952,9 +943,8 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
         return False
     if row.get("reason") != "awaiting_ordered_ema20_retest":
         return False
-    # Require genuine prior top-gainer blow-off pump (>=+20% 72h OR >=+30% 14d HTF)
+    # Require a recent blow-off pump. The legacy 14-day metric is display history.
     pump_val = row.get("pre_peak_pump_pct")
-    htf_pump_val = row.get("htf_pump_14d_pct")
     if not has_verified_pbu_prior_pump(pump_val):
         return False
     # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
@@ -989,10 +979,7 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
         and ema20 > 0
     ):
         below_ema20_pct = (ema20 - last_px) / ema20 * 100.0
-        eff_pump = max(
-            Decimal(str(pump_val)) if isinstance(pump_val, (int, float)) else ZERO,
-            Decimal(str(htf_pump_val)) if isinstance(htf_pump_val, (int, float)) else ZERO,
-        )
+        eff_pump = Decimal(str(pump_val))
         max_below = (
             PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT
             if eff_pump >= DEFAULT_PBU_POLICY.steep_blowoff_min_pump_pct
@@ -1134,9 +1121,7 @@ def build_pbu_episode_checklist(
     }
 
     is_tier_a = episode.conviction_tier == "tier_a"
-    has_prior_pump = has_verified_pbu_prior_pump(
-        episode.pre_peak_pump_pct, episode.htf_pump_14d_pct
-    )
+    has_prior_pump = has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
     decay_txt = (
         f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
         if episode.volume_decay_ratio is not None
@@ -1250,7 +1235,7 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             and Decimal(str(vol_dec)) <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay
         )
     )
-    has_pump = has_verified_pbu_prior_pump(pump_val, htf_pump_val)
+    has_pump = has_verified_pbu_prior_pump(pump_val)
     rebound_vetoed = isinstance(btc_val, (int, float)) and Decimal(str(btc_val)) >= PBU_GRADUATION_MAX_REL_6H_PP
     gate3_ok = (
         is_staging
@@ -1288,10 +1273,10 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         ),
     }
     gate5 = {
-        "title": "Radar Unwind Graduation",
+        "title": "Independent Radar Qualification",
         "passed": False,
-        "status": "failed",
-        "detail": "Graduates to On-Radar immediately when ordered 1H EMA20 bounce & red rejection close",
+        "status": "unknown",
+        "detail": "Awaiting an EMA20 rejection and independent short qualification",
     }
     return [gate1, gate2, gate3, gate4, gate5]
 

@@ -158,8 +158,10 @@ def metrics(rows: list[dict[str, Any]], arm: str) -> dict[str, Any]:
         "stop_count": stops, "net_r_sum": round(total_r, 3),
         "mean_net_r": round(total_r / measured_entry_count, 4) if measured_entry_count else None,
         "known_r_per_observed_opportunity": round(total_r / len(rows), 4) if rows and not unknown else None,
-        "omitted_control_winners": sum((result["net_r"] or 0) > 0 for result in omitted_control),
-        "omitted_control_stops": sum(result["state"] == "stop_breached" for result in omitted_control),
+        "omitted_control_winners": sum(
+            result.get("net_r") is not None and result["net_r"] > 0 for result in omitted_control
+        ),
+        "omitted_control_stops": sum(result.get("state") == "stop_breached" for result in omitted_control),
         "median_entry_delay_hours": median(delays) if delays else None,
         "matched_control_count": len(matched),
         "matched_control_net_r": round(sum(control for control, _ in matched), 3),

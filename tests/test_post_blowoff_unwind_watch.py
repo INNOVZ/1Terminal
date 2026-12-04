@@ -2335,8 +2335,10 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     from algotrader.domain.post_blowoff_unwind_watch import (
         PbuBreakdownObservation,
         build_pbu_episode_checklist,
+        build_pbu_stage_checklist,
         compute_pbu_target_ladder,
         evaluate_pbu_radar_graduation,
+        is_actionable_pbu_watchlist_stage,
         pbu_radar_lane,
     )
 
@@ -2420,6 +2422,18 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         now=T0 + timedelta(minutes=5),
     )
     assert htf_gainer_lane == "SHADOW_ONLY" and htf_gainer_reason == "prior_pump_below_threshold"
+    legacy_pump_only = replace(ep, pre_peak_pump_pct=D("19.11"), htf_pump_14d_pct=D("69.06"))
+    checklist = build_pbu_episode_checklist(
+        legacy_pump_only, current_policy_version=ep.policy_version, now=T0 + timedelta(minutes=5),
+    )
+    assert checklist[2]["passed"] is False
+    legacy_stage = {
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 19.11, "htf_pump_14d_pct": 69.06,
+        "conviction_tier": "tier_a", "last_price": 1.0, "ema20_1h": 1.03,
+    }
+    assert build_pbu_stage_checklist(legacy_stage)[2]["passed"] is False
+    assert not is_actionable_pbu_watchlist_stage({**legacy_stage, "pre_peak_pump_pct": 25, "last_price": 0.94})
     vetoed_lane, vetoed_reason, _ = evaluate_pbu_radar_graduation(
         replace(ep, rel_ret_6h_vs_btc=D("4.5")),
         current_policy_version=ep.policy_version,

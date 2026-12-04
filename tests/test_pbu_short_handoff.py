@@ -13,6 +13,7 @@ from algotrader.application.pbu_short_handoff import (
     evaluate_pbu_short_handoff,
 )
 from algotrader.config import Settings
+from algotrader.domain.models import Direction
 from algotrader.domain.post_blowoff_unwind_watch import BREAKDOWN_RULE_VERSION
 from tests.test_bearish_continuation import NOW
 from tests.test_bearish_continuation import fixture as bearish_fixture
@@ -231,6 +232,17 @@ async def test_archived_handoff_pairs_with_baseline_and_counts_only_first_matchi
     assert report_no_derivatives["archived_input_gap_attempt_counts"] == {"derivatives_missing": 1}
     assert report_no_derivatives["unique_attempted_signals_without_decision"] == 1
 
+    queued = [
+        {**episode, "symbol": f"QUEUE{i}USDT", "base_asset": f"QUEUE{i}", "episode_id": f"queue-{i}"}
+        for i in range(5)
+    ]
+    pressure = await replay({"a": {"episodes": queued}}, archive, frames)
+    assert pressure["capacity_deferred_frame_checks"] == 2
+    assert [row["symbol"] for row in pressure["rows"] if row["scan_id"] == first_id] == [
+        "QUEUE0USDT", "QUEUE1USDT", "QUEUE2USDT", "QUEUE3USDT",
+    ]
+    assert next(row for row in pressure["rows"] if row["scan_id"] == later_id)["symbol"] == "QUEUE4USDT"
+
     pbu = create_pbu_episode(
         symbol=signal.symbol, base_asset=signal.base_asset,
         now=signal.enrolled_at,
@@ -286,3 +298,75 @@ async def test_archived_handoff_pairs_with_baseline_and_counts_only_first_matchi
     future_state = await replay({}, future_state_archive, {})
     assert future_state["handoff_statuses"] == {"unavailable": 1}
     assert future_state["rows"][0]["reasons"] == ["pbu_episode_state_after_handoff"]
+
+
+@pytest.mark.asyncio
+async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break():
+    prior_signal, inputs = _frame()
+    bars = list(inputs.candles[0])
+    bars[-3] = replace(bars[-3], open=D("106"))
+    retest, rejection = bars[-3:-1]
+    enrolled = rejection.closed_at
+    episode = {
+        "episode_id": prior_signal.episode_id, "symbol": prior_signal.symbol,
+        "base_asset": prior_signal.base_asset, "shadow_only": True, "direction": "short",
+        "conviction_tier": "tier_a", "pre_peak_pump_pct": 35,
+        "enrolled_at": enrolled.isoformat(), "expires_at": (enrolled + timedelta(hours=24)).isoformat(),
+        "stop_price": "115", "target_price": "80",
+        "breakdown_trigger": {
+            "rule_version": BREAKDOWN_RULE_VERSION, "price": "99.0", "price_tick": "0.1",
+            "retest_ema20": "106", "frozen_at": enrolled.isoformat(),
+            "source_bars": [
+                {
+                    "opened_at": bar.opened_at.isoformat(), "closed_at": bar.closed_at.isoformat(),
+                    "open": str(bar.open), "high": str(bar.high), "low": str(bar.low), "close": str(bar.close),
+                }
+                for bar in (retest, rejection)
+            ],
+        },
+        "breakdown_observation": None,
+    }
+    signal = PbuHandoffSignal.from_episode(episode, entry_basis="rejection")
+    assert signal is not None and signal.observed_at == enrolled
+    assert PbuHandoffSignal.from_episode(episode) is None
+    assert signal.trigger < inputs.quote.bid <= signal.confirming_close
+    assert PbuHandoffSignal.from_episode({**episode, "conviction_tier": "tier_b"}, entry_basis="rejection") is None
+
+    async def check(data):
+        return await evaluate_pbu_short_handoff(
+            signal, decision_at=NOW, inputs=data,
+            settings=Settings.model_construct(bearish_continuation_enabled=True),
+            feature_contract="discovery_v2", radar=RadarFrame({}, frozenset(), 1),
+        )
+
+    missing_source = await check(inputs)
+    assert missing_source["reasons"] == ["rejection_source_bars_unverified"]
+    result = await check(replace(inputs, candles=(bars, *inputs.candles[1:])))
+    assert result["status"] == "would_publish", result
+    assert result["entry_basis"] == "rejection"
+    assert result["minutes_since_rejection"] == 60
+
+    breakdown_observed_at = NOW + timedelta(minutes=2)
+    breakdown = PbuHandoffSignal.from_episode({
+        **episode,
+        "breakdown_observation": {
+            "close_price": "98.9",
+            "bar_closed_at": NOW.isoformat(),
+            "observed_at": breakdown_observed_at.isoformat(),
+        },
+    })
+    assert breakdown is not None and breakdown.episode_id == result["episode_id"]
+    settings = Settings.model_construct(bearish_continuation_enabled=True)
+    early = await evaluate_pbu_short_handoff(
+        breakdown, decision_at=NOW, inputs=None, settings=settings,
+        feature_contract="discovery_v2", radar=RadarFrame({}, frozenset(), 1),
+    )
+    assert early["reasons"] == ["breakdown_not_known_at_decision"]
+
+    # When this same episode later confirms, an existing core short is overlap.
+    overlap = await evaluate_pbu_short_handoff(
+        breakdown, decision_at=breakdown_observed_at, inputs=None, settings=settings,
+        feature_contract="discovery_v2", radar=RadarFrame({breakdown.base_asset: Direction.SHORT}, frozenset(), 1),
+    )
+    assert overlap["status"] == "already_on_radar"
+    assert overlap["episode_id"] == result["episode_id"]

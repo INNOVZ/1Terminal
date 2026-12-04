@@ -3,10 +3,21 @@ import test from "node:test";
 import {
   isPbuMainWatchlistEpisode,
   isPbuMainWatchlistStage,
+  pbuBreakdownLevel,
   pbuEffectiveChecklist,
   pbuEffectiveTargets,
   pbuStageChecklist,
+  pbuWatchlistStatusLabel,
+  rankPbuWatchlistCards,
 } from "../app/lib/pbuEpisode.ts";
+
+test("PBU breakdown status describes the observed trigger independently of Radar qualification", () => {
+  assert.equal(pbuWatchlistStatusLabel("breakdown_observed"), "1H breakdown observed");
+  assert.equal(
+    pbuWatchlistStatusLabel("eligible_for_shadow_recheck"),
+    "1H breakdown confirmed · Radar qualification pending",
+  );
+});
 
 const baseEpisode = {
   episode_id: "ep-1",
@@ -59,6 +70,43 @@ const baseEpisode = {
   },
   breakdown_observation: null,
 };
+
+test("PBU chart uses only the recorded level for an enrolled episode", () => {
+  const stage = { projected_trigger: 0.99 };
+  assert.equal(pbuBreakdownLevel(undefined, stage), 0.99);
+  assert.equal(pbuBreakdownLevel(baseEpisode, stage), 0.975);
+  assert.equal(pbuBreakdownLevel({ ...baseEpisode, breakdown_trigger: null }, stage), undefined);
+  assert.equal(pbuBreakdownLevel({ ...baseEpisode, breakdown_trigger: { price: "NaN" } }), undefined);
+});
+
+test("PBU Watchlist ranks frozen, staged, and legacy cards and excludes expired and Radar symbols", () => {
+  const now = Date.parse("2026-12-04T11:00:00Z");
+  const active = { ...baseEpisode, radar_lane: "WATCHLIST", symbol: "MARSCOINUSDT" };
+  const legacy = { ...active, episode_id: "legacy", symbol: "LITUSDT", breakdown_trigger: null, radar_lane: "SHADOW_ONLY" };
+  const staged = {
+    symbol: "MEMEUSDT", stage: "exhaustion_staging", reason: "awaiting_ordered_ema20_retest",
+    radar_lane: "WATCHLIST", conviction_tier: "tier_a", pre_peak_pump_pct: 121.5,
+    observed_at: "2026-12-04T10:00:00Z", expires_at: "2026-12-04T11:15:00Z", projected_trigger: 0.0003594,
+  };
+  const expired = { ...active, symbol: "EXPIREDUSDT", expires_at: "2026-12-04T11:00:00Z" };
+  const alreadyOnRadar = { ...active, symbol: "RADARUSDT" };
+  const repeatedStage = { ...staged, symbol: active.symbol };
+  const cards = rankPbuWatchlistCards(
+    [legacy, expired, alreadyOnRadar, active], [staged, repeatedStage], ["radarusdt"], now,
+  );
+  assert.deepEqual(cards.map(({ kind, symbol }) => [kind, symbol]), [
+    ["active", "MARSCOINUSDT"], ["staged", "MEMEUSDT"], ["active", "LITUSDT"],
+  ]);
+});
+
+test("legacy staging checklist cannot imply automatic Radar publication", () => {
+  const [gate] = pbuStageChecklist({ checklist: [{
+    title: "Radar Unwind Graduation", passed: true, status: "passed", detail: "Graduates immediately",
+  }] });
+  assert.equal(gate.title, "Independent Radar Qualification");
+  assert.equal(gate.passed, false);
+  assert.equal(gate.status, "unknown");
+});
 
 test("pbuEffectiveTargets derives strictly ordered 1R/2R/3R short ladder when backend targets absent", () => {
   const targets = pbuEffectiveTargets(baseEpisode);
@@ -168,6 +216,13 @@ test("pbuEffectiveChecklist and pbuStageChecklist return 5 explicit verification
   assert.equal(preChecks.length, 5);
   assert.equal(preChecks.filter((c) => c.passed).length, 4);
   assert.equal(preChecks[4].passed, false);
+  const legacy = pbuEffectiveChecklist({
+    ...baseEpisode, pre_peak_pump_pct: 19.11, htf_pump_14d_pct: 69.06,
+    breakdown_observation: { close_price: "0.97" },
+  });
+  assert.equal(legacy[2].passed, false);
+  assert.equal(legacy[4].passed, false);
+  assert.match(legacy[4].detail, /Radar qualification pending/);
 
   const stageChecks = pbuStageChecklist({
     symbol: "MAGMAUSDT",

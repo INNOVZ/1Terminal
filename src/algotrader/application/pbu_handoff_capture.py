@@ -15,6 +15,7 @@ MAX_LEDGER_READ = 100
 EPISODE_EVIDENCE_FIELDS = (
     "episode_id", "symbol", "base_asset", "direction", "shadow_only", "enrolled_at",
     "expires_at", "stop_price", "target_price", "breakdown_trigger", "breakdown_observation",
+    "conviction_tier", "pre_peak_pump_pct",
 )
 
 
@@ -37,10 +38,15 @@ def record_pbu_handoff_frame(
     unavailable_episodes: dict[str, str] = {}
     for episode in ledger[:MAX_LEDGER_READ]:
         payload = episode.as_dict()
-        signal = PbuHandoffSignal.from_episode(payload)
-        if signal is None or not signal.observed_at <= started_at:
-            continue
-        if decision_at >= signal.expires_at or decision_at - signal.observed_at > MAX_SIGNAL_AGE:
+        signals = (
+            PbuHandoffSignal.from_episode(payload),
+            PbuHandoffSignal.from_episode(payload, entry_basis="rejection"),
+        )
+        signal = next((
+            event for event in signals if event is not None and event.observed_at <= started_at
+            and decision_at < event.expires_at and decision_at - event.observed_at <= MAX_SIGNAL_AGE
+        ), None)
+        if signal is None:
             continue
         if episode.updated_at > decision_at:
             unavailable_episodes[signal.episode_id] = "pbu_episode_state_after_handoff"

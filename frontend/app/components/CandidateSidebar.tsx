@@ -1,8 +1,8 @@
 "use client";
 
 import {
-  isPbuMainWatchlistEpisode,
-  isPbuMainWatchlistStage,
+  pbuBreakdownLevel,
+  rankPbuWatchlistCards,
   pbuEpisodeHref,
   pbuWatchlistStatusLabel,
   type PbuShadowEpisode,
@@ -11,6 +11,7 @@ import {
 import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState, useMemo, useCallback, memo } from "react";
 import { Search, ShieldCheck, X } from "lucide-react";
 import type { Candle } from "./TradingChart";
@@ -725,7 +726,7 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
   const gatesTotal = ep.gates_total ?? 5;
   const trackShort =
     ep.track === "fast_blowoff_failure" ? "FAST BLOWOFF" : "HTF FAILED RETEST";
-  const triggerPrice = ep.breakdown_trigger ? Number(ep.breakdown_trigger.price) : null;
+  const triggerPrice = pbuBreakdownLevel(ep);
 
   return (
     <Link
@@ -864,9 +865,9 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
             {isTierA ? "TIER A" : "TIER B"}
           </span>
           <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {triggerPrice && triggerPrice > 0
-              ? `Trig $${formatCandidatePrice(triggerPrice, ep.breakdown_trigger?.price_tick)}`
-              : `T2 $${formatCandidatePrice(ep.target_price)}`}
+            {triggerPrice !== undefined
+              ? `Breakdown $${formatCandidatePrice(triggerPrice, ep.breakdown_trigger?.price_tick)}`
+              : "No breakdown level"}
           </span>
         </div>
         <span
@@ -878,7 +879,7 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
             color: "#facc15",
           }}
         >
-          {ep.radar_lane === "WATCHLIST" ? "WATCHLIST" : "SHADOW"}
+          ACTIVE PBU
         </span>
       </div>
     </Link>
@@ -1027,7 +1028,7 @@ const PbuStageCard = memo(function PbuStageCard({
               : "Awaiting HTF bearish stack"}
         </span>
         <span style={{ color: "#c4b5fd", fontWeight: 700 }}>
-          {gatesPassed}/{gatesTotal} WATCH
+          STAGED PBU · {gatesPassed}/{gatesTotal}
         </span>
       </div>
     </button>
@@ -1069,6 +1070,7 @@ function CandidateSidebar({
   livePrices,
   priceChanges24h,
 }: CandidateSidebarProps) {
+  const router = useRouter();
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
 
@@ -1081,27 +1083,15 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  const pbuWatchlistEpisodes = useMemo(() => {
-    const radarSyms = new Set([
-      ...opportunities.map((o) => o.symbol.toUpperCase()),
-    ]);
-    return shadowShorts.filter(
-      (ep) => isPbuMainWatchlistEpisode(ep) && !radarSyms.has(ep.symbol.toUpperCase()),
-    );
-  }, [opportunities, shadowShorts]);
-  const disjointPbuStages = useMemo(() => {
-    const occupied = new Set([
-      ...opportunities.map((o) => o.symbol.toUpperCase()),
-      ...pbuWatchlistEpisodes.map((ep) => ep.symbol.toUpperCase()),
-    ]);
-    return pbuWatchlistStages.filter(
-      (s) => isPbuMainWatchlistStage(s) && !occupied.has(s.symbol.toUpperCase()),
-    );
-  }, [opportunities, pbuWatchlistEpisodes, pbuWatchlistStages]);
+  const pbuCards = useMemo(() => rankPbuWatchlistCards(
+    shadowShorts,
+    pbuWatchlistStages,
+    opportunities.map((opportunity) => opportunity.symbol),
+  ), [opportunities, pbuWatchlistStages, shadowShorts]);
 
   const selectedPbuIsWatchlist = Boolean(
     selectedPbuStageSymbol ||
-      (selectedPbuId && pbuWatchlistEpisodes.some((ep) => ep.episode_id === selectedPbuId)),
+      (selectedPbuId && pbuCards.some((card) => card.kind === "active" && card.episode.episode_id === selectedPbuId)),
   );
   const filter: SidebarFilter = manualFilter ?? (
     selectedPbuIsWatchlist
@@ -1109,7 +1099,7 @@ function CandidateSidebar({
       : selectedPbuId || openShorts
         ? "SHORTS"
         : opportunities.length === 0
-          && (disjointWatchlist.length > 0 || pbuWatchlistEpisodes.length > 0 || disjointPbuStages.length > 0)
+          && (disjointWatchlist.length > 0 || pbuCards.length > 0)
           ? "WATCHLIST"
           : "ALL"
   );
@@ -1129,13 +1119,12 @@ function CandidateSidebar({
       all: opportunities.length,
       longs,
       shorts: radarShorts5of5,
-      watchlist: disjointWatchlist.length + pbuWatchlistEpisodes.length + disjointPbuStages.length,
+      watchlist: disjointWatchlist.length + pbuCards.length,
     };
   }, [
     opportunities,
     disjointWatchlist.length,
-    pbuWatchlistEpisodes.length,
-    disjointPbuStages.length,
+    pbuCards.length,
   ]);
 
   // Filtered 5/5 Radar opportunities
@@ -1162,22 +1151,11 @@ function CandidateSidebar({
     );
   }, [disjointWatchlist, normalizedQuery, isSearching, filter]);
 
-  // Filtered PBU Main Watchlist armed episodes & exhaustion staging setups
-  const filteredPbuWatchlist = useMemo(() => {
+  const filteredPbuCards = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST") return [];
-    return pbuWatchlistEpisodes.filter((ep) =>
-      normalizedQuery
-        ? ep.symbol.toLowerCase().includes(normalizedQuery) || ep.base_asset.toLowerCase().includes(normalizedQuery)
-        : true,
-    );
-  }, [pbuWatchlistEpisodes, normalizedQuery, isSearching, filter]);
-
-  const filteredPbuStages = useMemo(() => {
-    if (!isSearching && filter !== "WATCHLIST") return [];
-    return disjointPbuStages.filter((s) =>
-      normalizedQuery ? s.symbol.toLowerCase().includes(normalizedQuery) : true,
-    );
-  }, [disjointPbuStages, normalizedQuery, isSearching, filter]);
+    return pbuCards.filter((card) => card.symbol.toLowerCase().includes(normalizedQuery)
+      || (card.kind === "active" && card.episode.base_asset.toLowerCase().includes(normalizedQuery)));
+  }, [pbuCards, normalizedQuery, isSearching, filter]);
 
   // Global search across the Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
   const filteredUniverse = useMemo(() => {
@@ -1185,8 +1163,7 @@ function CandidateSidebar({
     const seen = new Set<string>();
     for (const opp of opportunities) seen.add(opp.symbol.toUpperCase());
     for (const ep of disjointWatchlist) seen.add(ep.symbol.toUpperCase());
-    for (const ep of pbuWatchlistEpisodes) seen.add(ep.symbol.toUpperCase());
-    for (const s of disjointPbuStages) seen.add(s.symbol.toUpperCase());
+    for (const card of pbuCards) seen.add(card.symbol.toUpperCase());
 
     const matches: { token: UniverseToken; rank: number }[] = [];
     for (const token of universeTokens) {
@@ -1204,7 +1181,7 @@ function CandidateSidebar({
     }
     matches.sort((a, b) => a.rank - b.rank || a.token.symbol.localeCompare(b.token.symbol));
     return matches.slice(0, 30).map((m) => m.token);
-  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, pbuWatchlistEpisodes, disjointPbuStages]);
+  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, pbuCards]);
 
   const handleSelectStage = useCallback(
     (stage: PbuWatchlistStage) => {
@@ -1217,6 +1194,25 @@ function CandidateSidebar({
     [onSelectPbuStage, onInspectSymbol],
   );
 
+  const renderPbuCards = () => filteredPbuCards.map((card) => (
+    card.kind === "active" ? (
+      <PbuEpisodeCard
+        key={card.episode.episode_id}
+        ep={card.episode}
+        isSelected={card.episode.episode_id === selectedPbuId}
+        livePrice={livePrices?.[card.symbol]}
+      />
+    ) : (
+      <PbuStageCard
+        key={card.symbol}
+        item={card.stage}
+        isSelected={selectedPbuStageSymbol?.toUpperCase() === card.symbol.toUpperCase()}
+        livePrice={livePrices?.[card.symbol]}
+        onSelect={handleSelectStage}
+      />
+    )
+  ));
+
   const handleSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === "Escape") {
@@ -1228,8 +1224,10 @@ function CandidateSidebar({
           onSelect(filteredOpps[0]);
         } else if (filteredWatchlist.length > 0 && onSelectWatchlist) {
           onSelectWatchlist(filteredWatchlist[0]);
-        } else if (filteredPbuStages.length > 0) {
-          handleSelectStage(filteredPbuStages[0]);
+        } else if (filteredPbuCards.length > 0) {
+          const card = filteredPbuCards[0];
+          if (card.kind === "active") router.push(pbuEpisodeHref(card.episode.episode_id), { scroll: false });
+          else handleSelectStage(card.stage);
         } else if (filteredUniverse.length > 0 && onInspectSymbol) {
           onInspectSymbol(filteredUniverse[0].symbol);
         }
@@ -1239,7 +1237,8 @@ function CandidateSidebar({
       isSearching,
       filteredOpps,
       filteredWatchlist,
-      filteredPbuStages,
+      filteredPbuCards,
+      router,
       filteredUniverse,
       onSelect,
       onSelectWatchlist,
@@ -1372,7 +1371,7 @@ function CandidateSidebar({
   const showRadarSection = !isSearching && filter !== "WATCHLIST";
   const showWatchlistSection = !isSearching && filter === "WATCHLIST";
   const totalRadarShown = filteredOpps.length;
-  const totalWatchlistShown = filteredWatchlist.length + filteredPbuWatchlist.length + filteredPbuStages.length;
+  const totalWatchlistShown = filteredWatchlist.length + filteredPbuCards.length;
 
   return (
     <aside
@@ -1561,23 +1560,7 @@ function CandidateSidebar({
                     WATCHLIST ({totalWatchlistShown})
                   </div>
                   {filteredWatchlist.map(renderWatchlistEpisodeCard)}
-                  {filteredPbuWatchlist.map((ep) => (
-                    <PbuEpisodeCard
-                      key={ep.episode_id}
-                      ep={ep}
-                      isSelected={ep.episode_id === selectedPbuId}
-                      livePrice={livePrices?.[ep.symbol]}
-                    />
-                  ))}
-                  {filteredPbuStages.map((item) => (
-                    <PbuStageCard
-                      key={item.symbol}
-                      item={item}
-                      isSelected={selectedPbuStageSymbol?.toUpperCase() === item.symbol.toUpperCase()}
-                      livePrice={livePrices?.[item.symbol]}
-                      onSelect={handleSelectStage}
-                    />
-                  ))}
+                  {renderPbuCards()}
                 </div>
               )}
 
@@ -1688,40 +1671,13 @@ function CandidateSidebar({
               <section aria-label="Main watchlist setups">
                 {totalWatchlistShown === 0 ? (
                   <div style={{ textAlign: "center", padding: "28px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
-                    No staged setups in the Watchlist right now.
-                    <div style={{ marginTop: "6px", fontSize: "10.5px", opacity: 0.85 }}>
-                      5/5 pre-ignition coils and PBU shorts awaiting breakdown confirmation appear here automatically.
-                    </div>
+                    No setups in the Watchlist right now.
                   </div>
                 ) : (
                   <>
                     {filteredWatchlist.map(renderWatchlistEpisodeCard)}
-                    {filteredPbuWatchlist.map((ep) => (
-                      <PbuEpisodeCard
-                        key={ep.episode_id}
-                        ep={ep}
-                        isSelected={ep.episode_id === selectedPbuId}
-                        livePrice={livePrices?.[ep.symbol]}
-                      />
-                    ))}
-                    {filteredPbuStages.map((item) => (
-                      <PbuStageCard
-                        key={item.symbol}
-                        item={item}
-                        isSelected={selectedPbuStageSymbol?.toUpperCase() === item.symbol.toUpperCase()}
-                        livePrice={livePrices?.[item.symbol]}
-                        onSelect={handleSelectStage}
-                      />
-                    ))}
+                    {renderPbuCards()}
                   </>
-                )}
-                {shadowShorts.some((ep) => !isPbuMainWatchlistEpisode(ep)) && (
-                  <section aria-label="PBU shadow tracking">
-                    <h2 className="short-candidate-heading">PBU SHADOW TRACKING</h2>
-                    {shadowShorts.filter((ep) => !isPbuMainWatchlistEpisode(ep)).map((ep) => (
-                      <PbuEpisodeCard key={ep.episode_id} ep={ep} isSelected={ep.episode_id === selectedPbuId} />
-                    ))}
-                  </section>
                 )}
                 <div style={{ textAlign: "center", padding: "8px 4px 12px" }}>
                   <Link
