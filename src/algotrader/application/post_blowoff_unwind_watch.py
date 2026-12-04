@@ -27,6 +27,8 @@ from algotrader.domain.pbu_outcome_minutes import (
 from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
+    PBU_GRADUATION_MIN_PRIOR_PUMP_PCT,
+    PbuEvaluation,
     PbuFunnelStage,
     PbuWatchEpisode,
     PbuWatchPolicy,
@@ -35,6 +37,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     build_pbu_episode_checklist,
     build_pbu_stage_checklist,
     compute_market_breadth_24h_pct,
+    compute_pbu_htf_14d_context,
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
@@ -67,13 +70,29 @@ class PostBlowoffUnwindWatchService:
         self.top_gainer_store = top_gainer_store
         self._concurrency = max(1, int(concurrency))
 
-    def _active_top_gainer_handoff_symbols(self) -> tuple[str, ...]:
+    def _active_top_gainer_handoff_symbols(
+        self, *, now: datetime | None = None
+    ) -> tuple[tuple[str, ...], int]:
+        """Return `(handoff_symbols, collapsed_count)` prioritizing recently collapsed top gainers first."""
         if self.top_gainer_store is None:
-            return ()
+            return (), 0
+        collapsed: list[str] = []
+        active: list[str] = []
         try:
-            return tuple(ep.symbol for ep in self.top_gainer_store.active_episodes())
+            recent_collapsed = getattr(self.top_gainer_store, "recent_collapsed_episodes", None)
+            if callable(recent_collapsed):
+                collapsed = [
+                    ep.symbol
+                    for ep in recent_collapsed(now=now, max_age_hours=72, limit=30)
+                ]
         except Exception:
-            return ()
+            collapsed = []
+        try:
+            active = [ep.symbol for ep in self.top_gainer_store.active_episodes()]
+        except Exception:
+            active = []
+        merged = tuple(dict.fromkeys((*collapsed, *active)))
+        return merged, len(set(collapsed))
 
     async def _load_outcome_minutes(
         self,
@@ -199,13 +218,16 @@ class PostBlowoffUnwindWatchService:
             list[PbuWatchEpisode],
             dict[str, datetime],
             tuple[str, ...],
+            int,
             dict[str, dict[str, Any]],
             dict[str, dict[str, Any]],
         ]:
+            handoffs, collapsed_count = self._active_top_gainer_handoff_symbols(now=now)
             return (
                 self.store.active_episodes(),
                 self.store.latest_enrolled_by_symbol(),
-                self._active_top_gainer_handoff_symbols(),
+                handoffs,
+                collapsed_count,
                 self.store.recent_staging_records(now=now, max_age_hours=24),
                 self.store.recent_staging_records(now=now, max_age_hours=6),
             )
@@ -214,6 +236,7 @@ class PostBlowoffUnwindWatchService:
             active,
             latest_enrolled,
             handoff_symbols,
+            collapsed_handoff_count,
             prior_staging,
             recent_6h_staging,
         ) = await asyncio.to_thread(_load_store_state)
@@ -368,6 +391,7 @@ class PostBlowoffUnwindWatchService:
         evaluated_new = 0
 
         # 2. Evaluate Stage-0 selected symbols across the Watchlist -> Confirmed Short funnel.
+        evaluated_records: list[tuple[Instrument, Quote | None, list[Candle], PbuEvaluation]] = []
         for inst in selected:
             sym = inst.id.symbol
             if sym in active_symbols_after or inst.base_asset in active_bases_after:
@@ -392,6 +416,74 @@ class PostBlowoffUnwindWatchService:
                 market_breadth_24h_pct=market_breadth_24h_pct,
                 btc_ret_6h_pct=btc_ret_6h_pct,
             )
+            evaluated_records.append((inst, quote, bars, ev))
+
+        # 2b. Selectively fetch 1D (limit=15, Binance weight=1) ONLY when a staged/confirmed symbol
+        # (or active triggered episode) has 72h pump < 20% and needs 14d HTF top-gainer verification
+        # (e.g. multi-day HTF gainers peaking 4-14 days ago vs 30d dead-low slow-bleeders).
+        htf_targets: dict[str, Instrument] = {}
+        for inst, _, _, ev in evaluated_records:
+            if (ev.qualified or ev.stage is PbuFunnelStage.EXHAUSTION_STAGING) and (
+                ev.pre_peak_pump_pct is None or ev.pre_peak_pump_pct < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
+            ):
+                htf_targets[inst.id.symbol] = inst
+        for ep in active_after:
+            if (
+                ep.breakdown_trigger is not None
+                and ep.htf_pump_14d_pct is None
+                and ep.pre_peak_pump_pct < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
+                and ep.symbol in inst_by_symbol
+                and ep.symbol not in htf_targets
+            ):
+                htf_targets[ep.symbol] = inst_by_symbol[ep.symbol]
+
+        daily_by_symbol: dict[str, list[Candle]] = {}
+        if htf_targets:
+            capped_htf = list(htf_targets.items())[:20]
+
+            async def _fetch_1d(sym: str, inst: Instrument) -> None:
+                async with sem:
+                    try:
+                        bars_1d = list(await asyncio.wait_for(market.candles(inst, "1d", 15), timeout=3))
+                        daily_by_symbol[sym] = bars_1d
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        daily_by_symbol[sym] = []
+
+            await asyncio.gather(*(_fetch_1d(sym, inst) for sym, inst in capped_htf))
+
+        # Backfill 14d HTF context onto active triggered episodes missing it (e.g. across upgrades).
+        if daily_by_symbol:
+            for idx, ep in enumerate(updated_episodes):
+                if (
+                    ep.state is PbuWatchState.WATCHING
+                    and ep.breakdown_trigger is not None
+                    and ep.htf_pump_14d_pct is None
+                    and ep.symbol in daily_by_symbol
+                ):
+                    p14, dd14, pos14 = compute_pbu_htf_14d_context(
+                        daily_by_symbol[ep.symbol],
+                        now=now,
+                        peak_price_48h=ep.peak_price,
+                        close_now=ep.entry_price,
+                    )
+                    if p14 is not None:
+                        updated_episodes[idx] = replace(
+                            ep, htf_pump_14d_pct=p14, htf_dd_14d_pct=dd14, htf_pos_14d=pos14
+                        )
+
+        for inst, quote, bars, ev in evaluated_records:
+            sym = inst.id.symbol
+            if sym in daily_by_symbol and quote is not None:
+                p14, dd14, pos14 = compute_pbu_htf_14d_context(
+                    daily_by_symbol[sym],
+                    now=now,
+                    peak_price_48h=ev.peak_price,
+                    close_now=quote.last,
+                )
+                if p14 is not None:
+                    ev = replace(ev, htf_pump_14d_pct=p14, htf_dd_14d_pct=dd14, htf_pos_14d=pos14)
             if not ev.qualified:
                 rejection_counts[ev.reason] += 1
                 if quote is not None:
@@ -467,6 +559,7 @@ class PostBlowoffUnwindWatchService:
                 round(float(btc_ret_6h_pct), 2) if btc_ret_6h_pct is not None else None
             ),
             "handoff_symbols_count": len(handoff_symbols),
+            "collapsed_handoff_count": collapsed_handoff_count,
             "persisted_staging_pinned_count": len(staged_exhaustion_symbols),
             "stage0_selected": len(selected),
             "evaluated_new": evaluated_new,
@@ -623,6 +716,9 @@ class PostBlowoffUnwindWatchService:
                         "risk_reward_ratio": row.get("risk_reward_ratio"),
                         "conviction_tier": row.get("conviction_tier"),
                         "pre_peak_pump_pct": row.get("pre_peak_pump_pct"),
+                        "htf_pump_14d_pct": row.get("htf_pump_14d_pct"),
+                        "htf_dd_14d_pct": row.get("htf_dd_14d_pct"),
+                        "htf_pos_14d": row.get("htf_pos_14d"),
                         "drawdown_from_peak_pct": row.get("drawdown_from_peak_pct"),
                         "range_48h_pct": row.get("range_48h_pct"),
                         "rsi_1h": row.get("rsi_1h"),

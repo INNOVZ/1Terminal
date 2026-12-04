@@ -1001,9 +1001,12 @@ const PbuStageCard = memo(function PbuStageCard({
             whiteSpace: "nowrap",
           }}
         >
-          {typeof item.pre_peak_pump_pct === "number"
-            ? `+${item.pre_peak_pump_pct.toFixed(0)}% pump · `
-            : ""}
+          {typeof item.htf_pump_14d_pct === "number" &&
+          (typeof item.pre_peak_pump_pct !== "number" || item.htf_pump_14d_pct > item.pre_peak_pump_pct)
+            ? `+${item.htf_pump_14d_pct.toFixed(0)}% 14d · `
+            : typeof item.pre_peak_pump_pct === "number"
+              ? `+${item.pre_peak_pump_pct.toFixed(0)}% pump · `
+              : ""}
           {item.reason.replaceAll("_", " ")}
         </span>
         {displayPrice !== null && displayPrice > 0 && (

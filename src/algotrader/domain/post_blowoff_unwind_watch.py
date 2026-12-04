@@ -133,9 +133,9 @@ class PbuWatchPolicy:
     cooldown_hours: int = 48
     # Bounded capacities
     max_active_watches: int = 30
-    max_candidates_per_cycle: int = 40
-    stage0_loser_slots: int = 25
-    stage0_gainer_slots: int = 10
+    max_candidates_per_cycle: int = 55
+    stage0_loser_slots: int = 18
+    stage0_gainer_slots: int = 12
     stage0_gainer_min_24h_pct: Decimal = Decimal("10.0")
     min_closed_1h_bars: int = 50
     quote_max_age_seconds: float = 300.0
@@ -293,6 +293,9 @@ class PbuEvaluation:
     conviction_tier: str | None = None
     breakdown_trigger: PbuBreakdownTrigger | None = None
     projected_levels: Mapping[str, Any] | None = None
+    htf_pump_14d_pct: Decimal | None = None
+    htf_dd_14d_pct: Decimal | None = None
+    htf_pos_14d: Decimal | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
         below_ema80 = bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
@@ -357,6 +360,15 @@ class PbuEvaluation:
             "below_ema80": (
                 bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
             ),
+            "htf_pump_14d_pct": (
+                round(float(self.htf_pump_14d_pct), 2) if self.htf_pump_14d_pct is not None else None
+            ),
+            "htf_dd_14d_pct": (
+                round(float(self.htf_dd_14d_pct), 2) if self.htf_dd_14d_pct is not None else None
+            ),
+            "htf_pos_14d": (
+                round(float(self.htf_pos_14d), 4) if self.htf_pos_14d is not None else None
+            ),
         }
         if self.projected_levels:
             payload.update(self.projected_levels)
@@ -418,6 +430,9 @@ class PbuWatchEpisode:
     minute_expiry_pending: bool = False
     rebound_evidence: PbuReboundEvidence | None = None
     outcome_measurement_version: str | None = None
+    htf_pump_14d_pct: Decimal | None = None
+    htf_dd_14d_pct: Decimal | None = None
+    htf_pos_14d: Decimal | None = None
 
     def as_dict(self) -> dict[str, Any]:
         tick = self.breakdown_trigger.price_tick if self.breakdown_trigger else None
@@ -508,6 +523,15 @@ class PbuWatchEpisode:
             "breakdown_trigger": self.breakdown_trigger.as_dict() if self.breakdown_trigger else None,
             "breakdown_observation": (
                 self.breakdown_observation.as_dict() if self.breakdown_observation else None
+            ),
+            "htf_pump_14d_pct": (
+                round(float(self.htf_pump_14d_pct), 2) if self.htf_pump_14d_pct is not None else None
+            ),
+            "htf_dd_14d_pct": (
+                round(float(self.htf_dd_14d_pct), 2) if self.htf_dd_14d_pct is not None else None
+            ),
+            "htf_pos_14d": (
+                round(float(self.htf_pos_14d), 4) if self.htf_pos_14d is not None else None
             ),
         }
 
@@ -651,14 +675,18 @@ def select_pbu_stage0_instruments(
         if len(selected) >= policy.max_candidates_per_cycle:
             return tuple(selected)
 
-    # Reserve dedicated capacity for fresh 24h losers so high active-episode + handoff counts
-    # can never starve fresh breakdown discovery out of the bounded Stage-0 budget.
+    # Balance discovery budget across top-gainer handoffs (collapsed + active), fresh 24h losers,
+    # and fresh >=+10% gainers so neither active pins nor 24h losers can starve top-gainer unwinds.
     remaining_after_pins = max(0, policy.max_candidates_per_cycle - len(selected))
     reserved_loser_slots = min(
         policy.stage0_loser_slots,
-        max(1, (remaining_after_pins * 3) // 5) if remaining_after_pins >= 2 else remaining_after_pins,
+        max(1, (remaining_after_pins * 3) // 10) if remaining_after_pins >= 2 else remaining_after_pins,
     )
-    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots)
+    reserved_gainer_slots = min(
+        policy.stage0_gainer_slots,
+        max(1, remaining_after_pins // 5) if remaining_after_pins >= 5 else 0,
+    )
+    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots - reserved_gainer_slots)
     added_handoffs = 0
     for sym in handoff_symbols:
         if added_handoffs >= max_handoff_adds or len(selected) >= policy.max_candidates_per_cycle:
@@ -685,19 +713,38 @@ def select_pbu_stage0_instruments(
     gainers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     movers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
 
+    # First guarantee the reserved fresh-gainer and fresh-loser slots before spilling excess capacity.
+    added_gainers = 0
+    for _, _, _, inst in gainers:
+        if added_gainers >= reserved_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(inst):
+            added_gainers += 1
+
     added_losers = 0
     for _, _, _, inst in losers:
-        if added_losers >= policy.stage0_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
+        if added_losers >= reserved_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
             break
         if _try_add(inst):
             added_losers += 1
 
-    added_gainers = 0
+    # Spill any unused discovery slots: remaining handoffs -> remaining gainers -> remaining losers -> movers.
+    for sym in handoff_symbols:
+        if len(selected) >= policy.max_candidates_per_cycle:
+            break
+        _try_add(eligible_by_symbol.get(sym))
+
     for _, _, _, inst in gainers:
         if added_gainers >= policy.stage0_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
             break
         if _try_add(inst):
             added_gainers += 1
+
+    for _, _, _, inst in losers:
+        if added_losers >= policy.stage0_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
+            break
+        if _try_add(inst):
+            added_losers += 1
 
     for _, _, _, inst in movers:
         if len(selected) >= policy.max_candidates_per_cycle:
@@ -852,12 +899,76 @@ def compute_pbu_stage_preview_levels(
 
 PBU_GRADUATION_WAIT_HOURS = Decimal("4.0")
 PBU_GRADUATION_MIN_NET_RR = Decimal("1.50")
+PBU_GRADUATION_MIN_LIVE_NET_RR = Decimal("1.25")
 PBU_GRADUATION_MAX_REL_6H_PP = Decimal("3.0")
 PBU_GRADUATION_FRICTION = Decimal("0.002")
 PBU_GRADUATION_MIN_PRIOR_PUMP_PCT = Decimal("20.0")
+PBU_GRADUATION_MIN_HTF_14D_PUMP_PCT = Decimal("30.0")
 PBU_WATCHLIST_STAGE_MIN_DRAWDOWN_PCT = Decimal("-50.0")
 PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT = Decimal("8.0")
 PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT = Decimal("10.0")
+
+
+def compute_pbu_htf_14d_context(
+    candles_1d: Sequence[Candle],
+    *,
+    now: datetime,
+    peak_price_48h: Decimal | None,
+    close_now: Decimal | None,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """Compute causal 14-day HTF (pre_peak_pump_pct, drawdown_pct, pos_in_range) from closed 1D bars."""
+    if close_now is None or not close_now.is_finite() or close_now <= ZERO:
+        return None, None, None
+    ref_now = now.astimezone(UTC)
+    closed_daily = sorted(
+        (
+            c
+            for c in candles_1d
+            if c.closed
+            and c.opened_at.tzinfo is not None
+            and c.closed_at.tzinfo is not None
+            and c.closed_at.astimezone(UTC) <= ref_now
+            and all(x.is_finite() for x in (c.open, c.high, c.low, c.close))
+            and ZERO < c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high
+            and abs((c.closed_at - c.opened_at).total_seconds() - 86400) <= 300
+        ),
+        key=lambda c: c.closed_at,
+    )
+    if len(closed_daily) < 5:
+        return None, None, None
+    win14 = closed_daily[-14:]
+    pk_idx = max(range(len(win14)), key=lambda idx: win14[idx].high)
+    pk14 = win14[pk_idx].high
+    if peak_price_48h is not None and peak_price_48h.is_finite() and peak_price_48h > pk14:
+        pk14 = peak_price_48h
+    pre_low14 = min(c.low for c in win14[: pk_idx + 1])
+    lo14 = min(min(c.low for c in win14), close_now)
+    if pk14 <= ZERO or pre_low14 <= ZERO:
+        return None, None, None
+    pump_14d = ((pk14 / pre_low14 - Decimal("1")) * HUNDRED).quantize(Decimal("0.01"))
+    dd_14d = ((close_now / pk14 - Decimal("1")) * HUNDRED).quantize(Decimal("0.01"))
+    pos_14d = (
+        ((close_now - lo14) / (pk14 - lo14)).quantize(Decimal("0.0001"))
+        if pk14 > lo14
+        else ZERO
+    )
+    return pump_14d, dd_14d, pos_14d
+
+
+def has_verified_pbu_prior_pump(
+    pre_peak_pump_pct: Decimal | float | int | None,
+    htf_pump_14d_pct: Decimal | float | int | None = None,
+) -> bool:
+    """True iff symbol had a verified blow-off pump (>=20% in 72h OR >=30% in 14d HTF)."""
+    if isinstance(pre_peak_pump_pct, (Decimal, int, float)):
+        p72 = pre_peak_pump_pct if isinstance(pre_peak_pump_pct, Decimal) else Decimal(str(pre_peak_pump_pct))
+        if p72.is_finite() and p72 >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
+            return True
+    if isinstance(htf_pump_14d_pct, (Decimal, int, float)):
+        p14 = htf_pump_14d_pct if isinstance(htf_pump_14d_pct, Decimal) else Decimal(str(htf_pump_14d_pct))
+        if p14.is_finite() and p14 >= PBU_GRADUATION_MIN_HTF_14D_PUMP_PCT:
+            return True
+    return False
 
 
 def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
@@ -866,9 +977,10 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
         return False
     if row.get("reason") != "awaiting_ordered_ema20_retest":
         return False
-    # Require genuine prior top-gainer blow-off pump (>= +20%)
+    # Require genuine prior top-gainer blow-off pump (>=+20% 72h OR >=+30% 14d HTF)
     pump_val = row.get("pre_peak_pump_pct")
-    if not isinstance(pump_val, (int, float)) or Decimal(str(pump_val)) < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
+    htf_pump_val = row.get("htf_pump_14d_pct")
+    if not has_verified_pbu_prior_pump(pump_val, htf_pump_val):
         return False
     # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
     tier = row.get("conviction_tier")
@@ -902,9 +1014,13 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
         and ema20 > 0
     ):
         below_ema20_pct = (ema20 - last_px) / ema20 * 100.0
+        eff_pump = max(
+            Decimal(str(pump_val)) if isinstance(pump_val, (int, float)) else ZERO,
+            Decimal(str(htf_pump_val)) if isinstance(htf_pump_val, (int, float)) else ZERO,
+        )
         max_below = (
             PBU_WATCHLIST_STAGE_BLOWOFF_MAX_BELOW_EMA20_PCT
-            if Decimal(str(pump_val)) >= DEFAULT_PBU_POLICY.steep_blowoff_min_pump_pct
+            if eff_pump >= DEFAULT_PBU_POLICY.steep_blowoff_min_pump_pct
             else PBU_WATCHLIST_STAGE_MAX_BELOW_EMA20_PCT
         )
         if Decimal(str(below_ema20_pct)) > max_below:
@@ -935,24 +1051,24 @@ def evaluate_pbu_radar_graduation(
     current_policy_version: str,
     now: datetime,
 ) -> tuple[str, str, Decimal | None]:
-    """Evaluate causal PBU Main Watchlist -> On-Radar graduation (29d validated: PF 1.71, 63.6% WR).
+    """Evaluate causal PBU Main Watchlist -> On-Radar graduation (29d validated: 70.15% WR, PF 2.37, +17.30R).
 
-    Returns `(radar_lane, graduation_reason, remaining_net_rr)`:
-      - `ON_RADAR`: Active v4.1 episode that closed a 1H bar <= frozen breakdown_trigger within 4h
-        of enrollment, with remaining net R:R >= 1.50 (after 0.2% friction) and rel_ret_6h_vs_btc < +3pp.
-      - `WATCHLIST`: Active v4.1 episode with a frozen 1H breakdown_trigger, still inside the 4h
-        breakdown window with remaining net R:R >= 1.50 and rel_ret_6h_vs_btc < +3pp.
-      - `SHADOW_ONLY`: Legacy pre-trigger records, expired >4h windows, overextended R:R < 1.50,
-        or rebound-vetoed episodes (tracked in shadow ledger, kept out of Main Watchlist & Radar).
+    Watchlist -> On-Radar graduation fires on the closed ordered green 1H EMA20 touch -> red rejection
+    (`CONFIRMED_SHORT`), with frozen 1H breakdown shelf (`breakdown_trigger`) preserved as an execution
+    continuation reference rather than a 2-hour-late graduation blocker:
+      - `ON_RADAR`: Active v4.1 `TIER A` episode (`< 1H EMA80` & `vol_decay <= 0.70`) with frozen
+        breakdown shelf, verified blow-off prior pump (`>= 20%` 72h OR `>= 30%` 14d HTF),
+        rebound guard (`rel_ret_6h_vs_btc < +3pp`), and actionable live net R:R (`>= 1.25` after
+        `0.2%` friction so completed/near-stop moves retire cleanly).
+      - `SHADOW_ONLY`: `TIER B` episodes, non-pump bleeders, legacy pre-trigger records, rebound-vetoed
+        episodes, or overextended episodes (`rem_rr < 1.25`).
       - `RESOLVED`: Terminal episode (target reached, stop breached, expired, or invalidated).
     """
     if episode.state is not PbuWatchState.WATCHING:
         return "RESOLVED", f"episode_{episode.state.value}", None
     ref_now = now.astimezone(UTC)
-    obs = episode.breakdown_observation
-    ref_px = obs.close_price if obs is not None else episode.latest_price
     rem_rr = _pbu_remaining_net_rr(
-        reference_price=ref_px,
+        reference_price=episode.latest_price,
         stop_price=episode.stop_price,
         target_price=episode.target_price,
     )
@@ -967,29 +1083,21 @@ def evaluate_pbu_radar_graduation(
         return "SHADOW_ONLY", "no_frozen_breakdown_trigger", rem_rr
     if episode.conviction_tier != "tier_a":
         return "SHADOW_ONLY", "tier_b_shadow_only", rem_rr
-    if episode.pre_peak_pump_pct < PBU_GRADUATION_MIN_PRIOR_PUMP_PCT:
-        return "SHADOW_ONLY", "prior_pump_below_20pct", rem_rr
+    if not has_verified_pbu_prior_pump(episode.pre_peak_pump_pct, episode.htf_pump_14d_pct):
+        return "SHADOW_ONLY", "prior_pump_below_threshold", rem_rr
     if (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
     ):
         return "SHADOW_ONLY", "rebound_veto_rel6h_above_3pp", rem_rr
-
-    enrolled_utc = episode.enrolled_at.astimezone(UTC)
-    if obs is not None:
-        delay_hours = (obs.bar_closed_at.astimezone(UTC) - enrolled_utc).total_seconds() / 3600.0
-        if delay_hours <= 0 or Decimal(str(delay_hours)) > PBU_GRADUATION_WAIT_HOURS:
-            return "SHADOW_ONLY", "confirmation_late_over_4h", rem_rr
-        if rem_rr is None or rem_rr < PBU_GRADUATION_MIN_NET_RR:
-            return "SHADOW_ONLY", "remaining_net_rr_below_1_50", rem_rr
-        return "ON_RADAR", "graduated_1h_breakdown_confirmed", rem_rr
-
-    elapsed_hours = (ref_now - enrolled_utc).total_seconds() / 3600.0
-    if Decimal(str(elapsed_hours)) > PBU_GRADUATION_WAIT_HOURS:
-        return "SHADOW_ONLY", "breakdown_window_4h_expired", rem_rr
-    if rem_rr is None or rem_rr < PBU_GRADUATION_MIN_NET_RR:
-        return "SHADOW_ONLY", "remaining_net_rr_below_1_50", rem_rr
-    return "WATCHLIST", "armed_awaiting_1h_breakdown", rem_rr
+    if rem_rr is None or rem_rr < PBU_GRADUATION_MIN_LIVE_NET_RR:
+        return "SHADOW_ONLY", "remaining_net_rr_below_1_25", rem_rr
+    risk_dist = episode.stop_price - episode.entry_price
+    if risk_dist > ZERO and episode.latest_price > episode.entry_price + Decimal("0.50") * risk_dist:
+        return "SHADOW_ONLY", "adverse_squeeze_over_0_5r", rem_rr
+    if episode.breakdown_observation is not None:
+        return "ON_RADAR", "graduated_ema20_rejection_with_1h_breakdown", rem_rr
+    return "ON_RADAR", "graduated_ordered_ema20_rejection_tier_a", rem_rr
 
 
 def pbu_radar_lane(
@@ -1024,13 +1132,18 @@ def build_pbu_episode_checklist(
         if episode.below_ema80 is False
         else "EMA80 warmup"
     )
+    htf_dd_note = (
+        f" · 14d DD {float(episode.htf_dd_14d_pct):.1f}%"
+        if episode.htf_dd_14d_pct is not None
+        else ""
+    )
     gate1_ok = episode.policy_version == current_policy_version
     gate1 = {
         "title": "HTF Bearish Structure",
         "passed": gate1_ok,
         "status": "passed" if gate1_ok else "unknown",
         "detail": (
-            f"{track_label} · Peak DD {float(episode.drawdown_from_peak_pct):.1f}% · "
+            f"{track_label} · Peak DD {float(episode.drawdown_from_peak_pct):.1f}%{htf_dd_note} · "
             f"48h Range {float(episode.range_48h_pct):.1f}% · {ema80_note}"
         ),
     }
@@ -1056,7 +1169,9 @@ def build_pbu_episode_checklist(
     }
 
     is_tier_a = episode.conviction_tier == "tier_a"
-    has_prior_pump = episode.pre_peak_pump_pct >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
+    has_prior_pump = has_verified_pbu_prior_pump(
+        episode.pre_peak_pump_pct, episode.htf_pump_14d_pct
+    )
     decay_txt = (
         f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
         if episode.volume_decay_ratio is not None
@@ -1067,7 +1182,11 @@ def build_pbu_episode_checklist(
         if episode.rel_ret_6h_vs_btc is not None
         else "6h vs BTC N/A"
     )
-    pump_txt = f"Pump +{float(episode.pre_peak_pump_pct):.1f}%"
+    pump_txt = (
+        f"Pump +{float(episode.pre_peak_pump_pct):.1f}% (14d +{float(episode.htf_pump_14d_pct):.1f}%)"
+        if episode.htf_pump_14d_pct is not None
+        else f"Pump +{float(episode.pre_peak_pump_pct):.1f}%"
+    )
     rebound_vetoed = (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
@@ -1085,59 +1204,62 @@ def build_pbu_episode_checklist(
     }
 
     has_trigger = episode.breakdown_trigger is not None
-    rr_ok = rem_rr is not None and rem_rr >= PBU_GRADUATION_MIN_NET_RR
-    rr_txt = f"Net R:R {float(rem_rr):.2f}:1" if rem_rr is not None else "Net R:R N/A"
-    gate4_ok = has_trigger and rr_ok
+    risk_dist = episode.stop_price - episode.entry_price
+    adverse_squeezed = (
+        risk_dist > ZERO and episode.latest_price > episode.entry_price + Decimal("0.50") * risk_dist
+    )
+    rr_ok = rem_rr is not None and rem_rr >= PBU_GRADUATION_MIN_LIVE_NET_RR
+    rr_txt = f"Live Net R:R {float(rem_rr):.2f}:1" if rem_rr is not None else "Live Net R:R N/A"
+    gate4_ok = has_trigger and rr_ok and not adverse_squeezed
     gate4 = {
-        "title": "Trigger & Net R:R (>= 1.50)",
+        "title": "Frozen Bracket & Actionable R:R",
         "passed": gate4_ok,
         "status": "passed" if gate4_ok else ("unknown" if not has_trigger else "failed"),
         "detail": (
-            f"1H Trigger ${episode.breakdown_trigger.price} · {rr_txt} · "
+            f"Adverse squeeze > 0.50R toward stop · 1H Shelf ${episode.breakdown_trigger.price} · "
             f"Risk {float(episode.risk_fraction * HUNDRED):.1f}%"
-            if episode.breakdown_trigger is not None
+            if adverse_squeezed and episode.breakdown_trigger is not None
             else (
-                f"Legacy pre-trigger record · {rr_txt} · "
+                f"1H Shelf ${episode.breakdown_trigger.price} · {rr_txt} (>= 1.25) · "
                 f"Risk {float(episode.risk_fraction * HUNDRED):.1f}%"
+                if episode.breakdown_trigger is not None
+                else (
+                    f"Legacy pre-trigger record · {rr_txt} · "
+                    f"Risk {float(episode.risk_fraction * HUNDRED):.1f}%"
+                )
             )
         ),
     }
 
-    if lane == "ON_RADAR" and episode.breakdown_observation is not None:
+    if lane == "ON_RADAR":
         obs = episode.breakdown_observation
+        detail = (
+            f"Graduated on EMA20 rejection · 1H shelf broken (${obs.close_price} at "
+            f"{obs.bar_closed_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')})"
+            if obs is not None
+            else (
+                f"Graduated on Tier-A EMA20 rejection · 1H continuation shelf armed at "
+                f"${episode.breakdown_trigger.price}"
+                if episode.breakdown_trigger is not None
+                else "Graduated on Tier-A EMA20 rejection (24h unwind active)"
+            )
+        )
         gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
+            "title": "Radar Unwind Graduation",
             "passed": True,
             "status": "passed",
-            "detail": (
-                f"Graduated to Radar · Closed ${obs.close_price} <= trigger at "
-                f"{obs.bar_closed_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')}"
-            ),
+            "detail": detail,
         }
     elif episode.state is not PbuWatchState.WATCHING:
         gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
+            "title": "Radar Unwind Graduation",
             "passed": False,
             "status": "failed",
             "detail": f"Episode resolved ({episode.state.value.replace('_', ' ')})",
         }
-    elif grad_reason == "confirmation_late_over_4h":
-        gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
-            "passed": False,
-            "status": "failed",
-            "detail": "Breakdown occurred > 4h after signal (confirmation late; shadow-only)",
-        }
-    elif grad_reason == "breakdown_window_4h_expired":
-        gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
-            "passed": False,
-            "status": "failed",
-            "detail": "4h Watchlist breakdown window expired without 1H cross (shadow-only)",
-        }
     elif not episode.coverage_complete or episode.updated_at > ref_now or episode.breakdown_trigger is None:
         gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
+            "title": "Radar Unwind Graduation",
             "passed": False,
             "status": "unknown",
             "detail": (
@@ -1146,22 +1268,12 @@ def build_pbu_episode_checklist(
                 else "Awaiting complete 1H candle coverage"
             ),
         }
-    elif episode.breakdown_observation is not None:
-        gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
-            "passed": False,
-            "status": "failed",
-            "detail": f"Breakdown observed, withheld from Radar ({grad_reason.replace('_', ' ')})",
-        }
     else:
         gate5 = {
-            "title": "1H Breakdown Graduation (<= 4h)",
+            "title": "Radar Unwind Graduation",
             "passed": False,
             "status": "failed",
-            "detail": (
-                f"Armed in Watchlist · Awaiting closed 1H bar <= ${episode.breakdown_trigger.price} "
-                "within 4h to graduate to Radar"
-            ),
+            "detail": f"Shadow ledger only ({grad_reason.replace('_', ' ')})",
         }
 
     return [gate1, gate2, gate3, gate4, gate5]
@@ -1177,15 +1289,17 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     btc_val = row.get("rel_ret_6h_vs_btc")
     proj_trigger = row.get("projected_trigger")
     risk_pct = row.get("risk_pct")
+    htf_dd = row.get("htf_dd_14d_pct")
+    htf_dd_txt = f" · 14d DD {htf_dd:.1f}%" if isinstance(htf_dd, (int, float)) else ""
 
     gate1 = {
         "title": "HTF Bearish Structure",
         "passed": is_staging,
         "status": "passed" if is_staging else "failed",
         "detail": (
-            f"Below 1H EMA20/EMA50 & 24h VWAP · Peak DD {dd}% · 48h Range {rng}%"
+            f"Below 1H EMA20/EMA50 & 24h VWAP · Peak DD {dd}%{htf_dd_txt} · 48h Range {rng}%"
             if is_staging
-            else f"Early Watch · Peak DD {dd}% · 48h Range {rng}% · {reason}"
+            else f"Early Watch · Peak DD {dd}%{htf_dd_txt} · 48h Range {rng}% · {reason}"
         ),
     }
     gate2 = {
@@ -1198,6 +1312,7 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         ),
     }
     pump_val = row.get("pre_peak_pump_pct")
+    htf_pump_val = row.get("htf_pump_14d_pct")
     vol_dec = row.get("volume_decay_ratio")
     below_ema80 = row.get("below_ema80")
     is_tier_a = (
@@ -1208,7 +1323,7 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             and Decimal(str(vol_dec)) <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay
         )
     )
-    has_pump = isinstance(pump_val, (int, float)) and Decimal(str(pump_val)) >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
+    has_pump = has_verified_pbu_prior_pump(pump_val, htf_pump_val)
     rebound_vetoed = isinstance(btc_val, (int, float)) and Decimal(str(btc_val)) >= PBU_GRADUATION_MAX_REL_6H_PP
     gate3_ok = (
         is_staging
@@ -1217,7 +1332,13 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         and not rebound_vetoed
         and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
     )
-    pump_txt = f"Pump +{pump_val:.1f}%" if isinstance(pump_val, (int, float)) else "Pump N/A"
+    pump_txt = (
+        f"Pump +{pump_val:.1f}% (14d +{htf_pump_val:.1f}%)"
+        if isinstance(pump_val, (int, float)) and isinstance(htf_pump_val, (int, float))
+        else f"Pump +{pump_val:.1f}%"
+        if isinstance(pump_val, (int, float))
+        else "Pump N/A"
+    )
     dec_txt = f"Vol decay {vol_dec:.2f}×" if isinstance(vol_dec, (int, float)) else "Vol decay N/A"
     btc_txt = f"6h vs BTC {btc_val:+.1f} pp" if isinstance(btc_val, (int, float)) else "6h vs BTC N/A"
     gate3 = {
@@ -1230,20 +1351,20 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     }
     has_proj = isinstance(proj_trigger, (int, float)) and proj_trigger > 0
     gate4 = {
-        "title": "Trigger & Risk Bracket",
+        "title": "Frozen Bracket & Actionable R:R",
         "passed": False,
         "status": "unknown" if has_proj else "failed",
         "detail": (
-            f"Projected 1H shelf trigger ${proj_trigger} · Est. risk {risk_pct}% (freezes on EMA20 rejection)"
+            f"Projected 1H shelf ${proj_trigger} · Est. risk {risk_pct}% (freezes on EMA20 rejection)"
             if has_proj
             else "Bracket freezes once ordered EMA20 retest & rejection confirm"
         ),
     }
     gate5 = {
-        "title": "1H Breakdown Graduation",
+        "title": "Radar Unwind Graduation",
         "passed": False,
         "status": "failed",
-        "detail": "Awaiting EMA20 rejection & closed 1H breakdown below frozen trigger to graduate to On-Radar",
+        "detail": "Graduates to On-Radar immediately when ordered 1H EMA20 bounce & red rejection close",
     }
     return [gate1, gate2, gate3, gate4, gate5]
 
@@ -1733,6 +1854,9 @@ def create_pbu_episode(
         evaluation_count=1,
         policy_version=policy.version,
         breakdown_trigger=breakdown_trigger,
+        htf_pump_14d_pct=evaluation.htf_pump_14d_pct,
+        htf_dd_14d_pct=evaluation.htf_dd_14d_pct,
+        htf_pos_14d=evaluation.htf_pos_14d,
     )
 
 

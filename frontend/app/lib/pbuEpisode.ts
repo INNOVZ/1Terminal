@@ -30,6 +30,9 @@ export interface PbuShadowEpisode {
   peak_price: number;
   hours_since_peak: number;
   pre_peak_pump_pct: number;
+  htf_pump_14d_pct?: number | null;
+  htf_dd_14d_pct?: number | null;
+  htf_pos_14d?: number | null;
   volume_decay_ratio: number | null;
   rsi_1h: number | null;
   conviction_tier: "tier_a" | "tier_b" | string;
@@ -100,6 +103,9 @@ export interface PbuWatchlistStage {
   risk_reward_ratio?: number | null;
   conviction_tier?: "tier_a" | "tier_b" | string | null;
   pre_peak_pump_pct?: number | null;
+  htf_pump_14d_pct?: number | null;
+  htf_dd_14d_pct?: number | null;
+  htf_pos_14d?: number | null;
   drawdown_from_peak_pct?: number | null;
   range_48h_pct?: number | null;
   rsi_1h?: number | null;
@@ -149,11 +155,25 @@ export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
   );
 }
 
+export function hasVerifiedPbuPriorPump(
+  pump72h?: number | null,
+  htfPump14d?: number | null,
+): boolean {
+  if (typeof pump72h === "number" && Number.isFinite(pump72h) && pump72h >= 20) return true;
+  if (typeof htfPump14d === "number" && Number.isFinite(htfPump14d) && htfPump14d >= 30) return true;
+  return false;
+}
+
 export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
   if (stage.radar_lane === "SHADOW_ONLY") return false;
   if (stage.stage !== "exhaustion_staging") return false;
   if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
-  if (typeof stage.pre_peak_pump_pct === "number" && stage.pre_peak_pump_pct < 20) return false;
+  if (
+    (stage.pre_peak_pump_pct !== undefined && stage.pre_peak_pump_pct !== null) ||
+    (stage.htf_pump_14d_pct !== undefined && stage.htf_pump_14d_pct !== null)
+  ) {
+    if (!hasVerifiedPbuPriorPump(stage.pre_peak_pump_pct, stage.htf_pump_14d_pct)) return false;
+  }
   const isTierA =
     stage.conviction_tier === "tier_a" ||
     (stage.below_ema80 === true &&
@@ -174,7 +194,11 @@ export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
     stage.last_price > 0 &&
     stage.ema20_1h > 0
   ) {
-    const maxBelow = typeof stage.pre_peak_pump_pct === "number" && stage.pre_peak_pump_pct >= 60 ? 10 : 8;
+    const effPump = Math.max(
+      typeof stage.pre_peak_pump_pct === "number" ? stage.pre_peak_pump_pct : 0,
+      typeof stage.htf_pump_14d_pct === "number" ? stage.htf_pump_14d_pct : 0,
+    );
+    const maxBelow = effPump >= 60 ? 10 : 8;
     if (((stage.ema20_1h - stage.last_price) / stage.ema20_1h) * 100 > maxBelow) return false;
   }
   return true;

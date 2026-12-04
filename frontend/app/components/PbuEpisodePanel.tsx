@@ -362,9 +362,12 @@ export default function PbuEpisodePanel({
           <div style={rowStyle}>
             <span style={{ color: "#94a3b8" }}>Prior blow-off pump</span>
             <strong style={{ color: "#e9d5ff" }}>
-              {typeof staged.pre_peak_pump_pct === "number"
-                ? `+${staged.pre_peak_pump_pct.toFixed(1)}% · TIER A`
-                : "TIER A"}
+              {typeof staged.htf_pump_14d_pct === "number" &&
+              (typeof staged.pre_peak_pump_pct !== "number" || staged.htf_pump_14d_pct > staged.pre_peak_pump_pct)
+                ? `+${staged.htf_pump_14d_pct.toFixed(1)}% (14d) · TIER A`
+                : typeof staged.pre_peak_pump_pct === "number"
+                  ? `+${staged.pre_peak_pump_pct.toFixed(1)}% · TIER A`
+                  : "TIER A"}
             </strong>
           </div>
           <div style={rowStyle}>

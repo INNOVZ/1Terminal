@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -143,6 +143,41 @@ class TopGainerShortWatchStore:
                 (TopGainerWatchState.WATCHING.value, TopGainerWatchState.CONFIRMED_SHORT.value),
             ).fetchall()
         return [self._deserialize_episode(row["payload"]) for row in rows]
+
+    def recent_collapsed_episodes(
+        self,
+        *,
+        now: datetime | None = None,
+        max_age_hours: int = 72,
+        limit: int = 30,
+    ) -> list[TopGainerWatchEpisode]:
+        """Return recently invalidated `collapsed_below_upper_range` top-gainer episodes (newest first)."""
+        ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = ref_now - timedelta(hours=max(1, int(max_age_hours)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload FROM top_gainer_short_episodes
+                WHERE state = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (TopGainerWatchState.INVALIDATED.value, max(1, int(limit) * 3)),
+            ).fetchall()
+        collapsed: list[TopGainerWatchEpisode] = []
+        seen_symbols: set[str] = set()
+        for row in rows:
+            ep = self._deserialize_episode(row["payload"])
+            if ep.invalidation_reason != "collapsed_below_upper_range":
+                continue
+            ep_updated = ep.updated_at.astimezone(UTC) if ep.updated_at.tzinfo else ep.updated_at.replace(tzinfo=UTC)
+            if ep_updated < cutoff or ep.symbol in seen_symbols:
+                continue
+            seen_symbols.add(ep.symbol)
+            collapsed.append(ep)
+            if len(collapsed) >= max(1, int(limit)):
+                break
+        return collapsed
 
     def list_episodes(self, limit: int = 100) -> list[TopGainerWatchEpisode]:
         with self._lock, self._connect() as conn:

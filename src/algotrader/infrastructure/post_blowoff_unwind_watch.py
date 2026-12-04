@@ -188,6 +188,9 @@ class PostBlowoffUnwindWatchStore:
             "breakdown_observation": ep.breakdown_observation.as_dict() if ep.breakdown_observation else None,
             "entry_minute_bars": encode_value(ep.entry_minute_bars) if ep.entry_minute_bars else None,
             "minute_expiry_pending": ep.minute_expiry_pending,
+            "htf_pump_14d_pct": str(ep.htf_pump_14d_pct) if ep.htf_pump_14d_pct is not None else None,
+            "htf_dd_14d_pct": str(ep.htf_dd_14d_pct) if ep.htf_dd_14d_pct is not None else None,
+            "htf_pos_14d": str(ep.htf_pos_14d) if ep.htf_pos_14d is not None else None,
         }
         if ep.rebound_evidence is not None:
             evidence = ep.rebound_evidence
@@ -311,6 +314,15 @@ class PostBlowoffUnwindWatchStore:
             minute_expiry_pending=bool(d.get("minute_expiry_pending", False)),
             rebound_evidence=rebound,
             outcome_measurement_version=d.get("outcome_measurement_version"),
+            htf_pump_14d_pct=(
+                Decimal(str(d["htf_pump_14d_pct"])) if d.get("htf_pump_14d_pct") is not None else None
+            ),
+            htf_dd_14d_pct=(
+                Decimal(str(d["htf_dd_14d_pct"])) if d.get("htf_dd_14d_pct") is not None else None
+            ),
+            htf_pos_14d=(
+                Decimal(str(d["htf_pos_14d"])) if d.get("htf_pos_14d") is not None else None
+            ),
         )
 
     @classmethod
