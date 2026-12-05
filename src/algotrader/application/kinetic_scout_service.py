@@ -1,4 +1,4 @@
-"""Rate-bounded :16/:31/:46 15-minute Kinetic Scout Service for ALFA v3.3.
+"""Rate-bounded :06/:16/:31/:46 15-minute Kinetic Scout Service for ALFA v3.3.
 
 Design & Binance Rate-Limit Guarantees:
 1. Never overlaps the top-of-hour (:00..:05 and :58..:59) full 320-symbol sweep and never runs
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -44,6 +45,8 @@ from algotrader.domain.spot_lead import SpotLeadEvidence, assess_spot_lead
 
 SCOUT_MAX_SYMBOLS = 48
 MAX_IGNITION_ENRICHMENTS = 6
+SCOUT_LOCK_RETRY_SECONDS = 10
+SCOUT_MAX_LOCK_RETRIES = 2
 
 
 class _SubsetScoutMarket:
@@ -75,7 +78,7 @@ class _SubsetScoutMarket:
 
 
 class KineticScoutService:
-    """Quarter-hour (`:16`, `:31`, `:46`) kinetic breakout promoter for Watchlist coils & emerging movers."""
+    """Quarter-hour kinetic breakout promoter for Watchlist coils and emerging movers."""
 
     def __init__(
         self,
@@ -87,6 +90,9 @@ class KineticScoutService:
         auto_watchlist: AutoWatchlistService,
         scan_lock: asyncio.Lock,
         on_promoted: Callable[[list[dict[str, Any]], datetime, str], Awaitable[None]] | None = None,
+        publish: Callable[
+            [list[dict[str, Any]], datetime, str], Awaitable[tuple[list[dict[str, Any]], dict[str, int]]]
+        ] | None = None,
         spot_market: MarketDataPort | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -97,6 +103,7 @@ class KineticScoutService:
         self._auto_watchlist = auto_watchlist
         self._scan_lock = scan_lock
         self._on_promoted = on_promoted
+        self._publish = publish
         self._seen_at: dict[str, datetime] = {}
         self._spot_market = spot_market
         self._spot_instruments: dict[str, Instrument] = {}
@@ -105,6 +112,34 @@ class KineticScoutService:
 
     def _live_now(self) -> datetime:
         return self._clock().astimezone(UTC) if self._clock is not None else datetime.now(UTC)
+
+    async def run_scheduled_tick(self, *, scheduled_at: datetime) -> dict[str, Any]:
+        """Retry a busy scan lock without running a different candle or repeating market requests."""
+        scheduled_at = scheduled_at.astimezone(UTC)
+        hour = scheduled_at.replace(minute=0, second=0, microsecond=0)
+        next_close = hour + timedelta(minutes=15 * (scheduled_at.minute // 15 + 1))
+        cutoff = min(next_close, hour + timedelta(minutes=58))
+        for attempt in range(SCOUT_MAX_LOCK_RETRIES + 1):
+            now = self._live_now()
+            if not scheduled_at <= now < cutoff:
+                return {
+                    "status": "skipped_scheduled_candle_window",
+                    "at": now.isoformat(),
+                    "scheduled_at": scheduled_at.isoformat(),
+                    "lock_retries": attempt,
+                    "estimated_fapi_weight": 0,
+                    "futures_data_calls": 0,
+                    "promoted_count": 0,
+                }
+            result = await self.run_quarter_hour_tick(now=now)
+            if (
+                result["status"] != "skipped_scan_lock_busy"
+                or attempt == SCOUT_MAX_LOCK_RETRIES
+                or now + timedelta(seconds=SCOUT_LOCK_RETRY_SECONDS) >= cutoff
+            ):
+                return {**result, "scheduled_at": scheduled_at.isoformat(), "lock_retries": attempt}
+            await asyncio.sleep(SCOUT_LOCK_RETRY_SECONDS)
+        raise AssertionError("scheduled scout retry loop must return a receipt")
 
     async def run_quarter_hour_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         ref_now = (now or self._live_now()).astimezone(UTC)
@@ -216,10 +251,12 @@ class KineticScoutService:
             ignited_candidates: list[tuple[Decimal, Decimal, Instrument]] = []
             trigger_bars: dict[str, Sequence[Candle]] = {}
 
+            blocked_reasons: Counter[str] = Counter()
+
             async def _check_15m(inst: Instrument) -> None:
                 nonlocal est_weight
                 async with sem_15m:
-                    with contextlib.suppress(Exception):
+                    try:
                         ep_for_sym = coil_episodes.get(inst.id.symbol)
                         # For staged coils older than 23h, fetch up to 200 x 15m bars (50h) so full
                         # contiguous post-staging barrier coverage exists (weight 2 vs 1 for <=99).
@@ -236,6 +273,7 @@ class KineticScoutService:
                         self._seen_at[inst.id.symbol] = ref_now
                         feats = scout_features(bars[-96:], btc_15m, ref_now)
                         if not feats.get("available"):
+                            blocked_reasons["unavailable_15m_features"] += 1
                             return
                         rel_6h = Decimal(str(feats["relative_6h_pp"]))
                         accel = Decimal(str(feats["turnover_acceleration"]))
@@ -264,6 +302,8 @@ class KineticScoutService:
                         min_acc = Decimal("1.35") if is_staged_coil else Decimal("1.55")
                         if (crossed or (rel_6h >= min_rel and accel >= min_acc)) and Decimal("-2.0") <= ret24 <= Decimal("18.0"):
                             ignited_candidates.append((rel_6h, accel, inst))
+                    except Exception:
+                        blocked_reasons["15m_evaluation_error"] += 1
 
             await asyncio.gather(*(_check_15m(i) for i in chosen_insts))
             ignited_candidates.sort(key=lambda item: (item[2].id.symbol not in trigger_bars, -item[0], -item[1], item[2].id.symbol))
@@ -306,15 +346,20 @@ class KineticScoutService:
                 await asyncio.gather(*(spot_context(i) for i in top_ignited))
 
             if not top_ignited or self._derivatives is None:
+                if top_ignited:
+                    blocked_reasons["derivatives_port_unavailable"] += len(top_ignited)
                 return {
                     "status": "ok",
                     "at": ref_now.isoformat(),
                     "scouted_count": len(chosen_insts),
                     "ignited_count": len(top_ignited),
+                    "confirmed_crosses": len(trigger_bars),
                     "promoted_count": 0,
                     "estimated_fapi_weight": est_weight,
-                    "futures_data_calls": 0,
+                    "futures_data_calls": futures_data_calls,
                     "estimated_spot_weight": spot_weight,
+                    "confirmed_trigger_contexts": len(trigger_context),
+                    "blocked_reasons": dict(blocked_reasons),
                     "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
 
@@ -397,15 +442,19 @@ class KineticScoutService:
                         continue
                     q_cur = quotes_by_sym.get(sym)
                     if q_cur is None:
+                        blocked_reasons["missing_quote"] += 1
                         continue
                     bars_15m, spot_ev, _trig = trigger_context[sym]
                     deriv_cur = None
-                    with contextlib.suppress(Exception):
+                    try:
+                        futures_data_calls += 2
+                        est_weight += 4
                         deriv_cur = await asyncio.wait_for(
                             self._derivatives.derivatives_snapshot(inst), timeout=5.0
                         )
-                        futures_data_calls += 2
-                        est_weight += 4
+                    except Exception:
+                        blocked_reasons["derivatives_fetch_failed"] += 1
+                        continue
                     # Sample decision clock strictly AFTER awaiting derivatives so valid fresh responses
                     # arriving during the await never appear future-dated!
                     grad_now = self._live_now()
@@ -422,6 +471,12 @@ class KineticScoutService:
                         include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
                     )
                     if grad_opp is None:
+                        if not q_cur.is_fresh_at(grad_now, max_age_seconds=60):
+                            blocked_reasons["stale_quote"] += 1
+                        elif deriv_cur is None or not deriv_cur.is_fresh_at(grad_now):
+                            blocked_reasons["derivatives_missing_or_stale"] += 1
+                        else:
+                            blocked_reasons["staged_graduation_rejected"] += 1
                         continue
                     rej = publication_rejection_reasons(
                         grad_opp,
@@ -433,6 +488,8 @@ class KineticScoutService:
                         published_at = max(published_at, grad_now)
                         eligible_opps.append(grad_opp)
                         already_radar.add(sym)
+                    else:
+                        blocked_reasons.update(rej)
 
             for opp in eligible_opps:
                 if opp.publication_lane != "ON_RADAR":
@@ -509,7 +566,11 @@ class KineticScoutService:
                 promoted_symbols_set.add(opp.instrument.id.symbol)
                 promoted_dicts.append(d)
 
-            if promoted_dicts:
+            qualified_count = len(promoted_dicts)
+            if promoted_dicts and self._publish is not None:
+                promoted_dicts, publication_blocks = await self._publish(promoted_dicts, published_at, scan_id)
+                blocked_reasons.update(publication_blocks)
+            elif promoted_dicts:
                 await asyncio.to_thread(
                     self._auto_watchlist.sync_from_scan,
                     published_opportunities=promoted_dicts,
@@ -518,19 +579,23 @@ class KineticScoutService:
                     scan_id=scan_id,
                     incremental=True,
                 )
-                if self._on_promoted is not None:
-                    await self._on_promoted(promoted_dicts, published_at, scan_id)
+            if promoted_dicts and self._on_promoted is not None:
+                await self._on_promoted(promoted_dicts, published_at, scan_id)
 
             return {
                 "status": "ok",
                 "at": ref_now.isoformat(),
+                "scan_id": scan_id,
                 "scouted_count": len(chosen_insts),
                 "ignited_count": len(top_ignited),
+                "qualified_count": qualified_count,
                 "promoted_count": len(promoted_dicts),
                 "promoted_symbols": [str(p["symbol"]) for p in promoted_dicts],
                 "estimated_fapi_weight": est_weight,
                 "futures_data_calls": futures_data_calls,
                 "estimated_spot_weight": spot_weight,
                 "confirmed_trigger_contexts": len(trigger_context),
+                "confirmed_crosses": len(trigger_bars),
+                "blocked_reasons": dict(blocked_reasons),
                 "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
             }

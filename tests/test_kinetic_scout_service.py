@@ -11,7 +11,10 @@ import pytest
 
 from algotrader.adapters.external.models import MacroSentimentContext
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
-from algotrader.application.kinetic_scout_service import KineticScoutService
+from algotrader.application.kinetic_scout_service import (
+    SCOUT_LOCK_RETRY_SECONDS,
+    KineticScoutService,
+)
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchStatus
 from algotrader.domain.models import (
@@ -104,6 +107,62 @@ async def test_scout_skips_top_of_hour_window_with_zero_requests(tmp_path: Path)
     res = await svc.run_quarter_hour_tick(now=datetime(2026, 11, 24, 12, 2, tzinfo=UTC))
     assert res["status"] == "skipped_hourly_window"
     assert calls == 0
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "requests", "retries"),
+    [
+        ("release", "no_instruments", 1, 1),
+        ("busy", "skipped_scan_lock_busy", 0, 2),
+        ("next_candle", "skipped_scheduled_candle_window", 0, 1),
+        ("late_start", "skipped_scheduled_candle_window", 0, 0),
+        ("hourly_cutoff", "skipped_scheduled_candle_window", 0, 1),
+    ],
+)
+async def test_scheduled_scout_retries_only_a_busy_lock_in_its_original_candle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, status: str, requests: int, retries: int,
+) -> None:
+    scheduled = datetime(2026, 12, 5, 12, 46 if mode == "hourly_cutoff" else 16, tzinfo=UTC)
+    current = scheduled + timedelta(minutes=15) if mode == "late_start" else scheduled
+    lock = asyncio.Lock()
+    await lock.acquire()
+    calls: list[datetime] = []
+
+    class CountingMarket:
+        async def instruments(self) -> list[Instrument]:
+            assert lock.locked()
+            calls.append(current)
+            return []
+
+    async def advance_clock(seconds: float) -> None:
+        nonlocal current
+        assert seconds == SCOUT_LOCK_RETRY_SECONDS
+        if mode == "hourly_cutoff":
+            current = scheduled.replace(minute=58)
+        elif mode == "next_candle":
+            current = scheduled.replace(minute=30)
+        else:
+            current += timedelta(seconds=seconds)
+        if mode != "busy":
+            lock.release()
+
+    monkeypatch.setattr(asyncio, "sleep", advance_clock)
+    svc = KineticScoutService(
+        settings=Settings(_env_file=None), market=CountingMarket(), derivatives=None,
+        macro_provider=None, auto_watchlist=AutoWatchlistService(tmp_path / "state.sqlite3"),
+        scan_lock=lock, clock=lambda: current,
+    )
+    try:
+        result = await svc.run_scheduled_tick(scheduled_at=scheduled)
+        assert result["status"] == status and result["lock_retries"] == retries
+        assert len(calls) == requests
+        assert result["scheduled_at"] == scheduled.isoformat()
+        if calls:
+            assert calls == [scheduled + timedelta(seconds=SCOUT_LOCK_RETRY_SECONDS)]
+            assert result["at"] == calls[0].isoformat()
+    finally:
+        if lock.locked():
+            lock.release()
 
 
 @pytest.mark.asyncio

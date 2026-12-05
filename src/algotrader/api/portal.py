@@ -6,6 +6,7 @@ import json
 import logging
 import secrets
 import threading
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -35,6 +36,7 @@ from algotrader.application.symbol_insights import (
 from algotrader.application.top_gainer_short_watch import TopGainerShortWatchService
 from algotrader.application.watchlist_service import WatchlistService
 from algotrader.config import Settings, load_settings
+from algotrader.domain.auto_watchlist import AutoWatchStatus
 from algotrader.domain.crypto_screener_models import (
     ScreenerMode,
     calculate_opportunity_win_rate_and_ev,
@@ -1409,52 +1411,58 @@ async def _merge_scout_promotions(
     promoted: list[dict[str, Any]],
     promoted_at: datetime,
     scan_id: str,
-) -> None:
-    """Merge 5/5 quarter-hour kinetic promotions into live Radar cache preserving episode & base invariants."""
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Enroll exactly the Scout cards accepted into the current Radar roster."""
     global _screener_cache, _cache_timestamp, _episode_roster
-    if not promoted or not _screener_cache:
-        return
     from algotrader.application.opportunity_transition_store import attach_transition_evidence
-    transition_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
-    await asyncio.to_thread(attach_transition_evidence,promoted,getattr(transition_settings,"state_db_path",None),
-                            screening_policy_version_for(transition_settings))
-    existing = list(_screener_cache.get("opportunities") or [])
 
-    def _base_key(item: dict[str, Any]) -> str:
+    runtime = _shared_runtime
+    settings = runtime.settings if runtime is not None else load_settings()
+    status, public_cache = _project_public_screener_state(settings, now=promoted_at)
+    if status != "current":
+        return [], {"radar_cache_withheld": len(promoted)}
+
+    existing = list(public_cache.get("opportunities") or [])
+
+    def base_key(item: dict[str, Any]) -> str:
         return str(
             item.get("base_asset")
             or str(item.get("symbol", "")).removesuffix("USDT").removesuffix("USDC")
         ).upper()
 
-    existing_by_base = {_base_key(o): o for o in existing if _base_key(o)}
+    existing_bases = {base_key(o) for o in existing}
     accepted: list[dict[str, Any]] = []
-    accepted_bases: set[str] = set()
-    scout_events: list[dict[str, Any]] = []
-    for p in promoted:
-        base = _base_key(p)
-        if not base or base in accepted_bases:
+    blocked: Counter[str] = Counter()
+    watchlist = _get_auto_watchlist_service(runtime)
+    for candidate in promoted:
+        base = base_key(candidate)
+        if not base or base in existing_bases:
+            blocked["radar_base_conflict"] += 1
             continue
-        prev = existing_by_base.get(base)
-        # ALFA v3.7 (P1-4): Preserve frozen bracket/episode continuity when same thesis is already live.
-        if prev is not None and same_radar_episode(prev, p):
+        if len(existing) + len(accepted) >= 16:
+            blocked["radar_capacity"] += 1
             continue
-        accepted_bases.add(base)
-        accepted.append(p)
-        scout_events.append(
-            {
-                "symbol": p.get("symbol"),
-                "at": promoted_at.isoformat(),
-                "state": "FRESH_COIL",
-                "retained": True,
-                "reason": "scout_kinetic_promotion",
-                "first_seen_at": p.get("first_seen_at") or promoted_at.isoformat(),
-                "candidate": {k: v for k, v in p.items() if k != "candles"},
-            }
-        )
+        try:
+            episode = await asyncio.to_thread(
+                watchlist.enroll_candidate, candidate, published_at=promoted_at, scan_id=scan_id,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("Scout ledger enrollment failed")
+            blocked["radar_ledger_error"] += 1
+            continue
+        if episode is None or episode.status is not AutoWatchStatus.ON_RADAR:
+            blocked["radar_ledger_rejected"] += 1
+            continue
+        candidate["ledger_episode_id"] = episode.episode_id
+        if episode.radar_activation is not None:
+            candidate["staging_episode_id"] = episode.episode_id
+        existing_bases.add(base)
+        accepted.append(candidate)
+
     if not accepted:
-        return
-    merged = accepted + [o for o in existing if _base_key(o) not in accepted_bases]
-    merged = merged[:16]
+        return [], dict(blocked)
+    # Commit the in-process projection before optional telemetry or cache writes.
+    merged = accepted + existing
     updated = dict(_screener_cache)
     updated["opportunities"] = merged
     updated["qualifying_count"] = len(merged)
@@ -1465,6 +1473,22 @@ async def _merge_scout_promotions(
     _screener_cache = updated
     _cache_timestamp = promoted_at
     _episode_roster = list(merged)
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            attach_transition_evidence, accepted, settings.state_db_path, screening_policy_version_for(settings),
+        )
+    scout_events = [
+        {
+            "symbol": candidate.get("symbol"),
+            "at": promoted_at.isoformat(),
+            "state": "FRESH_COIL",
+            "retained": True,
+            "reason": "scout_kinetic_promotion",
+            "first_seen_at": candidate.get("first_seen_at") or promoted_at.isoformat(),
+            "candidate": {k: v for k, v in candidate.items() if k != "candles"},
+        }
+        for candidate in accepted
+    ]
     with contextlib.suppress(Exception):
         await asyncio.to_thread(
             atomic_write_json,
@@ -1478,6 +1502,15 @@ async def _merge_scout_promotions(
         )
     with contextlib.suppress(Exception):
         await asyncio.to_thread(atomic_write_json, Path("data/screener_latest.json"), updated)
+
+    return accepted, dict(blocked)
+
+
+def _persist_scout_receipt(directory: Path, when: datetime, receipt: dict[str, Any]) -> None:
+    # Fixed seven-day ring, with four possible slots per hour.
+    bucket = (int(when.timestamp()) // 900) % (7 * 24 * 4)
+    payload = {"schema": "atlas-scout-slot-v1", "scheduled_at": when.isoformat(), **receipt}
+    atomic_write_json(directory / f"{bucket:03d}.json", payload)
 
 
 def _next_kinetic_scout_tick_epoch(now_ts: float) -> int:
@@ -1503,9 +1536,6 @@ async def _kinetic_scout_loop() -> None:
             next_q = _next_kinetic_scout_tick_epoch(now.timestamp())
             delay = max(5.0, float(next_q - now.timestamp()))
             await asyncio.sleep(delay)
-            tick_now = datetime.now(UTC)
-            if tick_now.minute < 6 or tick_now.minute >= 58:
-                continue
             runtime = await get_portal_runtime()
             if getattr(runtime.settings, "kinetic_scout_15m_enabled", False) is not True:
                 continue
@@ -1517,10 +1547,18 @@ async def _kinetic_scout_loop() -> None:
                     macro_provider=runtime.macro_provider,
                     auto_watchlist=_get_auto_watchlist_service(runtime),
                     scan_lock=_scan_execution_lock,
-                    on_promoted=_merge_scout_promotions,
+                    publish=_merge_scout_promotions,
                     spot_market=runtime.spot_market,
                 )
-            await _kinetic_scout_service.run_quarter_hour_tick(now=tick_now)
+            scheduled_at = datetime.fromtimestamp(next_q, tz=UTC)
+            try:
+                receipt = await _kinetic_scout_service.run_scheduled_tick(scheduled_at=scheduled_at)
+            except Exception as exc:
+                logging.getLogger(__name__).exception("Kinetic 15m scout cycle failed")
+                receipt = {"status": "failed", "error_type": type(exc).__name__}
+            await asyncio.to_thread(
+                _persist_scout_receipt, runtime.settings.research_archive_dir / "scout-receipts", scheduled_at, receipt,
+            )
         except asyncio.CancelledError:
             break
         except Exception:

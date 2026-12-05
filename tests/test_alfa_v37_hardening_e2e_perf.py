@@ -17,6 +17,7 @@ Verifies every P0, P1, and P2 remediation from the Red-Team Architecture & Tradi
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from dataclasses import replace
@@ -1171,8 +1172,16 @@ async def test_p1_4_merge_scout_promotions_preserves_episode_and_dedups_base(
 ) -> None:
     """P1-4: _merge_scout_promotions enforces base-asset dedup, preserves same_radar_episode, and writes audit events."""
     from algotrader.api import portal
+    from algotrader.application.auto_watchlist_service import AutoWatchlistService
+    from algotrader.config import Settings
+    from algotrader.domain.screener_policy import screening_policy_version_for
 
     monkeypatch.chdir(tmp_path)
+    settings = Settings(state_db_path=tmp_path / "ledger.sqlite3")
+    ledger = AutoWatchlistService(settings.state_db_path)
+    monkeypatch.setattr(portal, "_shared_runtime", None)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    monkeypatch.setattr(portal, "_get_auto_watchlist_service", lambda _runtime: ledger)
     existing_sky = {
         "symbol": "SKYUSDT",
         "base_asset": "SKY",
@@ -1186,7 +1195,13 @@ async def test_p1_4_merge_scout_promotions_preserves_episode_and_dedups_base(
     monkeypatch.setattr(
         portal,
         "_screener_cache",
-        {"opportunities": [existing_sky], "qualifying_count": 1, "fresh_count": 0, "retained_count": 1},
+        {
+            "opportunities": [existing_sky],
+            "screening_policy_version": screening_policy_version_for(settings),
+            "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+            "data_status": "current",
+            "timestamp": T0.isoformat(),
+        },
     )
     monkeypatch.setattr(portal, "_episode_roster", [existing_sky])
 
@@ -1223,7 +1238,39 @@ async def test_p1_4_merge_scout_promotions_preserves_episode_and_dedups_base(
             "radar_origin": "fresh",
         },
     ]
-    await portal._merge_scout_promotions(promoted, T0, "scout-test-1")
+    for candidate in promoted:
+        candidate.update(
+            checklist=[{"title": str(i), "passed": True, "status": "passed"} for i in range(5)],
+            current_price=candidate["suggested_entry"],
+            suggested_targets=["1.0"],
+        )
+    published, blocked = await portal._merge_scout_promotions(promoted, T0, "scout-test-1")
+    assert [card["symbol"] for card in published] == ["ACTUSDT"]
+    assert blocked == {"radar_base_conflict": 2}
+    assert {ep.symbol for ep in ledger.list_episodes(days=1, now=T0)} == {"ACTUSDT"}
+
+    existing = portal._screener_cache["opportunities"]
+    existing.extend({"symbol": f"OLD{i}USDT", "base_asset": f"OLD{i}"} for i in range(14))
+    extra = dict(promoted[1], symbol="CAPUSDT", base_asset="CAP")
+    published, blocked = await portal._merge_scout_promotions([extra], T0, "scout-test-full")
+    assert published == []
+    assert blocked == {"radar_capacity": 1}
+    assert len(portal._project_public_screener_state(settings, now=T0)[1]["opportunities"]) == 16
+    assert {ep.symbol for ep in ledger.list_episodes(days=1, now=T0)} == {"ACTUSDT"}
+    del existing[2:]
+
+    with monkeypatch.context() as cold:
+        cold.setattr(portal, "_screener_cache", {})
+        assert await portal._merge_scout_promotions([extra], T0, "scout-test-cold") == (
+            [], {"radar_cache_withheld": 1},
+        )
+    assert {ep.symbol for ep in ledger.list_episodes(days=1, now=T0)} == {"ACTUSDT"}
+
+    for week in (0, 1):
+        when = T0 + timedelta(weeks=week)
+        portal._persist_scout_receipt(tmp_path / "receipts", when, {"status": "ok", "promoted_count": week})
+    [receipt] = (tmp_path / "receipts").glob("*.json")
+    assert json.loads(receipt.read_text())["promoted_count"] == 1
     opps = portal._screener_cache["opportunities"]
     syms = [o["symbol"] for o in opps]
     assert syms == ["ACTUSDT", "SKYUSDT"]
