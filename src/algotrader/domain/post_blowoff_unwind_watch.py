@@ -40,6 +40,9 @@ from algotrader.domain.precision import ceil_to_increment, floor_to_increment
 ZERO = Decimal("0")
 HUNDRED = Decimal("100")
 POLICY_VERSION = "pbu-shadow-watch-v4.1-fast-blowoff"
+PBU_ADMISSION_POLICY_BROAD = "pbu-adm-v1-broad"
+PBU_ADMISSION_POLICY_PUMP20 = "pbu-adm-v2-pump20"
+PBU_PRIOR_PUMP_WINDOW_SPEC = "48h_peak_vs_low_from_up_to_72h_closed_1h_history"
 BREAKDOWN_RULE_VERSION = "ordered-retest-floor-1h-close-v1"
 
 
@@ -141,14 +144,28 @@ class PbuWatchPolicy:
     max_candidates_per_cycle: int = 40
     stage0_loser_slots: int = 25
     stage0_gainer_slots: int = 10
+    stage0_fresh_gainer_reserve: int = 6
     stage0_gainer_min_24h_pct: Decimal = Decimal("10.0")
+    # F3 prospective challenger flag (default False: log counterfactual blocks via
+    # has_verified_pbu_prior_pump single source of truth; set True to enforce >=20% prior pump).
+    enforce_prior_blowoff_pump_enrollment: bool = False
     min_closed_1h_bars: int = 50
     quote_max_age_seconds: float = 300.0
     quote_max_future_seconds: float = 60.0
 
+    @property
+    def admission_policy_id(self) -> str:
+        return (
+            PBU_ADMISSION_POLICY_PUMP20
+            if self.enforce_prior_blowoff_pump_enrollment
+            else PBU_ADMISSION_POLICY_BROAD
+        )
+
     def __post_init__(self) -> None:
         if self.confirmation_mode not in ("htf_failed_retest", "legacy_pbu_3track"):
             raise ValueError("confirmation_mode must be 'htf_failed_retest' or 'legacy_pbu_3track'")
+        if self.stage0_fresh_gainer_reserve < 0:
+            raise ValueError("stage0_fresh_gainer_reserve must be non-negative")
         if self.min_quote_volume_24h <= ZERO:
             raise ValueError("min_quote_volume_24h must be positive")
         if self.min_range_48h_pct <= ZERO or self.min_prior_pump_pct <= ZERO or self.retest_min_range_48h_pct <= ZERO:
@@ -306,6 +323,7 @@ class PbuEvaluation:
     htf_dd_14d_pct: Decimal | None = None
     htf_pos_14d: Decimal | None = None
     enrollment_derivatives: PbuEnrollmentDerivatives | None = None
+    admission_policy_id: str | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
         below_ema80 = bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
@@ -384,6 +402,7 @@ class PbuEvaluation:
                 if self.enrollment_derivatives is not None
                 else None
             ),
+            "admission_policy_id": self.admission_policy_id,
         }
         if self.projected_levels:
             payload.update(self.projected_levels)
@@ -552,6 +571,7 @@ class PbuWatchEpisode:
     htf_dd_14d_pct: Decimal | None = None
     htf_pos_14d: Decimal | None = None
     enrollment_derivatives: PbuEnrollmentDerivatives | None = None
+    admission_policy_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         tick = self.breakdown_trigger.price_tick if self.breakdown_trigger else None
@@ -675,6 +695,7 @@ class PbuWatchEpisode:
                 if self.enrollment_derivatives is not None
                 else None
             ),
+            "admission_policy_id": self.admission_policy_id,
         }
 
 
@@ -754,7 +775,46 @@ def _is_fresh_liquid_quote(quote: Quote | None, now: datetime, policy: PbuWatchP
     )
 
 
-def select_pbu_stage0_instruments(
+@dataclass(frozen=True)
+class PbuStage0Plan:
+    """Explicit Stage-0 selection result and final-fetch budget accounting."""
+
+    instruments: tuple[Instrument, ...]
+    max_candidates_per_cycle: int
+    active_refresh_count: int
+    fresh_budget: int
+    fresh_gainer_reserve: int
+    handoffs_eligible: int
+    handoffs_selected: int
+    handoffs_deferred: int
+    fresh_gainers_eligible: int
+    fresh_gainers_selected: int
+    fresh_gainers_deferred: int
+    fallback_losers_selected: int
+    fallback_movers_selected: int
+
+    def as_dict(self, *, total_1h_kline_calls: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "max_candidates_per_cycle": self.max_candidates_per_cycle,
+            "active_refresh_count": self.active_refresh_count,
+            "fresh_budget": self.fresh_budget,
+            "fresh_gainer_reserve": self.fresh_gainer_reserve,
+            "handoffs_eligible": self.handoffs_eligible,
+            "handoffs_selected": self.handoffs_selected,
+            "handoffs_deferred": self.handoffs_deferred,
+            "fresh_gainers_eligible": self.fresh_gainers_eligible,
+            "fresh_gainers_selected": self.fresh_gainers_selected,
+            "fresh_gainers_deferred": self.fresh_gainers_deferred,
+            "fallback_losers_selected": self.fallback_losers_selected,
+            "fallback_movers_selected": self.fallback_movers_selected,
+            "total_selected": len(self.instruments),
+        }
+        if total_1h_kline_calls is not None:
+            payload["total_1h_kline_calls"] = total_1h_kline_calls
+        return payload
+
+
+def plan_pbu_stage0_instruments(
     instruments: Sequence[Instrument],
     quotes: Mapping[str, Quote],
     policy: PbuWatchPolicy,
@@ -762,20 +822,46 @@ def select_pbu_stage0_instruments(
     now: datetime,
     pinned_symbols: Sequence[str] = (),
     handoff_symbols: Sequence[str] = (),
-) -> tuple[Instrument, ...]:
-    """Deterministically select bounded liquid USD-M candidates across BOTH losers and top gainers.
+    active_refresh_symbols: Sequence[str] | None = None,
+) -> PbuStage0Plan:
+    """Deterministically plan bounded Stage-0 candidates with protected fresh-gainer slots.
 
-    Priority order:
-      1. Active PBU shadow episodes (`pinned_symbols`).
-      2. Active `$20M+` watched top gainers handed off from TopGainerShortWatch (`handoff_symbols`).
-      3. Balanced top-loser slots (`stage0_loser_slots`, for Track 2/3 unwinds) and top-gainer slots
-         (`stage0_gainer_slots` with `chg >= +10%`, for Track 1 fast blow-off failures & staging).
-      4. Remaining slots filled by highest `abs(chg_24h)` then volume up to `max_candidates_per_cycle`.
+    Budget accounting charges EVERY active refresh (including active episodes that fail
+    fresh-admission spread/liquidity checks) before allocating remaining `fresh_budget`:
+      1. Active pinned PBU episodes (`pinned_symbols`).
+      2. Protected fresh 24h top-gainer reserve (`stage0_fresh_gainer_reserve` for non-handoff
+         liquid symbols with `chg >= stage0_gainer_min_24h_pct`), so a full handoff queue can
+         never starve brand-new intraday blow-offs.
+      3. `TopGainerShortWatch` + recent staging handoffs (`handoff_symbols`, preserving caller
+         priority order) up to `fresh_budget - fresh_reserve`.
+      4. Additional fresh 24h gainers into any remaining slack, then fallback 24h losers and
+         top `abs(chg_24h)` movers up to `fresh_budget`.
     """
+    active_refresh_set = (
+        set(active_refresh_symbols)
+        if active_refresh_symbols is not None
+        else set(pinned_symbols)
+    )
+    active_refresh_count = len(active_refresh_set)
     if policy.max_candidates_per_cycle <= 0:
-        return ()
+        return PbuStage0Plan(
+            instruments=(),
+            max_candidates_per_cycle=policy.max_candidates_per_cycle,
+            active_refresh_count=active_refresh_count,
+            fresh_budget=0,
+            fresh_gainer_reserve=policy.stage0_fresh_gainer_reserve,
+            handoffs_eligible=0,
+            handoffs_selected=0,
+            handoffs_deferred=0,
+            fresh_gainers_eligible=0,
+            fresh_gainers_selected=0,
+            fresh_gainers_deferred=0,
+            fallback_losers_selected=0,
+            fallback_movers_selected=0,
+        )
     ref_now = now.astimezone(UTC)
     best_by_base: dict[str, tuple[Decimal, int, Instrument]] = {}
+    all_by_symbol: dict[str, Instrument] = {inst.id.symbol: inst for inst in instruments}
     for inst in instruments:
         if (
             not inst.trading
@@ -799,78 +885,173 @@ def select_pbu_stage0_instruments(
     seen_symbols: set[str] = set()
     seen_bases: set[str] = set()
 
-    def _try_add(candidate_inst: Instrument | None) -> bool:
+    # Reserve symbols & base assets already occupied by active refreshes (even if illiquid).
+    reserved_bases: set[str] = {
+        all_by_symbol[sym].base_asset for sym in active_refresh_set if sym in all_by_symbol
+    }
+    eligible_pins_added = 0
+    for sym in pinned_symbols:
+        pinned_inst = eligible_by_symbol.get(sym)
         if (
-            candidate_inst is None
-            or candidate_inst.id.symbol in seen_symbols
-            or candidate_inst.base_asset in seen_bases
+            pinned_inst is None
+            or pinned_inst.id.symbol in seen_symbols
+            or pinned_inst.base_asset in seen_bases
             or len(selected) >= policy.max_candidates_per_cycle
         ):
-            return False
-        selected.append(candidate_inst)
-        seen_symbols.add(candidate_inst.id.symbol)
-        seen_bases.add(candidate_inst.base_asset)
-        return True
+            continue
+        selected.append(pinned_inst)
+        seen_symbols.add(pinned_inst.id.symbol)
+        seen_bases.add(pinned_inst.base_asset)
+        eligible_pins_added += 1
 
-    for sym in pinned_symbols:
-        _try_add(eligible_by_symbol.get(sym))
-        if len(selected) >= policy.max_candidates_per_cycle:
-            return tuple(selected)
+    # Charge EVERY active refresh (both eligible and illiquid) before sizing fresh_budget.
+    charged_active_slots = max(eligible_pins_added, active_refresh_count)
+    fresh_budget = max(0, policy.max_candidates_per_cycle - charged_active_slots)
 
-    # Reserve dedicated capacity for fresh 24h losers so high active-episode + handoff counts
-    # can never starve fresh breakdown discovery out of the bounded Stage-0 budget.
-    remaining_after_pins = max(0, policy.max_candidates_per_cycle - len(selected))
-    reserved_loser_slots = min(
-        policy.stage0_loser_slots,
-        max(1, (remaining_after_pins * 3) // 5) if remaining_after_pins >= 2 else remaining_after_pins,
-    )
-    max_handoff_adds = max(0, remaining_after_pins - reserved_loser_slots)
-    added_handoffs = 0
+    excluded_syms = seen_symbols | active_refresh_set
+    excluded_bases = seen_bases | reserved_bases
+
+    # 1. Eligible handoffs (preserving caller priority order, deduplicated by symbol/base).
+    eligible_handoffs: list[Instrument] = []
+    handoff_syms: set[str] = set()
+    handoff_bases: set[str] = set()
     for sym in handoff_symbols:
-        if added_handoffs >= max_handoff_adds or len(selected) >= policy.max_candidates_per_cycle:
-            break
-        if _try_add(eligible_by_symbol.get(sym)):
-            added_handoffs += 1
+        handoff_inst = eligible_by_symbol.get(sym)
+        if (
+            handoff_inst is None
+            or handoff_inst.id.symbol in excluded_syms
+            or handoff_inst.base_asset in excluded_bases
+            or handoff_inst.id.symbol in handoff_syms
+            or handoff_inst.base_asset in handoff_bases
+        ):
+            continue
+        eligible_handoffs.append(handoff_inst)
+        handoff_syms.add(handoff_inst.id.symbol)
+        handoff_bases.add(handoff_inst.base_asset)
 
-    losers: list[tuple[Decimal, Decimal, str, Instrument]] = []
-    gainers: list[tuple[Decimal, Decimal, str, Instrument]] = []
-    movers: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    # 2. Eligible fresh 24h gainers (non-pinned, non-handoff, chg >= stage0_gainer_min_24h_pct),
+    #    plus fallback losers & movers, all with stable deterministic tie-breaking.
+    fresh_gainer_rows: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    loser_rows: list[tuple[Decimal, Decimal, str, Instrument]] = []
+    mover_rows: list[tuple[Decimal, Decimal, str, Instrument]] = []
     for sym, inst in eligible_by_symbol.items():
-        if sym in seen_symbols or inst.base_asset in seen_bases:
+        if sym in excluded_syms or inst.base_asset in excluded_bases:
             continue
         q = quotes[sym]
         chg = q.price_change_pct_24h
         if chg is None or not chg.is_finite():
             continue
-        losers.append((-chg, q.quote_volume_24h, sym, inst))
-        if chg >= policy.stage0_gainer_min_24h_pct:
-            gainers.append((chg, q.quote_volume_24h, sym, inst))
-        movers.append((abs(chg), q.quote_volume_24h, sym, inst))
+        if (
+            chg >= policy.stage0_gainer_min_24h_pct
+            and sym not in handoff_syms
+            and inst.base_asset not in handoff_bases
+        ):
+            fresh_gainer_rows.append((-chg, -q.quote_volume_24h, sym, inst))
+        loser_rows.append((chg, -q.quote_volume_24h, sym, inst))
+        mover_rows.append((-abs(chg), -q.quote_volume_24h, sym, inst))
 
-    losers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    gainers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    movers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    fresh_gainer_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+    loser_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+    mover_rows.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    added_losers = 0
-    for _, _, _, inst in losers:
-        if added_losers >= policy.stage0_loser_slots or len(selected) >= policy.max_candidates_per_cycle:
+    fresh_selected_count = 0
+
+    def _try_add_fresh(candidate_inst: Instrument) -> bool:
+        nonlocal fresh_selected_count
+        if (
+            fresh_selected_count >= fresh_budget
+            or candidate_inst.id.symbol in excluded_syms
+            or candidate_inst.base_asset in excluded_bases
+            or candidate_inst.id.symbol in seen_symbols
+            or candidate_inst.base_asset in seen_bases
+        ):
+            return False
+        selected.append(candidate_inst)
+        seen_symbols.add(candidate_inst.id.symbol)
+        seen_bases.add(candidate_inst.base_asset)
+        fresh_selected_count += 1
+        return True
+
+    # Protect up to `stage0_fresh_gainer_reserve` slots for eligible non-handoff fresh gainers.
+    protected_fresh_slots = min(
+        policy.stage0_fresh_gainer_reserve,
+        len(fresh_gainer_rows),
+        fresh_budget,
+    )
+    handoff_cap = max(0, fresh_budget - protected_fresh_slots)
+
+    handoffs_selected = 0
+    for inst in eligible_handoffs:
+        if handoffs_selected >= handoff_cap:
             break
-        if _try_add(inst):
-            added_losers += 1
+        if _try_add_fresh(inst):
+            handoffs_selected += 1
 
-    added_gainers = 0
-    for _, _, _, inst in gainers:
-        if added_gainers >= policy.stage0_gainer_slots or len(selected) >= policy.max_candidates_per_cycle:
+    fresh_gainers_selected = 0
+    gainer_cap = max(protected_fresh_slots, policy.stage0_gainer_slots)
+    for _, _, _, inst in fresh_gainer_rows:
+        if fresh_gainers_selected >= gainer_cap:
             break
-        if _try_add(inst):
-            added_gainers += 1
+        if _try_add_fresh(inst):
+            fresh_gainers_selected += 1
 
-    for _, _, _, inst in movers:
-        if len(selected) >= policy.max_candidates_per_cycle:
+    # If extra slack remains and more eligible handoffs were deferred, admit them before losers.
+    if fresh_selected_count < fresh_budget and handoffs_selected < len(eligible_handoffs):
+        for inst in eligible_handoffs:
+            if fresh_selected_count >= fresh_budget:
+                break
+            if _try_add_fresh(inst):
+                handoffs_selected += 1
+
+    fallback_losers_selected = 0
+    for _, _, _, inst in loser_rows:
+        if fallback_losers_selected >= policy.stage0_loser_slots or fresh_selected_count >= fresh_budget:
             break
-        _try_add(inst)
+        if _try_add_fresh(inst):
+            fallback_losers_selected += 1
 
-    return tuple(selected)
+    fallback_movers_selected = 0
+    for _, _, _, inst in mover_rows:
+        if fresh_selected_count >= fresh_budget:
+            break
+        if _try_add_fresh(inst):
+            fallback_movers_selected += 1
+
+    return PbuStage0Plan(
+        instruments=tuple(selected),
+        max_candidates_per_cycle=policy.max_candidates_per_cycle,
+        active_refresh_count=active_refresh_count,
+        fresh_budget=fresh_budget,
+        fresh_gainer_reserve=policy.stage0_fresh_gainer_reserve,
+        handoffs_eligible=len(eligible_handoffs),
+        handoffs_selected=handoffs_selected,
+        handoffs_deferred=max(0, len(eligible_handoffs) - handoffs_selected),
+        fresh_gainers_eligible=len(fresh_gainer_rows),
+        fresh_gainers_selected=fresh_gainers_selected,
+        fresh_gainers_deferred=max(0, len(fresh_gainer_rows) - fresh_gainers_selected),
+        fallback_losers_selected=fallback_losers_selected,
+        fallback_movers_selected=fallback_movers_selected,
+    )
+
+
+def select_pbu_stage0_instruments(
+    instruments: Sequence[Instrument],
+    quotes: Mapping[str, Quote],
+    policy: PbuWatchPolicy,
+    *,
+    now: datetime,
+    pinned_symbols: Sequence[str] = (),
+    handoff_symbols: Sequence[str] = (),
+) -> tuple[Instrument, ...]:
+    """Deterministically select bounded liquid USD-M candidates with protected fresh-gainer slots."""
+    return plan_pbu_stage0_instruments(
+        instruments,
+        quotes,
+        policy,
+        now=now,
+        pinned_symbols=pinned_symbols,
+        handoff_symbols=handoff_symbols,
+    ).instruments
 
 
 def _build_pbu_bracket(
@@ -1473,7 +1654,8 @@ def evaluate_pbu_candidate(
         return PbuEvaluation(symbol=symbol, qualified=False, reason="degenerate_48h_range")
 
     hours_since_peak = (len(win48) - 1) - peak_offset
-    # Measure prior pump into the 48h peak using up to 72h lookback ending at the peak bar.
+    # Measure prior pump into the 48h peak from a window beginning up to 72h before evaluation
+    # (uses shorter available closed 1H history when len(bars) < 72; see PBU_PRIOR_PUMP_WINDOW_SPEC).
     peak_global_idx = len(bars) - 48 + peak_offset
     pre_start = max(0, len(bars) - 72)
     pre_peak_bars = bars[pre_start : peak_global_idx + 1]
@@ -1604,6 +1786,15 @@ def evaluate_pbu_candidate(
             and ret_24h_pct < ZERO
             and has_retest_volatility
         ):
+            if policy.enforce_prior_blowoff_pump_enrollment and not has_verified_pbu_prior_pump(
+                pre_peak_pump_pct
+            ):
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.UNQUALIFIED,
+                    reason="no_prior_blowoff_pump_72h",
+                    **base_kwargs,
+                )
             if rsi_1h < policy.retest_min_rsi_1h:
                 return PbuEvaluation(
                     qualified=False,
@@ -1919,6 +2110,7 @@ def create_pbu_episode(
         htf_pump_14d_pct=evaluation.htf_pump_14d_pct,
         htf_dd_14d_pct=evaluation.htf_dd_14d_pct,
         htf_pos_14d=evaluation.htf_pos_14d,
+        admission_policy_id=policy.admission_policy_id,
     )
 
 
@@ -2814,6 +3006,12 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         "tier_b_blowoff": _summarize_subset([e for e in episodes if is_pbu_tier_b_blowoff(e)]),
         "score_ge_75_raw": _summarize_subset(
             [e for e in episodes if _raw_score(e) >= PBU_CONVICTION_SCORE_RAW_CHALLENGER_THRESHOLD]
+        ),
+        "prior_pump_ge_20": _summarize_subset(
+            [e for e in episodes if has_verified_pbu_prior_pump(e.pre_peak_pump_pct)]
+        ),
+        "prior_pump_lt_20": _summarize_subset(
+            [e for e in episodes if not has_verified_pbu_prior_pump(e.pre_peak_pump_pct)]
         ),
         "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
     }

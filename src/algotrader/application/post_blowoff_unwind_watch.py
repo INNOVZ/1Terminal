@@ -27,6 +27,8 @@ from algotrader.domain.pbu_outcome_minutes import (
 from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
+    PBU_GRADUATION_MIN_PRIOR_PUMP_PCT,
+    PBU_PRIOR_PUMP_WINDOW_SPEC,
     PbuEnrollmentDerivatives,
     PbuEvaluation,
     PbuFunnelStage,
@@ -40,10 +42,11 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
+    has_verified_pbu_prior_pump,
     is_actionable_pbu_watchlist_stage,
     is_pbu_priority_evaluation,
     is_pbu_tier_a_blowoff,
-    select_pbu_stage0_instruments,
+    plan_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
@@ -70,7 +73,11 @@ class PostBlowoffUnwindWatchService:
     ) -> None:
         self.store = store
         self.settings = settings
-        self.policy = policy or PbuWatchPolicy()
+        self.policy = policy or PbuWatchPolicy(
+            enforce_prior_blowoff_pump_enrollment=bool(
+                getattr(settings, "pbu_enforce_prior_pump_enrollment", False)
+            )
+        )
         self.top_gainer_store = top_gainer_store
         self._concurrency = max(1, int(concurrency))
 
@@ -78,7 +85,11 @@ class PostBlowoffUnwindWatchService:
         if self.top_gainer_store is None:
             return ()
         try:
-            return tuple(ep.symbol for ep in self.top_gainer_store.active_episodes())
+            ordered = sorted(
+                self.top_gainer_store.active_episodes(),
+                key=lambda ep: (-ep.peak_24h_pct, -ep.anchor_24h_pct, ep.symbol),
+            )
+            return tuple(ep.symbol for ep in ordered)
         except Exception:
             return ()
 
@@ -288,14 +299,23 @@ class PostBlowoffUnwindWatchService:
         active_refreshes = {
             sym: inst_by_symbol[sym] for sym in active_by_symbol if sym in inst_by_symbol
         }
-        selected = select_pbu_stage0_instruments(
-            instruments, quotes_by_symbol, self.policy, now=now,
-            pinned_symbols=tuple(active_refreshes), handoff_symbols=combined_handoffs,
+        # Charge EVERY active refresh (including active episodes that fail fresh-admission
+        # spread/liquidity checks) inside the planner so protected fresh gainers are never trimmed.
+        stage0_plan = plan_pbu_stage0_instruments(
+            instruments,
+            quotes_by_symbol,
+            self.policy,
+            now=now,
+            pinned_symbols=tuple(active_refreshes),
+            handoff_symbols=combined_handoffs,
+            active_refresh_symbols=tuple(active_refreshes),
         )
-        fresh_budget = max(0, self.policy.max_candidates_per_cycle - len(active_refreshes))
-        fresh_selection = [inst for inst in selected if inst.id.symbol not in active_refreshes][:fresh_budget]
+        fresh_budget = stage0_plan.fresh_budget
+        fresh_selection = [
+            inst for inst in stage0_plan.instruments if inst.id.symbol not in active_refreshes
+        ][:fresh_budget]
         to_fetch = {**active_refreshes, **{inst.id.symbol: inst for inst in fresh_selection}}
-        selected = tuple(inst for inst in selected if inst.id.symbol in to_fetch)
+        selected = tuple(inst for inst in stage0_plan.instruments if inst.id.symbol in to_fetch)
         if "BTCUSDT" in inst_by_symbol and to_fetch:
             to_fetch["BTCUSDT"] = inst_by_symbol["BTCUSDT"]
 
@@ -402,6 +422,8 @@ class PostBlowoffUnwindWatchService:
         early_watch_candidates: list[dict[str, Any]] = []
         staging_candidates: list[dict[str, Any]] = []
         capacity_blocked_candidates: list[dict[str, Any]] = []
+        f3_would_block_this_cycle: list[dict[str, Any]] = []
+        f3_would_admit_this_cycle = 0
         qualified_new: list[tuple[bool, Instrument, PbuEvaluation, Sequence[Candle]]] = []
         enrolled_this_cycle = 0
         evaluated_new = 0
@@ -540,6 +562,17 @@ class PostBlowoffUnwindWatchService:
             enrolled_by_track[new_ep.track.value] += 1
             enrolled_by_tier[new_ep.conviction_tier] += 1
             enrolled_by_priority[cohort_label] += 1
+            if has_verified_pbu_prior_pump(new_ep.pre_peak_pump_pct):
+                f3_would_admit_this_cycle += 1
+            else:
+                f3_would_block_this_cycle.append(
+                    {
+                        "symbol": new_ep.symbol,
+                        "episode_id": new_ep.episode_id,
+                        "conviction_tier": new_ep.conviction_tier,
+                        "pre_peak_pump_pct": round(float(new_ep.pre_peak_pump_pct), 2),
+                    }
+                )
 
         # Fetch bounded enrollment derivatives concurrently under one shared wall-clock deadline
         # so slow upstream responses never starve the 25s cycle deadline or SQLite save.
@@ -602,6 +635,7 @@ class PostBlowoffUnwindWatchService:
             "shadow_only": True,
             "live_radar_unaffected": True,
             "policy_version": self.policy.version,
+            "admission_policy_id": self.policy.admission_policy_id,
             "universe_instruments": len(instruments),
             "fresh_quotes": len(quotes_by_symbol),
             "market_breadth_24h_pct": (
@@ -613,6 +647,16 @@ class PostBlowoffUnwindWatchService:
             "handoff_symbols_count": len(handoff_symbols),
             "persisted_staging_pinned_count": len(staged_exhaustion_symbols),
             "stage0_selected": len(selected),
+            "stage0_selection": stage0_plan.as_dict(total_1h_kline_calls=len(to_fetch)),
+            "f3_prior_pump_challenger": {
+                "admission_policy_id": self.policy.admission_policy_id,
+                "threshold_pct": float(PBU_GRADUATION_MIN_PRIOR_PUMP_PCT),
+                "pump_window_spec": PBU_PRIOR_PUMP_WINDOW_SPEC,
+                "enforced": self.policy.enforce_prior_blowoff_pump_enrollment,
+                "would_admit_this_cycle": f3_would_admit_this_cycle,
+                "would_block_count_this_cycle": len(f3_would_block_this_cycle),
+                "would_block_this_cycle": f3_would_block_this_cycle[:20],
+            },
             "evaluated_new": evaluated_new,
             "enrolled_count": enrolled_this_cycle,
             "enrolled_by_track": dict(sorted(enrolled_by_track.items())),

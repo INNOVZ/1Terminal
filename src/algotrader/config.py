@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     pbu_rebound_research_enabled: bool = False
     pbu_handoff_capture_enabled: bool = False
     pbu_handoff_derivatives_capture_enabled: bool = True
+    pbu_enforce_prior_pump_enrollment: bool = False
     watchlist_unknown_telemetry_grace_cycles: int = Field(default=0, ge=0, le=3)
     continuation_canary_max_symbols: int = Field(default=30, ge=1, le=100)
     continuation_canary_seconds: float = Field(default=10.0, gt=0, le=30)

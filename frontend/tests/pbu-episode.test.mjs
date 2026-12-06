@@ -79,10 +79,11 @@ test("PBU chart uses only the recorded level for an enrolled episode", () => {
   assert.equal(pbuBreakdownLevel({ ...baseEpisode, breakdown_trigger: { price: "NaN" } }), undefined);
 });
 
-test("PBU Watchlist ranks frozen, staged, and legacy cards and excludes expired and Radar symbols", () => {
+test("PBU Watchlist ranks frozen, staged, and legacy Watchlist cards and excludes SHADOW_ONLY, expired, and Radar symbols", () => {
   const now = Date.parse("2026-12-04T11:00:00Z");
   const active = { ...baseEpisode, radar_lane: "WATCHLIST", symbol: "MARSCOINUSDT" };
-  const legacy = { ...active, episode_id: "legacy", symbol: "LITUSDT", breakdown_trigger: null, radar_lane: "SHADOW_ONLY" };
+  const legacyWatchlist = { ...active, episode_id: "legacy-wl", symbol: "LITUSDT", breakdown_trigger: null };
+  const shadowOnly = { ...active, episode_id: "shadow-low-pump", symbol: "ARBUSDT", radar_lane: "SHADOW_ONLY" };
   const staged = {
     symbol: "MEMEUSDT", stage: "exhaustion_staging", reason: "awaiting_ordered_ema20_retest",
     radar_lane: "WATCHLIST", conviction_tier: "tier_a", pre_peak_pump_pct: 121.5,
@@ -92,7 +93,7 @@ test("PBU Watchlist ranks frozen, staged, and legacy cards and excludes expired 
   const alreadyOnRadar = { ...active, symbol: "RADARUSDT" };
   const repeatedStage = { ...staged, symbol: active.symbol };
   const cards = rankPbuWatchlistCards(
-    [legacy, expired, alreadyOnRadar, active], [staged, repeatedStage], ["radarusdt"], now,
+    [shadowOnly, legacyWatchlist, expired, alreadyOnRadar, active], [staged, repeatedStage], ["radarusdt"], now,
   );
   assert.deepEqual(cards.map(({ kind, symbol }) => [kind, symbol]), [
     ["active", "MARSCOINUSDT"], ["staged", "MEMEUSDT"], ["active", "LITUSDT"],

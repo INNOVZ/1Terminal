@@ -222,11 +222,9 @@ export function rankPbuWatchlistCards(
   occupiedSymbols: readonly string[],
   now = Date.now(),
 ): PbuWatchlistCard[] {
-  const active = episodes.filter((episode) => episode.shadow_only === true && episode.direction === "short"
-    && episode.state === "watching" && ["WATCHLIST", "SHADOW_ONLY"].includes(episode.radar_lane ?? "")
+  const active = episodes.filter((episode) => isPbuMainWatchlistEpisode(episode)
     && Date.parse(episode.enrolled_at) <= now && now < Date.parse(episode.expires_at))
-    .sort((a, b) => Number(isPbuMainWatchlistEpisode(b)) - Number(isPbuMainWatchlistEpisode(a))
-      || Date.parse(b.updated_at) - Date.parse(a.updated_at) || a.episode_id.localeCompare(b.episode_id));
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || a.episode_id.localeCompare(b.episode_id));
   const staged = stages.filter((stage) => isPbuMainWatchlistStage(stage)
     && Date.parse(stage.observed_at) <= now && now < Date.parse(stage.expires_at))
     .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at) || a.symbol.localeCompare(b.symbol));

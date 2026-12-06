@@ -208,6 +208,7 @@ class PostBlowoffUnwindWatchStore:
                 if ep.enrollment_derivatives is not None
                 else None
             ),
+            "admission_policy_id": ep.admission_policy_id,
         }
         if ep.rebound_evidence is not None:
             evidence = ep.rebound_evidence
@@ -358,6 +359,11 @@ class PostBlowoffUnwindWatchStore:
             enrollment_derivatives=(
                 PbuEnrollmentDerivatives.from_dict(d["enrollment_derivatives"])
                 if isinstance(d.get("enrollment_derivatives"), dict)
+                else None
+            ),
+            admission_policy_id=(
+                str(d["admission_policy_id"])
+                if d.get("admission_policy_id") is not None
                 else None
             ),
         )

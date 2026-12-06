@@ -904,7 +904,7 @@ def test_pbu_stage0_selection_balances_pinned_handoffs_losers_and_gainers() -> N
         pinned_symbols=("PINNEDUSDT",),
         handoff_symbols=("HANDOFFUSDT",),
     )
-    assert [i.id.symbol for i in selected] == ["PINNEDUSDT", "HANDOFFUSDT", "DUMP1USDT", "PUMP1USDT"]
+    assert [i.id.symbol for i in selected] == ["PINNEDUSDT", "HANDOFFUSDT", "PUMP1USDT", "DUMP1USDT"]
 
 
 @pytest.mark.asyncio
@@ -1735,9 +1735,11 @@ async def test_pbu_v4_stage0_reserves_fresh_losers_and_fetches_limit_99(tmp_path
 
     assert result["stage0_selected"] == 40
     assert result["persisted_staging_pinned_count"] == 5
-    # The restored 40-contract budget reserves 15 active pins, 15 fresh losers and 10 handoffs.
-    assert len(market.fetched.intersection(loser_names)) == 15
-    assert len(market.fetched.intersection(handoff_names)) == 10
+    # F2 gainer-first allocation: with 0 fresh >=+10% gainers, 15 active pins + 25 TopGainer handoffs fill 40 (no loser starvation).
+    assert len(market.fetched.intersection(handoff_names)) == 25
+    assert len(market.fetched.intersection(loser_names)) == 0
+    assert result["stage0_selection"]["handoffs_selected"] == 25
+    assert result["stage0_selection"]["handoffs_deferred"] == 10
     assert market.limits == {99}
 
 
@@ -3245,3 +3247,211 @@ async def test_pbu_enrollment_derivatives_parallel_shared_deadline(
         assert ed is not None and ed.missing_reason is None and ed.funding_rate == D("-0.0001")
     slow_ed = by_sym["SLOW4USDT"].enrollment_derivatives
     assert slow_ed is not None and slow_ed.missing_reason == "shared_timeout_exceeded"
+
+
+def test_f2_stage0_protected_fresh_gainers_reference_load_and_quiet_scan() -> None:
+    from algotrader.domain.post_blowoff_unwind_watch import plan_pbu_stage0_instruments
+
+    policy = PbuWatchPolicy(max_candidates_per_cycle=40, stage0_fresh_gainer_reserve=6)
+    pins = [f"PIN{i}USDT" for i in range(18)]
+    handoffs = [f"HO{i}USDT" for i in range(30)]
+    fresh_gainers = [f"FG{i}USDT" for i in range(10)]
+    losers = [f"LS{i}USDT" for i in range(50)]
+
+    insts = [_inst(s, s.removesuffix("USDT")) for s in (*pins, *handoffs, *fresh_gainers, *losers)]
+    quotes: dict[str, Quote] = {}
+    for s in pins:
+        quotes[s] = _quote(s, "1.0", now=T0, vol_24h="50000000", chg_24h="-5")
+    for idx, s in enumerate(handoffs):
+        quotes[s] = _quote(s, "1.0", now=T0, vol_24h="60000000", chg_24h=str(5 - idx * 0.2))
+    for idx, s in enumerate(fresh_gainers):
+        quotes[s] = _quote(s, "1.0", now=T0, vol_24h="70000000", chg_24h=str(30 - idx))
+    for idx, s in enumerate(losers):
+        quotes[s] = _quote(s, "1.0", now=T0, vol_24h="80000000", chg_24h=str(-25 + idx * 0.2))
+
+    # Reference load: 18 pins / 16 handoffs / 6 fresh gainers / 0 losers.
+    plan = plan_pbu_stage0_instruments(
+        insts, quotes, policy, now=T0, pinned_symbols=pins, handoff_symbols=handoffs
+    )
+    assert plan.active_refresh_count == 18
+    assert plan.fresh_budget == 22
+    assert plan.handoffs_eligible == 30
+    assert plan.handoffs_selected == 16
+    assert plan.handoffs_deferred == 14
+    assert plan.fresh_gainers_eligible == 10
+    assert plan.fresh_gainers_selected == 6
+    assert plan.fresh_gainers_deferred == 4
+    assert plan.fallback_losers_selected == 0
+    assert len(plan.instruments) == 40
+
+    # Quiet scan: zero handoffs & zero fresh gainers legitimately reports 0 and fills with losers.
+    quiet_insts = [_inst(s, s.removesuffix("USDT")) for s in (*pins[:3], *losers)]
+    quiet_quotes = {s: quotes[s] for s in (*pins[:3], *losers)}
+    quiet_plan = plan_pbu_stage0_instruments(
+        quiet_insts, quiet_quotes, policy, now=T0, pinned_symbols=pins[:3], handoff_symbols=()
+    )
+    assert quiet_plan.handoffs_eligible == 0 and quiet_plan.handoffs_selected == 0
+    assert quiet_plan.fresh_gainers_eligible == 0 and quiet_plan.fresh_gainers_selected == 0
+    assert quiet_plan.fallback_losers_selected == policy.stage0_loser_slots
+    assert len(quiet_plan.instruments) == 40
+
+
+@pytest.mark.asyncio
+async def test_f2_stage0_charges_illiquid_active_refreshes_and_preserves_fresh_reserve_in_final_fetch(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "f2_illiquid_pin.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db_path)
+    tg_store = TopGainerShortWatchStore(db_path)
+    policy = PbuWatchPolicy(max_candidates_per_cycle=8, stage0_fresh_gainer_reserve=2)
+
+    # Seed 2 active PBU episodes: 1 liquid ("ACTLIQUSDT") and 1 illiquid ("ACTILLIQUSDT" < $20M vol).
+    seed_bars = _blowoff_unwind_candles(T0 - timedelta(hours=2), peak=1.90, low_base=1.00, final_close=1.12, bars_count=90)
+    for sym in ("ACTLIQUSDT", "ACTILLIQUSDT"):
+        ev = evaluate_pbu_candidate(
+            sym,
+            seed_bars,
+            now=T0 - timedelta(hours=2),
+            quote=_quote(sym, "1.1200", now=T0 - timedelta(hours=2), vol_24h="50000000", chg_24h="-10"),
+            tick_size=D("0.0001"),
+            policy=policy,
+            market_breadth_24h_pct=D("40.0"),
+        )
+        assert ev.qualified
+        ep = create_pbu_episode(
+            symbol=sym,
+            base_asset=sym.removesuffix("USDT"),
+            evaluation=ev,
+            now=T0 - timedelta(hours=2),
+            policy=policy,
+        )
+        store.save_cycle({"cycle_id": f"seed-{sym}", "evaluated_at": (T0 - timedelta(hours=2)).isoformat(), "status": "ok"}, [ep])
+
+    # Seed 6 TopGainerShortWatch handoffs (more than remaining budget).
+    tg_eps = [
+        TopGainerWatchEpisode(
+            episode_id=f"tg-{i}",
+            symbol=f"HO{i}USDT",
+            base_asset=f"HO{i}",
+            state=TopGainerWatchState.WATCHING,
+            enrolled_at=T0 - timedelta(hours=4),
+            updated_at=T0 - timedelta(hours=1),
+            anchor_price=D("1.0"),
+            anchor_24h_pct=D("15"),
+            peak_price=D("1.5"),
+            peak_24h_pct=D(str(50 - i * 5)),
+            latest_price=D("1.1"),
+            latest_24h_pct=D("4"),
+        )
+        for i in range(6)
+    ]
+    tg_store.save_cycle({"cycle_id": "tg-seed", "evaluated_at": T0.isoformat(), "status": "ok"}, tg_eps)
+
+    fresh_syms = ["FG1USDT", "FG2USDT", "FG3USDT"]
+    insts = [_inst("BTCUSDT"), _inst("ACTLIQUSDT", "ACTLIQ"), _inst("ACTILLIQUSDT", "ACTILLIQ")]
+    insts += [_inst(f"HO{i}USDT", f"HO{i}") for i in range(6)]
+    insts += [_inst(s, s.removesuffix("USDT")) for s in fresh_syms]
+
+    quotes = [
+        _quote("BTCUSDT", "61800", now=T0, vol_24h="5000000000", chg_24h="0.5"),
+        _quote("ACTLIQUSDT", "1.1000", now=T0, vol_24h="45000000", chg_24h="-5"),
+        # Fails fresh-admission $20M volume floor, YET still occupies an active refresh fetch!
+        _quote("ACTILLIQUSDT", "1.1000", now=T0, vol_24h="2000000", chg_24h="-5"),
+        *[_quote(f"HO{i}USDT", "1.1000", now=T0, vol_24h="45000000", chg_24h="3") for i in range(6)],
+        *[_quote(s, "1.1000", now=T0, vol_24h="45000000", chg_24h="28") for s in fresh_syms],
+    ]
+    bars_map = {inst.id.symbol: seed_bars[:30] for inst in insts}
+    market = _FakePbuMarket(insts, quotes, bars_map)
+
+    fetched_1h: list[str] = []
+    orig_candles = market.candles
+
+    async def _tracking_candles(instrument: Instrument, interval: str, limit: int = 100) -> list[Candle]:
+        if interval == "1h":
+            fetched_1h.append(instrument.id.symbol)
+        return await orig_candles(instrument, interval, limit)
+
+    market.candles = _tracking_candles  # type: ignore[method-assign]
+
+    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    svc = PostBlowoffUnwindWatchService(store, settings, policy=policy, top_gainer_store=tg_store)
+    cyc = await svc.run_cycle(market, evaluated_at=T0)
+
+    sel = cyc["stage0_selection"]
+    # 2 active refreshes charged (including ACTILLIQUSDT) -> fresh_budget = 6 -> 4 handoffs + 2 protected fresh gainers.
+    assert sel["active_refresh_count"] == 2
+    assert sel["fresh_budget"] == 6
+    assert sel["handoffs_eligible"] == 6
+    assert sel["handoffs_selected"] == 4
+    assert sel["handoffs_deferred"] == 2
+    assert sel["fresh_gainers_eligible"] == 3
+    assert sel["fresh_gainers_selected"] == 2
+    assert sel["fresh_gainers_deferred"] == 1
+    # Verify protected fresh gainers were ACTUALLY fetched (never trimmed by illiquid active refresh!).
+    assert "ACTILLIQUSDT" in fetched_1h and "ACTLIQUSDT" in fetched_1h
+    assert sum(1 for s in fresh_syms if s in fetched_1h) == 2
+    assert len(fetched_1h) == 9  # 8 symbols + BTCUSDT (strictly <= max_candidates_per_cycle + 1)
+    assert sel["total_1h_kline_calls"] == 9
+
+
+@pytest.mark.asyncio
+async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_threshold_when_enabled(
+    tmp_path: Path,
+) -> None:
+    from algotrader.domain.post_blowoff_unwind_watch import (
+        PBU_ADMISSION_POLICY_BROAD,
+        PBU_ADMISSION_POLICY_PUMP20,
+    )
+
+    # Low-pump bearish failed retest (~10% pre_peak_pump_pct < 20%) vs >= 20% blow-off.
+    low_pump_bars = _blowoff_unwind_candles(T0, peak=1.10, low_base=1.00, final_close=0.82, bars_count=90)
+    blowoff_bars = _blowoff_unwind_candles(T0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=90)
+    btc_bars = _blowoff_unwind_candles(T0, peak=62000.0, low_base=61000.0, final_close=61800.0, bars_count=90)
+
+    # 1. Prospective shadow challenger mode (default enforce=False): admits both, logs counterfactual block & admission_policy_id.
+    db_shadow = tmp_path / "f3_shadow.sqlite3"
+    store_shadow = PostBlowoffUnwindWatchStore(db_shadow)
+    settings_shadow = Settings(state_db_path=db_shadow, post_blowoff_unwind_watch_enabled=True)
+    svc_shadow = PostBlowoffUnwindWatchService(store_shadow, settings_shadow)
+    assert svc_shadow.policy.enforce_prior_blowoff_pump_enrollment is False
+    assert svc_shadow.policy.admission_policy_id == PBU_ADMISSION_POLICY_BROAD
+
+    market = _FakePbuMarket(
+        [_inst("BTCUSDT"), _inst("LOWPUMPUSDT", "LOWPUMP"), _inst("BLOWOFFUSDT", "BLOWOFF")],
+        [
+            _quote("BTCUSDT", "61800", now=T0, vol_24h="5000000000", chg_24h="0.5"),
+            _quote("LOWPUMPUSDT", "0.8200", now=T0, vol_24h="45000000", chg_24h="-18"),
+            _quote("BLOWOFFUSDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-18"),
+        ],
+        {"BTCUSDT": btc_bars, "LOWPUMPUSDT": low_pump_bars, "BLOWOFFUSDT": blowoff_bars},
+    )
+    cyc_shadow = await svc_shadow.run_cycle(market, evaluated_at=T0)
+    assert cyc_shadow["admission_policy_id"] == PBU_ADMISSION_POLICY_BROAD
+    f3 = cyc_shadow["f3_prior_pump_challenger"]
+    assert f3["enforced"] is False
+    assert f3["threshold_pct"] == 20.0
+    assert f3["would_admit_this_cycle"] == 1
+    assert f3["would_block_count_this_cycle"] == 1
+    assert f3["would_block_this_cycle"][0]["symbol"] == "LOWPUMPUSDT"
+    snap_shadow = svc_shadow.snapshot()
+    assert snap_shadow["summary"]["by_quality"]["prior_pump_ge_20"]["total_episodes"] == 1
+    assert snap_shadow["summary"]["by_quality"]["prior_pump_lt_20"]["total_episodes"] == 1
+    assert all(ep["admission_policy_id"] == PBU_ADMISSION_POLICY_BROAD for ep in snap_shadow["active"])
+
+    # 2. Enforced mode (enforce=True): rejects <20% new enrollments with no_prior_blowoff_pump_72h,
+    #    admits >=20%, and preserves any pre-existing active <20% episodes without eviction.
+    db_enf = tmp_path / "f3_enforced.sqlite3"
+    store_enf = PostBlowoffUnwindWatchStore(db_enf)
+    settings_enf = Settings(
+        state_db_path=db_enf,
+        post_blowoff_unwind_watch_enabled=True,
+        pbu_enforce_prior_pump_enrollment=True,
+    )
+    svc_enf = PostBlowoffUnwindWatchService(store_enf, settings_enf)
+    assert svc_enf.policy.enforce_prior_blowoff_pump_enrollment is True
+    assert svc_enf.policy.admission_policy_id == PBU_ADMISSION_POLICY_PUMP20
+    cyc_enf = await svc_enf.run_cycle(market, evaluated_at=T0)
+    assert cyc_enf["enrolled_count"] == 1
+    assert cyc_enf["rejection_counts"].get("no_prior_blowoff_pump_72h") == 1
+    assert [ep.symbol for ep in store_enf.active_episodes()] == ["BLOWOFFUSDT"]
+    assert store_enf.active_episodes()[0].admission_policy_id == PBU_ADMISSION_POLICY_PUMP20
