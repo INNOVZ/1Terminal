@@ -2807,6 +2807,9 @@ def test_pbu_partial_t1_be_causal_exit_telemetry_and_sqlite_roundtrip(tmp_path: 
         legacy_obj = json.loads(row[0])
         legacy_obj.pop("partial_t1_armed", None)
         legacy_obj.pop("partial_t1_be_simulated_r", None)
+        legacy_obj.pop("partial_t1_075r_armed", None)
+        legacy_obj.pop("partial_t1_075r_be_simulated_r", None)
+        legacy_obj.pop("conviction_score_raw", None)
         conn.execute(
             "UPDATE pbu_shadow_episodes SET payload = ? WHERE episode_id = ?",
             (json.dumps(legacy_obj), "t1-ep-stop"),
@@ -2818,13 +2821,53 @@ def test_pbu_partial_t1_be_causal_exit_telemetry_and_sqlite_roundtrip(tmp_path: 
     assert legacy_loaded is not None
     assert legacy_loaded.partial_t1_armed is False
     assert legacy_loaded.partial_t1_be_simulated_r is None
+    assert legacy_loaded.partial_t1_075r_armed is False
+    assert legacy_loaded.partial_t1_075r_be_simulated_r is None
+    assert legacy_loaded.conviction_score_raw is None
+
+    # Path 6 (M1): 33% off @ +0.75R + BE catches 0.80R giveback that 1.0R partial misses!
+    # Bar 0 drops to 0.9200 (+0.80R >= 0.75R, < 1.0R); Bar 1 stops at 1.1000.
+    # 0.75R leg net R = 0.75 - 0.02 = +0.730R; BE rest = 0.000R -> 0.33 * 0.730 = +0.241R!
+    ep_075_giveback = advance_pbu_episode(
+        replace(base_ep, episode_id="t1-075-giveback"),
+        now=T0 + timedelta(hours=2),
+        quote=_quote("T1USDT", "1.1000", now=T0 + timedelta(hours=2)),
+        closed_1h_bars=[
+            _bar(0, high="1.0100", low="0.9200", close="0.9400"),
+            _bar(1, high="1.1100", low="0.9300", close="1.1000"),
+        ],
+    )
+    assert ep_075_giveback.state is PbuWatchState.STOP_BREACHED
+    assert ep_075_giveback.realized_r == D("-1.020")
+    assert ep_075_giveback.be_simulated_r == D("0.000")
+    assert ep_075_giveback.partial_t1_armed is False
+    assert ep_075_giveback.partial_t1_be_simulated_r == D("-1.020")
+    assert ep_075_giveback.partial_t1_075r_armed is True
+    assert ep_075_giveback.partial_t1_075r_be_simulated_r == D("0.241")
+
+    # Path 7 (M1): 33% @ 0.75R + 67% @ 2.0R target -> 0.33 * 0.730 + 0.67 * 1.980 = +1.568R!
+    ep_075_runner = advance_pbu_episode(
+        replace(base_ep, episode_id="t1-075-runner"),
+        now=T0 + timedelta(hours=2),
+        quote=_quote("T1USDT", "0.8000", now=T0 + timedelta(hours=2)),
+        closed_1h_bars=[
+            _bar(0, high="1.0100", low="0.9200", close="0.9300"),
+            _bar(1, high="0.9500", low="0.7900", close="0.8000"),
+        ],
+    )
+    assert ep_075_runner.state is PbuWatchState.TARGET_REACHED
+    assert ep_075_runner.partial_t1_075r_armed is True
+    assert ep_075_runner.partial_t1_075r_be_simulated_r == D("1.568")
 
 
 def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     """Verify by_quality.tier_a_blowoff, be_075r / partial50_t1_be overlays, and graduation_readiness gate."""
     from algotrader.domain.post_blowoff_unwind_watch import (
+        PBU_CONVICTION_SCORE_RAW_MAX,
         PbuWatchEpisode,
+        compute_pbu_conviction_score_raw,
         is_pbu_tier_a_blowoff,
+        is_pbu_tier_b_blowoff,
         summarize_pbu_episodes,
     )
 
@@ -2837,6 +2880,7 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
         realized_r: str = "1.500",
         be_r: str = "1.500",
         t1_r: str = "1.250",
+        t1_075_r: str | None = "1.350",
         state: PbuWatchState = PbuWatchState.EXPIRED_24H,
     ) -> PbuWatchEpisode:
         return PbuWatchEpisode(
@@ -2851,13 +2895,15 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
             stop_price=D("1.1"),
             target_price=D("0.8"),
             atr_1h=D("0.03"),
-            risk_fraction=D("0.10"),
+            risk_fraction=D("0.11"),
             range_48h_pct=D("40.0"),
             drawdown_from_peak_pct=D("-20.0"),
             pos_in_range_48h=D("0.25"),
             quote_volume_24h=D("50000000"),
             latest_price=D("0.85"),
             track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+            hours_since_peak=12,
+            rsi_1h=D("36.0"),
             conviction_tier=tier,
             pre_peak_pump_pct=D(pump),
             rel_ret_6h_vs_btc=D(rel6h) if rel6h is not None else None,
@@ -2865,11 +2911,18 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
             be_simulated_r=D(be_r),
             partial_t1_armed=D(t1_r) > D("0"),
             partial_t1_be_simulated_r=D(t1_r),
+            partial_t1_075r_armed=t1_075_r is not None and D(t1_075_r) > D("0"),
+            partial_t1_075r_be_simulated_r=D(t1_075_r) if t1_075_r is not None else None,
             resolved_at=T0 + timedelta(hours=24),
             resolved_price=D("0.85"),
             resolved_return_pct=D("15.0") if D(realized_r) > D("0") else D("-10.0"),
             realized_r=D(realized_r),
         )
+
+    # Raw 0..115 conviction score verification (explicitly unclamped, max 115)
+    assert PBU_CONVICTION_SCORE_RAW_MAX == 115
+    assert compute_pbu_conviction_score_raw(_ep(99, tier="tier_a", pump="45.0", rel6h="-2.0")) == 115
+    assert is_pbu_tier_b_blowoff(_ep(98, tier="tier_b", pump="45.0", rel6h="-1.0")) is True
 
     # Cohort membership checks (including verified RS6 requirement — missing RS6 must fail!)
     assert is_pbu_tier_a_blowoff(_ep(0, tier="tier_a", pump="25.0", rel6h="-1.0")) is True
@@ -2944,6 +2997,17 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     assert s_ready["graduation_readiness"]["exit_comparison_ready"] is True
     assert s_ready["graduation_readiness"]["ready_for_dedicated_radar_arm"] is True
     assert s_ready["graduation_readiness"]["status"] == "ready_for_flag_review"
+    assert "partial33_t1_075r_be" in s_ready["graduation_readiness"]["paired_exits"]
+    assert "score_ge_75_raw" in s_ready["by_quality"]
+    assert "tier_b_blowoff" in s_ready["by_quality"]
+
+    # Missing 4th arm (partial_t1_075r_be_simulated_r=None) also prevents exit_comparison_ready!
+    missing_4th = [replace(ep, partial_t1_075r_be_simulated_r=None) for ep in ready_eps]
+    s_m4 = summarize_pbu_episodes(missing_4th)
+    assert s_m4["graduation_readiness"]["baseline_eligible"] is True
+    assert s_m4["graduation_readiness"]["exit_comparison_ready"] is False
+    assert s_m4["graduation_readiness"]["paired_measured_count"] == 0
+    assert s_m4["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
 
 
 @pytest.mark.asyncio
@@ -3102,3 +3166,82 @@ async def test_pbu_slot_reservation_and_enrollment_derivatives_telemetry(tmp_pat
     ep2 = store2.active_episodes()[0]
     assert ep2.enrollment_derivatives is not None
     assert ep2.enrollment_derivatives.missing_reason == "fetch_error:RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_pbu_enrollment_derivatives_parallel_shared_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify up to 4 enrollment derivatives run concurrently under a single shared wall-clock cap."""
+    import asyncio
+    from dataclasses import replace as dc_replace
+
+    from algotrader.application import post_blowoff_unwind_watch as pbu_app
+    from algotrader.domain.models import DerivativesSnapshot
+
+    monkeypatch.setattr(pbu_app, "ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS", 0.30)
+
+    db = tmp_path / "parallel_deriv.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    svc = PostBlowoffUnwindWatchService(
+        store,
+        Settings(_env_file=None, state_db_path=db, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+    )
+    btc_bars = _custom_series_candles(
+        T0,
+        [
+            (
+                60000.0 + max(0, i - 82) * 1000.0,
+                60200.0 + max(0, i - 82) * 1000.0,
+                59900.0 + max(0, i - 82) * 1000.0,
+                60000.0 + max(0, i - 82) * 1000.0,
+            )
+            for i in range(90)
+        ],
+    )
+    raw_ta = _blowoff_unwind_candles(T0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=90)
+    ta_bars = [
+        dc_replace(bar, volume=D("2000000")) if 63 <= idx <= 66 else bar
+        for idx, bar in enumerate(raw_ta)
+    ]
+    syms = ["FAST1USDT", "FAST2USDT", "FAST3USDT", "SLOW4USDT"]
+    insts = [_inst("BTCUSDT")] + [_inst(s) for s in syms]
+    quotes = [_quote("BTCUSDT", "61800.0", now=T0, vol_24h="5000000000", chg_24h="0.5")] + [
+        _quote(s, "1.1200", now=T0, vol_24h="45000000", chg_24h="-20.0") for s in syms
+    ]
+    market = _FakePbuMarket(insts, quotes, {"BTCUSDT": btc_bars, **{s: ta_bars for s in syms}})
+
+    class _MixedLatencyDerivPort:
+        async def derivatives_snapshot(self, instrument: Instrument) -> DerivativesSnapshot:
+            if instrument.id.symbol == "SLOW4USDT":
+                await asyncio.sleep(2.0)
+            else:
+                await asyncio.sleep(0.12)
+            return DerivativesSnapshot(
+                funding_rate=D("-0.0001"),
+                basis_rate=D("0"),
+                open_interest=D("1000000"),
+                open_interest_change_1h=D("0.01"),
+                open_interest_change_4h=D("0.02"),
+                open_interest_change_24h=D("0.05"),
+                taker_buy_sell_ratio=D("0.92"),
+                taker_buy_sell_ratio_4h=D("0.95"),
+                bid_depth_notional=D("50000"),
+                ask_depth_notional=D("50000"),
+                observed_at=T0,
+                component_observed_at={"premium": T0, "open_interest": T0, "depth": T0, "depth_event": T0},
+            )
+
+    t_start = time.perf_counter()
+    cyc = await svc.run_cycle(market, evaluated_at=T0, derivatives_port=_MixedLatencyDerivPort())
+    elapsed = time.perf_counter() - t_start
+
+    # Must finish near the 0.30s shared cap (never waiting 2.0s or 4x serial!).
+    assert elapsed < 0.75
+    assert cyc["enrolled_count"] == 4
+    by_sym = {ep.symbol: ep for ep in store.active_episodes()}
+    for fast_sym in ("FAST1USDT", "FAST2USDT", "FAST3USDT"):
+        ed = by_sym[fast_sym].enrollment_derivatives
+        assert ed is not None and ed.missing_reason is None and ed.funding_rate == D("-0.0001")
+    slow_ed = by_sym["SLOW4USDT"].enrollment_derivatives
+    assert slow_ed is not None and slow_ed.missing_reason == "shared_timeout_exceeded"

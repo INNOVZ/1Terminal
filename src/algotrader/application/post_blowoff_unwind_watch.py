@@ -52,6 +52,7 @@ from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatch
 MAX_MINUTE_WINDOWS_PER_CYCLE = 8
 MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE = 4
 ENROLLMENT_DERIVATIVES_TIMEOUT_SECONDS = 3.0
+ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS = 3.5
 MINUTE_REPAIR_GRACE = timedelta(hours=3)
 
 
@@ -453,6 +454,7 @@ class PostBlowoffUnwindWatchService:
         )
         non_priority_active = sum(1 for ep in active_after if not is_pbu_tier_a_blowoff(ep))
         deriv_fetches_used = 0
+        pending_deriv_slots: list[tuple[int, int, Instrument]] = []
         for is_priority, inst, ev, cand_bars in qualified_new:
             sym = inst.id.symbol
             if sym in active_symbols_after or inst.base_asset in active_bases_after:
@@ -512,17 +514,20 @@ class PostBlowoffUnwindWatchService:
                         ev.rel_ret_6h_vs_btc, cand_bars, btc_raw or (), now,
                     ),
                 )
+            u_idx = len(updated_episodes)
+            a_idx = len(active_after)
             if derivatives_port is not None:
                 if deriv_fetches_used < MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE:
                     deriv_fetches_used += 1
-                    deriv = await self._capture_enrollment_derivatives(derivatives_port, inst, now)
-                    enrollment_derivatives_captured += 1
+                    pending_deriv_slots.append((u_idx, a_idx, inst))
                 else:
-                    deriv = PbuEnrollmentDerivatives(
-                        captured_at=now,
-                        missing_reason="enrollment_derivatives_budget_exhausted",
+                    new_ep = replace(
+                        new_ep,
+                        enrollment_derivatives=PbuEnrollmentDerivatives(
+                            captured_at=now,
+                            missing_reason="enrollment_derivatives_budget_exhausted",
+                        ),
                     )
-                new_ep = replace(new_ep, enrollment_derivatives=deriv)
             updated_episodes.append(new_ep)
             active_after.append(new_ep)
             if not is_priority:
@@ -535,6 +540,43 @@ class PostBlowoffUnwindWatchService:
             enrolled_by_track[new_ep.track.value] += 1
             enrolled_by_tier[new_ep.conviction_tier] += 1
             enrolled_by_priority[cohort_label] += 1
+
+        # Fetch bounded enrollment derivatives concurrently under one shared wall-clock deadline
+        # so slow upstream responses never starve the 25s cycle deadline or SQLite save.
+        if derivatives_port is not None and pending_deriv_slots:
+            task_map: dict[asyncio.Task[PbuEnrollmentDerivatives], tuple[int, int]] = {
+                asyncio.create_task(
+                    self._capture_enrollment_derivatives(derivatives_port, slot_inst, now)
+                ): (u_idx, a_idx)
+                for u_idx, a_idx, slot_inst in pending_deriv_slots
+            }
+            done_tasks, pending_tasks = await asyncio.wait(
+                task_map.keys(),
+                timeout=ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS,
+            )
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            for task, (u_idx, a_idx) in task_map.items():
+                if task in done_tasks and not task.cancelled():
+                    exc = task.exception()
+                    deriv = (
+                        PbuEnrollmentDerivatives(
+                            captured_at=now,
+                            missing_reason=f"fetch_error:{type(exc).__name__}",
+                        )
+                        if exc is not None
+                        else task.result()
+                    )
+                else:
+                    deriv = PbuEnrollmentDerivatives(
+                        captured_at=now,
+                        missing_reason="shared_timeout_exceeded",
+                    )
+                updated_episodes[u_idx] = replace(updated_episodes[u_idx], enrollment_derivatives=deriv)
+                active_after[a_idx] = replace(active_after[a_idx], enrollment_derivatives=deriv)
+                enrollment_derivatives_captured += 1
 
         # Prioritize BTC-relative weak coins at the top of Watchlist views.
         def _rel_weak_key(item: dict[str, Any]) -> tuple[int, float, str]:

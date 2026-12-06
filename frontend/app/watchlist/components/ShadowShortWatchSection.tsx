@@ -56,6 +56,7 @@ interface PbuTierSummary {
   profit_factor?: number | null;
   be_075r?: PbuOverlaySummary;
   partial50_t1_be?: PbuOverlaySummary;
+  partial33_t1_075r_be?: PbuOverlaySummary;
 }
 
 interface PbuGraduationReadiness {
@@ -75,6 +76,8 @@ interface PbuGraduationReadiness {
   be_075r_profit_factor: number | null;
   partial50_t1_be_positive_rate_pct: number | null;
   partial50_t1_be_profit_factor: number | null;
+  partial33_t1_075r_be_positive_rate_pct?: number | null;
+  partial33_t1_075r_be_profit_factor?: number | null;
   ready_for_dedicated_radar_arm: boolean;
   status: string;
 }
@@ -405,7 +408,8 @@ export default function ShadowShortWatchSection() {
           <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
             {tierABlowoff?.profit_factor != null ? `Base PF ${tierABlowoff.profit_factor.toFixed(2)}` : "Base PF —"}
             {tierABlowoff?.be_075r?.profit_factor != null ? ` · BE ${tierABlowoff.be_075r.profit_factor.toFixed(2)}` : ""}
-            {tierABlowoff?.partial50_t1_be?.profit_factor != null ? ` · T1 ${tierABlowoff.partial50_t1_be.profit_factor.toFixed(2)}` : ""}
+            {tierABlowoff?.partial33_t1_075r_be?.profit_factor != null ? ` · 33% ${tierABlowoff.partial33_t1_075r_be.profit_factor.toFixed(2)}` : ""}
+            {tierABlowoff?.partial50_t1_be?.profit_factor != null ? ` · 50% ${tierABlowoff.partial50_t1_be.profit_factor.toFixed(2)}` : ""}
           </div>
         </div>
       </div>
@@ -658,6 +662,7 @@ export default function ShadowShortWatchSection() {
                     <th style={{ padding: "10px 10px" }}>Outcome</th>
                     <th style={{ padding: "10px 10px" }}>Realized R</th>
                     <th style={{ padding: "10px 10px" }}>BE Shadow R</th>
+                    <th style={{ padding: "10px 10px" }}>33% @0.75R</th>
                     <th style={{ padding: "10px 10px" }}>50% T1+BE R</th>
                     <th style={{ padding: "10px 10px" }}>MFE / MAE</th>
                     <th style={{ padding: "10px 14px", textAlign: "right" }}>Chart</th>
@@ -685,6 +690,22 @@ export default function ShadowShortWatchSection() {
                         </td>
                         <td style={{ padding: "10px 10px", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
                           {ep.be_simulated_r != null ? `${ep.be_simulated_r > 0 ? "+" : ""}${ep.be_simulated_r.toFixed(3)}R` : "—"}
+                        </td>
+                        <td
+                          style={{
+                            padding: "10px 10px",
+                            fontFamily: "var(--font-mono)",
+                            color:
+                              ep.partial_t1_075r_be_simulated_r == null
+                                ? "var(--text-muted)"
+                                : ep.partial_t1_075r_be_simulated_r > 0
+                                  ? "#34d399"
+                                  : "#f87171",
+                          }}
+                        >
+                          {ep.partial_t1_075r_be_simulated_r != null
+                            ? `${ep.partial_t1_075r_be_simulated_r > 0 ? "+" : ""}${ep.partial_t1_075r_be_simulated_r.toFixed(3)}R`
+                            : "—"}
                         </td>
                         <td
                           style={{

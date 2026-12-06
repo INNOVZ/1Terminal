@@ -36,6 +36,8 @@ export interface PbuShadowEpisode {
   volume_decay_ratio: number | null;
   rsi_1h: number | null;
   conviction_tier: "tier_a" | "tier_b" | string;
+  conviction_score_raw?: number | null;
+  conviction_score_max?: number;
   rel_ret_6h_vs_btc: number | null;
   below_ema80: boolean | null;
   prior_staging_cycles: number;
@@ -43,6 +45,8 @@ export interface PbuShadowEpisode {
   be_simulated_r: number | null;
   partial_t1_armed?: boolean;
   partial_t1_be_simulated_r?: number | null;
+  partial_t1_075r_armed?: boolean;
+  partial_t1_075r_be_simulated_r?: number | null;
   range_48h_pct?: number;
   drawdown_from_peak_pct: number;
   quote_volume_24h: number;

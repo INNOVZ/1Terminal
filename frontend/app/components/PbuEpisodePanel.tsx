@@ -468,6 +468,20 @@ export default function PbuEpisodePanel({
   } else if (episode.partial_t1_armed) {
     telemetryRows.push(["Shadow 50% T1 + BE", "T1 taken · rest at BE"]);
   }
+  if (episode.partial_t1_075r_be_simulated_r !== null && episode.partial_t1_075r_be_simulated_r !== undefined) {
+    telemetryRows.push([
+      "Shadow 33% @0.75R + BE",
+      `${episode.partial_t1_075r_be_simulated_r > 0 ? "+" : ""}${episode.partial_t1_075r_be_simulated_r.toFixed(2)}R`,
+    ]);
+  } else if (episode.partial_t1_075r_armed) {
+    telemetryRows.push(["Shadow 33% @0.75R + BE", "33% taken · rest at BE"]);
+  }
+  if (episode.conviction_score_raw !== null && episode.conviction_score_raw !== undefined) {
+    telemetryRows.push([
+      "Raw score (shadow)",
+      `${episode.conviction_score_raw}/${episode.conviction_score_max ?? 115}`,
+    ]);
+  }
   if (episode.enrollment_derivatives) {
     const d = episode.enrollment_derivatives;
     if (d.funding_rate !== null) {

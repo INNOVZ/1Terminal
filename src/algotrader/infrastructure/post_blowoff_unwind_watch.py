@@ -161,6 +161,7 @@ class PostBlowoffUnwindWatchStore:
             ),
             "macd_hist_1h": str(ep.macd_hist_1h) if ep.macd_hist_1h is not None else None,
             "conviction_tier": ep.conviction_tier,
+            "conviction_score_raw": ep.conviction_score_raw,
             "rel_ret_6h_vs_btc": (
                 str(ep.rel_ret_6h_vs_btc) if ep.rel_ret_6h_vs_btc is not None else None
             ),
@@ -173,6 +174,12 @@ class PostBlowoffUnwindWatchStore:
             "partial_t1_armed": ep.partial_t1_armed,
             "partial_t1_be_simulated_r": (
                 str(ep.partial_t1_be_simulated_r) if ep.partial_t1_be_simulated_r is not None else None
+            ),
+            "partial_t1_075r_armed": ep.partial_t1_075r_armed,
+            "partial_t1_075r_be_simulated_r": (
+                str(ep.partial_t1_075r_be_simulated_r)
+                if ep.partial_t1_075r_be_simulated_r is not None
+                else None
             ),
             "current_return_pct": str(ep.current_return_pct),
             "peak_mfe_pct": str(ep.peak_mfe_pct),
@@ -272,6 +279,9 @@ class PostBlowoffUnwindWatchStore:
                 Decimal(str(d["macd_hist_1h"])) if d.get("macd_hist_1h") is not None else None
             ),
             conviction_tier=str(d.get("conviction_tier", "tier_b")),
+            conviction_score_raw=(
+                int(d["conviction_score_raw"]) if d.get("conviction_score_raw") is not None else None
+            ),
             rel_ret_6h_vs_btc=(
                 Decimal(str(d["rel_ret_6h_vs_btc"]))
                 if d.get("rel_ret_6h_vs_btc") is not None
@@ -287,6 +297,12 @@ class PostBlowoffUnwindWatchStore:
             partial_t1_be_simulated_r=(
                 Decimal(str(d["partial_t1_be_simulated_r"]))
                 if d.get("partial_t1_be_simulated_r") is not None
+                else None
+            ),
+            partial_t1_075r_armed=bool(d.get("partial_t1_075r_armed", False)),
+            partial_t1_075r_be_simulated_r=(
+                Decimal(str(d["partial_t1_075r_be_simulated_r"]))
+                if d.get("partial_t1_075r_be_simulated_r") is not None
                 else None
             ),
             current_return_pct=Decimal(str(d.get("current_return_pct", "0"))),
