@@ -1044,6 +1044,8 @@ async def _do_crypto_screen_locked(
         result["coi_status"] = (
             "active" if run.counts.get("coi_regime_active") else "neutral_unconfigured"
         )
+        for opp_item in final_opps:
+            opp_item.setdefault("screening_policy_version", active_policy_ver)
         baseline_observed_at = datetime.now(UTC)
         _screener_cache = result
         _cache_timestamp = now
@@ -1054,12 +1056,83 @@ async def _do_crypto_screen_locked(
         _last_scan_error = None
         _consecutive_scan_failures = 0
 
+        # Persist latest live scan to disk atomically off the main event loop thread
+        try:
+            cache_file = Path("data/screener_latest.json")
+            await asyncio.to_thread(atomic_write_json, cache_file, result)
+            result["cache_persisted"] = True
+        except Exception:
+            result["cache_persisted"] = False
+
+        # Capture shadow PBU handoff frame and bounded supplemental derivatives immediately
+        # after baseline observation so the full 15s skew window is available before auto-watchlist I/O.
+        capture_started_at = getattr(run, "capture_started_at", None)
+        capture_completed_at = getattr(run, "capture_completed_at", None)
+        if (
+            getattr(settings, "pbu_handoff_capture_enabled", False) is True
+            and settings.post_blowoff_unwind_watch_enabled
+            and screener_mode is ScreenerMode.ALL and run.receipt.status == "saved"
+            and capture_started_at is not None and capture_completed_at is not None
+        ):
+            from algotrader.application.pbu_handoff_capture import (
+                capture_pbu_derivatives_frame,
+                record_pbu_handoff_frame,
+                summarize_derivatives_coverage,
+            )
+
+            pbu_archive = LocalScanArchive(settings.research_archive_dir)
+
+            def capture_shadow_frame() -> dict[str, Any]:
+                return record_pbu_handoff_frame(
+                    archive=pbu_archive,
+                    store=_get_pbu_watch_service(runtime).store,
+                    scan_id=run.receipt.scan_id,
+                    started_at=capture_started_at,
+                    decision_at=capture_completed_at,
+                    baseline_observed_at=baseline_observed_at,
+                    published=final_opps,
+                    blocked_radar_pairs=blocked_radar_pairs if watchlist_vetoes_known else None,
+                )
+
+            shadow_frame: dict[str, Any] | None = None
+            try:
+                shadow_frame = await asyncio.to_thread(capture_shadow_frame)
+            except Exception:
+                logging.getLogger(__name__).exception("PBU handoff archive capture failed")
+
+            if (
+                shadow_frame is not None
+                and getattr(settings, "pbu_handoff_derivatives_capture_enabled", True) is True
+                and futures is not None
+                and callable(getattr(futures, "derivatives_snapshot", None))
+            ):
+                quote_fn = getattr(futures, "symbol_quote", None)
+                try:
+                    async with asyncio.timeout(12.0):
+                        deriv_attempts = await capture_pbu_derivatives_frame(
+                            pbu_archive,
+                            shadow_frame,
+                            futures,
+                            quote_provider=quote_fn if callable(quote_fn) else None,
+                        )
+                    if deriv_attempts:
+                        cov = summarize_derivatives_coverage(deriv_attempts)
+                        logging.getLogger(__name__).info(
+                            "PBU M2 supplemental derivatives scan=%s reused=%s captured=%s stale=%s unavailable=%s verified_pct=%s",
+                            run.receipt.scan_id,
+                            cov["reused"],
+                            cov["captured"],
+                            cov["stale"],
+                            cov["unavailable"],
+                            cov["verified_coverage_pct"],
+                        )
+                except Exception:
+                    logging.getLogger(__name__).exception("PBU supplemental derivatives archive capture failed")
+
         # Automatically enroll verified 5/5 episodes into the 48h Auto-Watchlist & update outcomes
         # ALFA v3.7 (P0-4 + P1-2 + P2-1): Reuse Stage-0 quotes + Stage-1 1H/4H candles and log errors explicitly.
         try:
             auto_watch = _get_auto_watchlist_service(runtime)
-            for opp_item in final_opps:
-                opp_item.setdefault("screening_policy_version", active_policy_ver)
             await asyncio.to_thread(
                 auto_watch.sync_from_scan,
                 published_opportunities=final_opps,
@@ -1098,41 +1171,6 @@ async def _do_crypto_screen_locked(
                 )
         except Exception:
             logging.getLogger(__name__).exception("Auto-watchlist post-scan sync/refresh failed")
-
-        # Persist latest live scan to disk atomically off the main event loop thread
-        try:
-            cache_file = Path("data/screener_latest.json")
-            await asyncio.to_thread(atomic_write_json, cache_file, result)
-            result["cache_persisted"] = True
-        except Exception:
-            result["cache_persisted"] = False
-
-        capture_started_at = getattr(run, "capture_started_at", None)
-        capture_completed_at = getattr(run, "capture_completed_at", None)
-        if (
-            getattr(settings, "pbu_handoff_capture_enabled", False) is True
-            and settings.post_blowoff_unwind_watch_enabled
-            and screener_mode is ScreenerMode.ALL and run.receipt.status == "saved"
-            and capture_started_at is not None and capture_completed_at is not None
-        ):
-            from algotrader.application.pbu_handoff_capture import record_pbu_handoff_frame
-
-            def capture_shadow_frame() -> None:
-                record_pbu_handoff_frame(
-                    archive=LocalScanArchive(settings.research_archive_dir),
-                    store=_get_pbu_watch_service(runtime).store,
-                    scan_id=run.receipt.scan_id,
-                    started_at=capture_started_at,
-                    decision_at=capture_completed_at,
-                    baseline_observed_at=baseline_observed_at,
-                    published=final_opps,
-                    blocked_radar_pairs=blocked_radar_pairs if watchlist_vetoes_known else None,
-                )
-
-            try:
-                await asyncio.to_thread(capture_shadow_frame)
-            except Exception:
-                logging.getLogger(__name__).exception("PBU handoff archive capture failed")
 
         # Automatically prune old/excess raw scan archives:
         # Keep up to 49 hourly scans (inclusive 48h window: 0h..48h) / 8 GiB cap,

@@ -16,6 +16,7 @@ import json
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +29,7 @@ from algotrader.application.pbu_handoff_capture import (
 from algotrader.application.pbu_short_handoff import (
     MAX_CHECKS_PER_FRAME,
     MAX_SIGNAL_AGE,
+    MIN_NET_RR,
     POLICY,
     PbuHandoffSignal,
     RadarFrame,
@@ -131,6 +133,7 @@ async def replay(
     radar_frames: dict[str, dict[str, Any]],
     *,
     entry_basis: Literal["breakdown", "rejection"] = "breakdown",
+    min_net_rr: Decimal = MIN_NET_RR,
 ) -> dict[str, Any]:
     captures: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
@@ -140,6 +143,7 @@ async def replay(
     decided = set()
     input_gaps: Counter[str] = Counter()
     deriv_coverage: Counter[str] = Counter()
+    decision_coverage: Counter[str] = Counter()
     capacity_deferred_checks = 0
     archived_scans = []
     # Scan IDs are random. Use the time metadata from the loaded records to order the event stream.
@@ -215,6 +219,10 @@ async def replay(
                     "reasons": [known_issue], "episode_id": signal.episode_id,
                     "symbol": signal.symbol, "decision_at": completed.isoformat(),
                 }
+                if decision["status"] == "unavailable":
+                    decision_coverage["unavailable_total"] += 1
+                else:
+                    decision_coverage["decision_ready_count"] += 1
             else:
                 inputs, missing = archived_inputs(record, signal)
                 decision_at = completed
@@ -230,10 +238,13 @@ async def replay(
                             record, signal, supplemental_derivatives=snapshot, supplemental_quote=quote,
                         )
                         patched = True
+                deriv_present_fresh = False
                 if patched:
                     deriv_coverage["captured"] += 1
+                    deriv_present_fresh = True
                 elif inputs is not None and inputs.derivatives.is_fresh_at(decision_at):
                     deriv_coverage["reused"] += 1
+                    deriv_present_fresh = True
                 elif inputs is not None:
                     deriv_coverage["stale"] += 1
                 else:
@@ -242,11 +253,22 @@ async def replay(
                 decision = await evaluate_pbu_short_handoff(
                     signal, decision_at=decision_at, inputs=inputs, settings=settings,
                     feature_contract=record.request.get("feature_contract", "legacy"), radar=context,
+                    min_net_rr=min_net_rr,
                 )
                 if patched:
                     decision["derivatives_source"] = "research_supplement"
                 if missing:
                     decision["archived_input_gaps"] = list(missing)
+                if decision["status"] == "unavailable":
+                    decision_coverage["unavailable_total"] += 1
+                    if deriv_present_fresh:
+                        decision_coverage["unavailable_after_derivatives_present"] += 1
+                else:
+                    decision_coverage["decision_ready_count"] += 1
+                    if patched:
+                        decision_coverage["decision_ready_from_captured"] += 1
+                    elif deriv_present_fresh:
+                        decision_coverage["decision_ready_from_reused"] += 1
             decision["scan_id"] = scan_id
             decision["recorded_scan_policy"] = record.identity.get("policy")
             decision["in_baseline_engine_scan"] = any(
@@ -309,6 +331,9 @@ async def replay(
     deferred_n = int(capacity_deferred_checks)
     verified_n = reused_n + captured_n
     total_deriv_checks = reused_n + captured_n + stale_n + unavailable_n + deferred_n
+    decision_ready_n = int(decision_coverage["decision_ready_count"])
+    decision_unavail_n = int(decision_coverage["unavailable_total"])
+    total_decision_checks = decision_ready_n + decision_unavail_n + deferred_n
     return {
         "schema": POLICY,
         "performance_claims_permitted": False,
@@ -316,6 +341,7 @@ async def replay(
         "engine_identity": {key: value for key, value in screening_identity().items() if key != "source_files"},
         "archive_scan_statuses": dict(Counter(status for _, _, status, _ in archived_scans)),
         "entry_basis": entry_basis,
+        "min_net_rr": str(min_net_rr),
         "unique_confirmed_pbu_signals": len(signals),
         "capacity_per_frame": MAX_CHECKS_PER_FRAME,
         "max_signal_age_minutes": MAX_SIGNAL_AGE.total_seconds() / 60,
@@ -330,6 +356,18 @@ async def replay(
             "total_checks": total_deriv_checks,
             "verified_coverage_pct": (
                 round(verified_n / total_deriv_checks * 100.0, 1) if total_deriv_checks > 0 else None
+            ),
+        },
+        "decision_ready_coverage": {
+            "decision_ready_count": decision_ready_n,
+            "decision_ready_from_reused": int(decision_coverage["decision_ready_from_reused"]),
+            "decision_ready_from_captured": int(decision_coverage["decision_ready_from_captured"]),
+            "unavailable_after_derivatives_present": int(decision_coverage["unavailable_after_derivatives_present"]),
+            "unavailable_total": decision_unavail_n,
+            "deferred": deferred_n,
+            "total_checks": total_decision_checks,
+            "decision_ready_pct": (
+                round(decision_ready_n / total_decision_checks * 100.0, 1) if total_decision_checks > 0 else None
             ),
         },
         "handoff_statuses": dict(Counter(row["status"] for row in rows)),
@@ -350,7 +388,13 @@ async def replay(
 
 async def offline_replay(args: argparse.Namespace, bundle: dict[str, Any], radar_frames: dict[str, Any]) -> dict[str, Any]:
     with offline():
-        return await replay(bundle, LocalScanArchive(args.archive), radar_frames, entry_basis=args.entry_basis)
+        return await replay(
+            bundle,
+            LocalScanArchive(args.archive),
+            radar_frames,
+            entry_basis=args.entry_basis,
+            min_net_rr=Decimal(args.min_net_rr),
+        )
 
 
 def main() -> None:
@@ -359,6 +403,7 @@ def main() -> None:
     parser.add_argument("--archive", type=Path, required=True, help="LocalScanArchive root")
     parser.add_argument("--radar-context", type=Path, help="Optional matched Radar and watchlist-veto baselines")
     parser.add_argument("--entry-basis", choices=("breakdown", "rejection"), default="breakdown")
+    parser.add_argument("--min-net-rr", default=str(MIN_NET_RR), help="Minimum remaining net R:R floor (default 1.50)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     bundle = read_json(args.episodes) if args.episodes else {}

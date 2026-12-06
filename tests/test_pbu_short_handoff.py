@@ -413,6 +413,11 @@ async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break(t
         "reused": 0, "captured": 0, "stale": 0, "unavailable": 1, "deferred": 0,
         "verified_count": 0, "total_checks": 1, "verified_coverage_pct": 0.0,
     }
+    assert before["decision_ready_coverage"] == {
+        "decision_ready_count": 0, "decision_ready_from_reused": 0, "decision_ready_from_captured": 0,
+        "unavailable_after_derivatives_present": 0, "unavailable_total": 1, "deferred": 0,
+        "total_checks": 1, "decision_ready_pct": 0.0,
+    }
 
     provider = AsyncMock()
     provider.derivatives_snapshot.return_value = replace(
@@ -438,6 +443,11 @@ async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break(t
     assert after["derivatives_coverage"] == {
         "reused": 0, "captured": 1, "stale": 0, "unavailable": 0, "deferred": 0,
         "verified_count": 1, "total_checks": 1, "verified_coverage_pct": 100.0,
+    }
+    assert after["decision_ready_coverage"] == {
+        "decision_ready_count": 1, "decision_ready_from_reused": 0, "decision_ready_from_captured": 1,
+        "unavailable_after_derivatives_present": 0, "unavailable_total": 0, "deferred": 0,
+        "total_checks": 1, "decision_ready_pct": 100.0,
     }
     assert archive.read_scan(scan_id) == record
     assert archive.read_pbu_handoff_frame(scan_id) == frame
@@ -479,4 +489,33 @@ async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break(t
     assert reuse_replay["derivatives_coverage"] == {
         "reused": 1, "captured": 0, "stale": 0, "unavailable": 0, "deferred": 0,
         "verified_count": 1, "total_checks": 1, "verified_coverage_pct": 100.0,
+    }
+    assert reuse_replay["decision_ready_coverage"] == {
+        "decision_ready_count": 1, "decision_ready_from_reused": 1, "decision_ready_from_captured": 0,
+        "unavailable_after_derivatives_present": 0, "unavailable_total": 0, "deferred": 0,
+        "total_checks": 1, "decision_ready_pct": 100.0,
+    }
+
+    # Verify decision_ready_coverage separates fresh derivatives from post-validation unavailability
+    # (e.g., derivatives fresh at decision_at, but quote is >60s stale).
+    unready_archive = LocalScanArchive(tmp_path / "fresh-deriv-stale-quote")
+    expired_quote_at = NOW - timedelta(seconds=120)
+    expired_quote = replace(
+        inputs.quote, exchange_observed_at=expired_quote_at, received_at=expired_quote_at,
+        book_observed_at=expired_quote_at, ticker_observed_at=expired_quote_at,
+    )
+    unready_calls = (
+        replace(record.inputs[0], result=(expired_quote,)),
+        *record.inputs[1:],
+        RecordedCall("derivatives_snapshot", len(record.inputs), {"instrument": inst}, inputs.derivatives),
+    )
+    unready_archive.write_scan(replace(record, inputs=unready_calls))
+    unready_archive.write_pbu_handoff_frame(scan_id, frame)
+    unready_replay = await replay({}, unready_archive, {}, entry_basis="rejection")
+    assert unready_replay["derivatives_coverage"]["reused"] == 1
+    assert unready_replay["derivatives_coverage"]["verified_coverage_pct"] == 100.0
+    assert unready_replay["decision_ready_coverage"] == {
+        "decision_ready_count": 0, "decision_ready_from_reused": 0, "decision_ready_from_captured": 0,
+        "unavailable_after_derivatives_present": 1, "unavailable_total": 1, "deferred": 0,
+        "total_checks": 1, "decision_ready_pct": 0.0,
     }

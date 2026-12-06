@@ -171,7 +171,10 @@ def _decision_history(
 
 
 def _short_payoff(
-    setup: CryptoOpportunity, quote: Quote,
+    setup: CryptoOpportunity,
+    quote: Quote,
+    *,
+    min_net_rr: Decimal = MIN_NET_RR,
 ) -> tuple[Decimal | None, str | None]:
     entry, stop, targets = setup.suggested_entry, setup.suggested_stop, setup.suggested_targets
     target_index = setup.risk_reward_target_index - 1
@@ -182,7 +185,7 @@ def _short_payoff(
         return None, "entry_outside_reference_zone"
     friction = bid * ROUND_TRIP_FRICTION
     net_rr = (bid - targets[target_index] - friction) / (stop - bid + friction)
-    return net_rr, None if net_rr >= MIN_NET_RR else "remaining_net_rr_below_floor"
+    return net_rr, None if net_rr >= min_net_rr else "remaining_net_rr_below_floor"
 
 
 async def evaluate_pbu_short_handoff(
@@ -193,6 +196,7 @@ async def evaluate_pbu_short_handoff(
     settings: Settings,
     feature_contract: str,
     radar: RadarFrame | None = None,
+    min_net_rr: Decimal = MIN_NET_RR,
 ) -> dict[str, Any]:
     """Recheck one frozen signal. Return an audit result, with no publication or store writes."""
     if decision_at.utcoffset() is None:
@@ -324,7 +328,7 @@ async def evaluate_pbu_short_handoff(
     rejection = publication_rejection_reasons(setup, coi_score=inputs.coi_score, quote=quote, reference_at=now)
     if rejection:
         return result("withheld", *rejection, **details)
-    net_rr, reason = _short_payoff(setup, quote)
+    net_rr, reason = _short_payoff(setup, quote, min_net_rr=min_net_rr)
     if net_rr is not None:
         details["remaining_net_rr"] = str(net_rr)
     if reason:
