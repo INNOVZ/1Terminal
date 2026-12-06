@@ -25,8 +25,10 @@ from algotrader.domain.pbu_outcome_minutes import (
     minute_floor,
 )
 from algotrader.domain.pbu_rebound import capture_rebound_evidence
-from algotrader.domain.ports import MarketDataPort
+from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
+    PbuEnrollmentDerivatives,
+    PbuEvaluation,
     PbuFunnelStage,
     PbuWatchEpisode,
     PbuWatchPolicy,
@@ -39,6 +41,8 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
     is_actionable_pbu_watchlist_stage,
+    is_pbu_priority_evaluation,
+    is_pbu_tier_a_blowoff,
     select_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
@@ -46,6 +50,8 @@ from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwin
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
 
 MAX_MINUTE_WINDOWS_PER_CYCLE = 8
+MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE = 4
+ENROLLMENT_DERIVATIVES_TIMEOUT_SECONDS = 3.0
 MINUTE_REPAIR_GRACE = timedelta(hours=3)
 
 
@@ -136,11 +142,56 @@ class PostBlowoffUnwindWatchService:
             "minute_windows_failed": sum(not bars for _, _, bars in completed),
         }
 
+    async def _capture_enrollment_derivatives(
+        self,
+        derivatives_port: DerivativesDataPort,
+        instrument: Instrument,
+        now: datetime,
+    ) -> PbuEnrollmentDerivatives:
+        try:
+            snap = await asyncio.wait_for(
+                derivatives_port.derivatives_snapshot(instrument),
+                timeout=ENROLLMENT_DERIVATIVES_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            return PbuEnrollmentDerivatives(
+                captured_at=now,
+                missing_reason=f"fetch_error:{type(exc).__name__}",
+            )
+        missing_parts: list[str] = []
+        if snap.degraded_telemetry:
+            missing_parts.append("degraded_telemetry")
+        if snap.funding_rate is None:
+            missing_parts.append("funding_rate_missing")
+        if snap.open_interest_change_4h is None:
+            missing_parts.append("oi_change_4h_missing")
+        if snap.taker_buy_sell_ratio is None:
+            missing_parts.append("taker_ratio_1h_missing")
+        return PbuEnrollmentDerivatives(
+            captured_at=now,
+            snapshot_observed_at=snap.observed_at,
+            funding_rate=snap.funding_rate,
+            basis_rate=snap.basis_rate,
+            open_interest_change_1h=snap.open_interest_change_1h,
+            open_interest_change_4h=snap.open_interest_change_4h,
+            open_interest_change_24h=snap.open_interest_change_24h,
+            taker_buy_sell_ratio_1h=snap.taker_buy_sell_ratio,
+            taker_buy_sell_ratio_4h=snap.taker_buy_sell_ratio_4h,
+            component_observed_at=(
+                dict(snap.component_observed_at)
+                if snap.component_observed_at is not None
+                else None
+            ),
+            degraded_telemetry=bool(snap.degraded_telemetry),
+            missing_reason=",".join(missing_parts) if missing_parts else None,
+        )
+
     async def run_cycle(
         self,
         market: MarketDataPort,
         *,
         evaluated_at: datetime | None = None,
+        derivatives_port: DerivativesDataPort | None = None,
     ) -> dict[str, Any]:
         timestamp = evaluated_at or datetime.now(UTC)
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
@@ -149,7 +200,11 @@ class PostBlowoffUnwindWatchService:
         cancel_event = threading.Event()
         try:
             return await self._run_cycle(
-                market, now=now, replay=evaluated_at is not None, cancel_event=cancel_event,
+                market,
+                now=now,
+                replay=evaluated_at is not None,
+                cancel_event=cancel_event,
+                derivatives_port=derivatives_port,
             )
         except asyncio.CancelledError:
             cancel_event.set()
@@ -178,6 +233,7 @@ class PostBlowoffUnwindWatchService:
         now: datetime,
         replay: bool,
         cancel_event: threading.Event,
+        derivatives_port: DerivativesDataPort | None = None,
     ) -> dict[str, Any]:
         instruments = list(await market.instruments())
         quotes_list = list(await market.quotes(instruments))
@@ -340,11 +396,15 @@ class PostBlowoffUnwindWatchService:
         rejection_counts: Counter[str] = Counter()
         enrolled_by_track: Counter[str] = Counter()
         enrolled_by_tier: Counter[str] = Counter()
+        enrolled_by_priority: Counter[str] = Counter()
         enrolled_symbols: list[str] = []
         early_watch_candidates: list[dict[str, Any]] = []
         staging_candidates: list[dict[str, Any]] = []
+        capacity_blocked_candidates: list[dict[str, Any]] = []
+        qualified_new: list[tuple[bool, Instrument, PbuEvaluation, Sequence[Candle]]] = []
         enrolled_this_cycle = 0
         evaluated_new = 0
+        enrollment_derivatives_captured = 0
 
         # 2. Evaluate Stage-0 selected symbols across the Watchlist -> Confirmed Short funnel.
         for inst in selected:
@@ -383,9 +443,58 @@ class PostBlowoffUnwindWatchService:
                             ev.stage_summary_dict(base_asset=inst.base_asset, last_price=quote.last)
                         )
                 continue
+            qualified_new.append((is_pbu_priority_evaluation(ev), inst, ev, bars))
 
+        # Admit verified TIER A Blow-Off candidates ahead of non-priority candidates while applying
+        # the 8/20 non-priority cap strictly to new admissions (never evicting active audit rows).
+        qualified_new.sort(key=lambda item: 0 if item[0] else 1)
+        non_priority_cap = min(
+            self.policy.non_priority_max_active_watches, self.policy.max_active_watches
+        )
+        non_priority_active = sum(1 for ep in active_after if not is_pbu_tier_a_blowoff(ep))
+        deriv_fetches_used = 0
+        for is_priority, inst, ev, cand_bars in qualified_new:
+            sym = inst.id.symbol
+            if sym in active_symbols_after or inst.base_asset in active_bases_after:
+                continue
+            cohort_label = "tier_a_blowoff" if is_priority else "non_priority"
             if len(active_after) >= self.policy.max_active_watches:
                 rejection_counts["capacity_full"] += 1
+                capacity_blocked_candidates.append({
+                    "symbol": sym,
+                    "priority_cohort": cohort_label,
+                    "conviction_tier": ev.conviction_tier,
+                    "pre_peak_pump_pct": (
+                        round(float(ev.pre_peak_pump_pct), 2)
+                        if ev.pre_peak_pump_pct is not None
+                        else None
+                    ),
+                    "rel_ret_6h_vs_btc": (
+                        round(float(ev.rel_ret_6h_vs_btc), 2)
+                        if ev.rel_ret_6h_vs_btc is not None
+                        else None
+                    ),
+                    "reason": "capacity_full",
+                })
+                continue
+            if not is_priority and non_priority_active >= non_priority_cap:
+                rejection_counts["capacity_reserved_non_priority"] += 1
+                capacity_blocked_candidates.append({
+                    "symbol": sym,
+                    "priority_cohort": cohort_label,
+                    "conviction_tier": ev.conviction_tier,
+                    "pre_peak_pump_pct": (
+                        round(float(ev.pre_peak_pump_pct), 2)
+                        if ev.pre_peak_pump_pct is not None
+                        else None
+                    ),
+                    "rel_ret_6h_vs_btc": (
+                        round(float(ev.rel_ret_6h_vs_btc), 2)
+                        if ev.rel_ret_6h_vs_btc is not None
+                        else None
+                    ),
+                    "reason": "capacity_reserved_non_priority",
+                })
                 continue
             prior_cycles = int(prior_staging.get(sym, {}).get("cycles_staged", 0))
             new_ep = create_pbu_episode(
@@ -400,11 +509,24 @@ class PostBlowoffUnwindWatchService:
             if rebound_capture:
                 new_ep = replace(
                     new_ep, rebound_evidence=capture_rebound_evidence(
-                        ev.rel_ret_6h_vs_btc, bars, btc_raw or (), now,
+                        ev.rel_ret_6h_vs_btc, cand_bars, btc_raw or (), now,
                     ),
                 )
+            if derivatives_port is not None:
+                if deriv_fetches_used < MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE:
+                    deriv_fetches_used += 1
+                    deriv = await self._capture_enrollment_derivatives(derivatives_port, inst, now)
+                    enrollment_derivatives_captured += 1
+                else:
+                    deriv = PbuEnrollmentDerivatives(
+                        captured_at=now,
+                        missing_reason="enrollment_derivatives_budget_exhausted",
+                    )
+                new_ep = replace(new_ep, enrollment_derivatives=deriv)
             updated_episodes.append(new_ep)
             active_after.append(new_ep)
+            if not is_priority:
+                non_priority_active += 1
             active_symbols_after.add(sym)
             active_bases_after.add(inst.base_asset)
             latest_enrolled[sym] = now
@@ -412,6 +534,7 @@ class PostBlowoffUnwindWatchService:
             enrolled_symbols.append(sym)
             enrolled_by_track[new_ep.track.value] += 1
             enrolled_by_tier[new_ep.conviction_tier] += 1
+            enrolled_by_priority[cohort_label] += 1
 
         # Prioritize BTC-relative weak coins at the top of Watchlist views.
         def _rel_weak_key(item: dict[str, Any]) -> tuple[int, float, str]:
@@ -452,8 +575,15 @@ class PostBlowoffUnwindWatchService:
             "enrolled_count": enrolled_this_cycle,
             "enrolled_by_track": dict(sorted(enrolled_by_track.items())),
             "enrolled_by_tier": dict(sorted(enrolled_by_tier.items())),
+            "enrolled_by_priority": dict(sorted(enrolled_by_priority.items())),
             "resolved_count": resolved_this_cycle,
             "active_count": len(active_after),
+            "active_priority_count": sum(1 for ep in active_after if is_pbu_tier_a_blowoff(ep)),
+            "active_non_priority_count": non_priority_active,
+            "non_priority_cap": non_priority_cap,
+            "capacity_blocked_count": len(capacity_blocked_candidates),
+            "capacity_blocked_candidates": capacity_blocked_candidates[:20],
+            "enrollment_derivatives_captured": enrollment_derivatives_captured,
             "early_watch_count": len(early_watch_candidates),
             "staging_count": len(staging_candidates),
             "early_watch_candidates": early_watch_candidates[:20],

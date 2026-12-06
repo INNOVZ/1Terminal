@@ -76,6 +76,21 @@ export interface PbuShadowEpisode {
     observed_at: string;
     close_price: string;
   } | null;
+  enrollment_derivatives?: {
+    schema: string;
+    captured_at: string | null;
+    snapshot_observed_at: string | null;
+    funding_rate: number | null;
+    basis_rate: number | null;
+    open_interest_change_1h: number | null;
+    open_interest_change_4h: number | null;
+    open_interest_change_24h: number | null;
+    taker_buy_sell_ratio_1h: number | null;
+    taker_buy_sell_ratio_4h: number | null;
+    ratio_metric_name: string;
+    degraded_telemetry: boolean;
+    missing_reason: string | null;
+  } | null;
 }
 
 export interface PbuEpisodeView {

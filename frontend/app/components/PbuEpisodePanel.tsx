@@ -468,6 +468,21 @@ export default function PbuEpisodePanel({
   } else if (episode.partial_t1_armed) {
     telemetryRows.push(["Shadow 50% T1 + BE", "T1 taken · rest at BE"]);
   }
+  if (episode.enrollment_derivatives) {
+    const d = episode.enrollment_derivatives;
+    if (d.funding_rate !== null) {
+      telemetryRows.push(["Enroll funding", `${(d.funding_rate * 100).toFixed(4)}%`]);
+    }
+    if (d.open_interest_change_4h !== null) {
+      telemetryRows.push(["Enroll 4h OI Δ", `${d.open_interest_change_4h > 0 ? "+" : ""}${(d.open_interest_change_4h * 100).toFixed(2)}%`]);
+    }
+    if (d.taker_buy_sell_ratio_1h !== null) {
+      telemetryRows.push(["Enroll 1h Taker B/S", `${d.taker_buy_sell_ratio_1h.toFixed(2)}×`]);
+    }
+    if (d.missing_reason) {
+      telemetryRows.push(["Enroll deriv note", d.missing_reason.replaceAll("_", " ")]);
+    }
+  }
   if (resolved) {
     telemetryRows.push(["Modeled result", episode.realized_r === null ? "Unavailable" : `${episode.realized_r.toFixed(2)}R`]);
     if (episode.resolved_price_as_of) telemetryRows.push(["Exit observed", utc(episode.resolved_price_as_of)]);

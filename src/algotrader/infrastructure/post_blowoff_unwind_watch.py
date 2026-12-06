@@ -19,6 +19,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     POLICY_VERSION,
     PbuBreakdownObservation,
     PbuBreakdownTrigger,
+    PbuEnrollmentDerivatives,
     PbuTrack,
     PbuWatchEpisode,
     PbuWatchState,
@@ -195,6 +196,11 @@ class PostBlowoffUnwindWatchStore:
             "htf_pump_14d_pct": str(ep.htf_pump_14d_pct) if ep.htf_pump_14d_pct is not None else None,
             "htf_dd_14d_pct": str(ep.htf_dd_14d_pct) if ep.htf_dd_14d_pct is not None else None,
             "htf_pos_14d": str(ep.htf_pos_14d) if ep.htf_pos_14d is not None else None,
+            "enrollment_derivatives": (
+                ep.enrollment_derivatives.as_dict()
+                if ep.enrollment_derivatives is not None
+                else None
+            ),
         }
         if ep.rebound_evidence is not None:
             evidence = ep.rebound_evidence
@@ -332,6 +338,11 @@ class PostBlowoffUnwindWatchStore:
             ),
             htf_pos_14d=(
                 Decimal(str(d["htf_pos_14d"])) if d.get("htf_pos_14d") is not None else None
+            ),
+            enrollment_derivatives=(
+                PbuEnrollmentDerivatives.from_dict(d["enrollment_derivatives"])
+                if isinstance(d.get("enrollment_derivatives"), dict)
+                else None
             ),
         )
 

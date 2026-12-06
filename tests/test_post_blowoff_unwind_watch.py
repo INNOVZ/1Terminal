@@ -1490,7 +1490,10 @@ async def test_pbu_performance_519_symbol_universe_bounded_latency(tmp_path: Pat
     assert cyc["universe_instruments"] == 519
     assert cyc["stage0_selected"] == 40  # strictly bounded by max_candidates_per_cycle
     assert market.candle_calls == 40  # never fetches candles for all 519 symbols
-    assert cyc["enrolled_count"] == 10
+    # Without BTCUSDT RS6 verification, all 10 are non-priority -> 8 admitted, 2 blocked by slot reservation.
+    assert cyc["enrolled_count"] == 8
+    assert cyc["rejection_counts"].get("capacity_reserved_non_priority") == 2
+    assert cyc["capacity_blocked_count"] == 2
     assert elapsed_ms < 500.0, f"519-symbol bounded PBU cycle took {elapsed_ms:.1f}ms (budget < 500ms)"
 
 
@@ -2111,8 +2114,17 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
 
     orig_run_cycle = service.run_cycle
 
-    async def _timed_run_cycle(market: Any, *, evaluated_at: datetime | None = None) -> dict[str, Any]:
-        return await orig_run_cycle(market, evaluated_at=evaluated_at or m_holder["now"])
+    async def _timed_run_cycle(
+        market: Any,
+        *,
+        evaluated_at: datetime | None = None,
+        derivatives_port: Any = None,
+    ) -> dict[str, Any]:
+        return await orig_run_cycle(
+            market,
+            evaluated_at=evaluated_at or m_holder["now"],
+            derivatives_port=derivatives_port if hasattr(derivatives_port, "derivatives_snapshot") else None,
+        )
 
     monkeypatch.setattr(service, "run_cycle", _timed_run_cycle)
     monkeypatch.setattr(portal, "get_portal_runtime", _fake_runtime)
@@ -2859,11 +2871,12 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
             realized_r=D(realized_r),
         )
 
-    # Cohort membership checks
+    # Cohort membership checks (including verified RS6 requirement — missing RS6 must fail!)
     assert is_pbu_tier_a_blowoff(_ep(0, tier="tier_a", pump="25.0", rel6h="-1.0")) is True
     assert is_pbu_tier_a_blowoff(_ep(1, tier="tier_b", pump="45.0", rel6h="-1.0")) is False
     assert is_pbu_tier_a_blowoff(_ep(2, tier="tier_a", pump="15.0", rel6h="-1.0")) is False
     assert is_pbu_tier_a_blowoff(_ep(3, tier="tier_a", pump="45.0", rel6h="3.5")) is False
+    assert is_pbu_tier_a_blowoff(_ep(4, tier="tier_a", pump="45.0", rel6h=None)) is False
 
     # Small sample (n=3 tier_a_blowoff + 1 other) -> collecting_sample, overlays computed accurately
     small = [
@@ -2875,6 +2888,7 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     s_small = summarize_pbu_episodes(small)
     q = s_small["by_quality"]["tier_a_blowoff"]
     assert q["measured_count"] == 3
+    assert q["paired_exits"]["paired_measured_count"] == 3
     assert q["be_075r"]["breakeven_resolved"] == 1
     assert q["be_075r"]["profit_factor"] == round(1.980 / 1.020, 3)
     assert q["partial50_t1_be"]["positive_resolved"] == 2
@@ -2882,9 +2896,39 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     assert q["partial50_t1_be"]["profit_factor"] == round((0.490 + 1.480) / 1.020, 3)
     assert s_small["graduation_readiness"]["status"] == "collecting_sample"
     assert s_small["graduation_readiness"]["remaining_for_sample"] == 27
+    assert s_small["graduation_readiness"]["paired_measured_count"] == 3
+    assert s_small["graduation_readiness"]["remaining_for_paired_sample"] == 27
+    assert s_small["graduation_readiness"]["baseline_eligible"] is False
+    assert s_small["graduation_readiness"]["exit_comparison_ready"] is False
     assert s_small["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
 
-    # Sufficient sample (n=30 tier_a_blowoff: 22 wins @ +1.5R, 8 stops @ -1.0R -> 73.3% WR, PF 4.125)
+    # Audit regression 1: 30 valid baseline episodes with ZERO partial_t1 outcomes cannot flip ready!
+    unpaired_30 = [
+        replace(_ep(i, realized_r="1.500", be_r="1.500", t1_r="1.250"), partial_t1_be_simulated_r=None)
+        for i in range(22)
+    ] + [
+        replace(
+            _ep(100 + i, realized_r="-1.000", be_r="-1.000", t1_r="-1.000", state=PbuWatchState.STOP_BREACHED),
+            partial_t1_be_simulated_r=None,
+        )
+        for i in range(8)
+    ]
+    s_unpaired = summarize_pbu_episodes(unpaired_30)
+    assert s_unpaired["graduation_readiness"]["baseline_eligible"] is True
+    assert s_unpaired["graduation_readiness"]["exit_comparison_ready"] is False
+    assert s_unpaired["graduation_readiness"]["paired_measured_count"] == 0
+    assert s_unpaired["graduation_readiness"]["remaining_for_paired_sample"] == 30
+    assert s_unpaired["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
+    assert s_unpaired["graduation_readiness"]["status"] == "collecting_paired_exit_sample"
+
+    # Audit regression 2: undefined PF (0 losses -> pf is None) cannot flip baseline_eligible!
+    no_loss_30 = [_ep(i, realized_r="1.500", be_r="1.500", t1_r="1.250") for i in range(30)]
+    s_no_loss = summarize_pbu_episodes(no_loss_30)
+    assert s_no_loss["graduation_readiness"]["baseline_profit_factor"] is None
+    assert s_no_loss["graduation_readiness"]["baseline_eligible"] is False
+    assert s_no_loss["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
+
+    # Sufficient paired sample (n=30 identical episode IDs: 22 wins @ +1.5R, 8 stops @ -1.0R -> 73.3% WR, PF 4.125)
     ready_eps = [
         _ep(i, realized_r="1.500", be_r="1.500", t1_r="1.250") for i in range(22)
     ] + [
@@ -2893,6 +2937,168 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     ]
     s_ready = summarize_pbu_episodes(ready_eps)
     assert s_ready["graduation_readiness"]["measured_count"] == 30
+    assert s_ready["graduation_readiness"]["paired_measured_count"] == 30
     assert s_ready["graduation_readiness"]["remaining_for_sample"] == 0
+    assert s_ready["graduation_readiness"]["remaining_for_paired_sample"] == 0
+    assert s_ready["graduation_readiness"]["baseline_eligible"] is True
+    assert s_ready["graduation_readiness"]["exit_comparison_ready"] is True
     assert s_ready["graduation_readiness"]["ready_for_dedicated_radar_arm"] is True
     assert s_ready["graduation_readiness"]["status"] == "ready_for_flag_review"
+
+
+@pytest.mark.asyncio
+async def test_pbu_slot_reservation_and_enrollment_derivatives_telemetry(tmp_path: Path) -> None:
+    """Verify 8/20 non-priority admission cap (no eviction of existing active) & bounded enrollment derivatives."""
+    from dataclasses import replace as dc_replace
+
+    from algotrader.domain.models import DerivativesSnapshot
+    from algotrader.domain.post_blowoff_unwind_watch import PbuWatchEpisode
+
+    db = tmp_path / "slot_deriv.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    policy = PbuWatchPolicy(max_active_watches=20, non_priority_max_active_watches=8)
+    svc = PostBlowoffUnwindWatchService(
+        store,
+        Settings(_env_file=None, state_db_path=db, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+        policy=policy,
+    )
+
+    # Pre-seed 10 existing active TIER B episodes (above the 8 cap -> must NOT be evicted!)
+    seeded = [
+        PbuWatchEpisode(
+            episode_id=f"seed-tb-{i}",
+            symbol=f"OLD{i}USDT",
+            base_asset=f"OLD{i}",
+            state=PbuWatchState.WATCHING,
+            enrolled_at=T0 - timedelta(hours=2),
+            expires_at=T0 + timedelta(hours=22),
+            updated_at=T0 - timedelta(hours=1),
+            entry_price=D("1.0000"),
+            stop_price=D("1.1000"),
+            target_price=D("0.8000"),
+            atr_1h=D("0.03"),
+            risk_fraction=D("0.10"),
+            range_48h_pct=D("40.0"),
+            drawdown_from_peak_pct=D("-20.0"),
+            pos_in_range_48h=D("0.25"),
+            quote_volume_24h=D("50000000"),
+            latest_price=D("1.0000"),
+            track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+            conviction_tier="tier_b",
+            pre_peak_pump_pct=D("12.0"),
+            rel_ret_6h_vs_btc=D("1.0"),
+        )
+        for i in range(10)
+    ]
+    store.save_cycle({"cycle_id": "seed", "evaluated_at": (T0 - timedelta(hours=1)).isoformat()}, seeded)
+
+    flat_active_bars = _custom_series_candles(
+        T0, [(1.0, 1.02, 0.98, 1.0) for _ in range(90)]
+    )
+    btc_bars = _custom_series_candles(
+        T0,
+        [
+            (
+                60000.0 + max(0, i - 82) * 1000.0,
+                60200.0 + max(0, i - 82) * 1000.0,
+                59900.0 + max(0, i - 82) * 1000.0,
+                60000.0 + max(0, i - 82) * 1000.0,
+            )
+            for i in range(90)
+        ],
+    )
+    # New Priority TIER A Blow-Off candidate (high pump >=20%, volume decay <= 0.70, < EMA80, RS6 < +3pp)
+    raw_ta = _blowoff_unwind_candles(T0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=90)
+    ta_bars = [
+        dc_replace(bar, volume=D("2000000")) if 63 <= idx <= 66 else bar
+        for idx, bar in enumerate(raw_ta)
+    ]
+    # New Non-Priority TIER B candidate (high recent volume -> volume_decay > 0.70 -> tier_b)
+    tb_bars = [
+        dc_replace(bar, volume=D("2000000")) if idx >= 84 else bar
+        for idx, bar in enumerate(raw_ta)
+    ]
+
+    insts = [_inst("BTCUSDT"), _inst("NEWB1USDT"), _inst("NEWA1USDT")] + [
+        _inst(f"OLD{i}USDT") for i in range(10)
+    ]
+    quotes = [
+        _quote("BTCUSDT", "61800.0", now=T0, vol_24h="5000000000", chg_24h="0.5"),
+        _quote("NEWB1USDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-22.0"),
+        _quote("NEWA1USDT", "1.1200", now=T0, vol_24h="45000000", chg_24h="-20.0"),
+    ] + [_quote(f"OLD{i}USDT", "1.0000", now=T0, vol_24h="45000000", chg_24h="-5.0") for i in range(10)]
+    candles_map: dict[str, list[Candle]] = {
+        "BTCUSDT": btc_bars,
+        "NEWB1USDT": tb_bars,
+        "NEWA1USDT": ta_bars,
+        **{f"OLD{i}USDT": flat_active_bars for i in range(10)},
+    }
+    market = _FakePbuMarket(insts, quotes, candles_map)
+
+    class _FakeDerivPort:
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+            self.calls: list[str] = []
+
+        async def derivatives_snapshot(self, instrument: Instrument) -> DerivativesSnapshot:
+            self.calls.append(instrument.id.symbol)
+            if self.fail:
+                raise RuntimeError("boom")
+            return DerivativesSnapshot(
+                funding_rate=D("-0.00045"),
+                basis_rate=D("-0.0012"),
+                open_interest=D("15000000"),
+                open_interest_change_1h=D("0.015"),
+                open_interest_change_4h=D("0.042"),
+                open_interest_change_24h=D("0.18"),
+                taker_buy_sell_ratio=D("0.88"),
+                taker_buy_sell_ratio_4h=D("0.94"),
+                bid_depth_notional=D("50000"),
+                ask_depth_notional=D("48000"),
+                observed_at=T0,
+                component_observed_at={"premium": T0, "open_interest": T0, "depth": T0, "depth_event": T0},
+            )
+
+    deriv_port = _FakeDerivPort()
+    cyc = await svc.run_cycle(market, evaluated_at=T0, derivatives_port=deriv_port)
+
+    # All 10 existing active TIER B episodes remain intact (never evicted) + NEWA1USDT admitted into reserved slot!
+    assert cyc["active_count"] == 11
+    assert cyc["active_priority_count"] == 1
+    assert cyc["active_non_priority_count"] == 10
+    assert cyc["enrolled_count"] == 1
+    assert cyc["enrolled_by_priority"] == {"tier_a_blowoff": 1}
+    # NEWB1USDT blocked by non-priority reservation with symbol telemetry
+    assert cyc["rejection_counts"].get("capacity_reserved_non_priority") == 1
+    assert cyc["capacity_blocked_count"] == 1
+    assert cyc["capacity_blocked_candidates"][0]["symbol"] == "NEWB1USDT"
+    assert cyc["capacity_blocked_candidates"][0]["reason"] == "capacity_reserved_non_priority"
+    # Enrollment derivatives captured & persisted cleanly on NEWA1USDT
+    assert cyc["enrollment_derivatives_captured"] == 1
+    assert deriv_port.calls == ["NEWA1USDT"]
+    active_by_sym = {ep.symbol: ep for ep in store.active_episodes()}
+    assert "NEWA1USDT" in active_by_sym
+    ed = active_by_sym["NEWA1USDT"].enrollment_derivatives
+    assert ed is not None
+    assert ed.funding_rate == D("-0.00045")
+    assert ed.open_interest_change_4h == D("0.042")
+    assert ed.taker_buy_sell_ratio_1h == D("0.88")
+    assert ed.ratio_metric_name == "binance_taker_buy_sell_ratio_1h_4h"
+    assert ed.missing_reason is None
+
+    # Error resilience: failing derivatives_port never blocks enrollment and records missing_reason
+    db2 = tmp_path / "slot_deriv_err.sqlite3"
+    store2 = PostBlowoffUnwindWatchStore(db2)
+    svc2 = PostBlowoffUnwindWatchService(
+        store2,
+        Settings(_env_file=None, state_db_path=db2, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+    )
+    cyc2 = await svc2.run_cycle(
+        _FakePbuMarket([_inst("BTCUSDT"), _inst("NEWA1USDT")], quotes[:1] + quotes[2:3], {"BTCUSDT": btc_bars, "NEWA1USDT": ta_bars}),
+        evaluated_at=T0,
+        derivatives_port=_FakeDerivPort(fail=True),
+    )
+    assert cyc2["enrolled_count"] == 1
+    ep2 = store2.active_episodes()[0]
+    assert ep2.enrollment_derivatives is not None
+    assert ep2.enrollment_derivatives.missing_reason == "fetch_error:RuntimeError"

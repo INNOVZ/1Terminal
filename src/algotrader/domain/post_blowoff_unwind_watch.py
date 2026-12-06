@@ -134,6 +134,8 @@ class PbuWatchPolicy:
     cooldown_hours: int = 48
     # Bounded capacities
     max_active_watches: int = 20
+    # Reserve 12/20 slots for verified TIER A Blow-Off new admissions; non-priority capped at 8/20.
+    non_priority_max_active_watches: int = 8
     max_candidates_per_cycle: int = 40
     stage0_loser_slots: int = 25
     stage0_gainer_slots: int = 10
@@ -161,6 +163,8 @@ class PbuWatchPolicy:
             raise ValueError("horizon_hours and cooldown_hours must be positive")
         if self.max_active_watches < 1 or self.max_candidates_per_cycle < 1:
             raise ValueError("watch capacities must be positive")
+        if self.non_priority_max_active_watches < 0:
+            raise ValueError("non_priority_max_active_watches must be non-negative")
         if self.min_closed_1h_bars < 50:
             raise ValueError("min_closed_1h_bars must be at least 50 for 1H EMA50 warmup")
 
@@ -297,6 +301,7 @@ class PbuEvaluation:
     htf_pump_14d_pct: Decimal | None = None
     htf_dd_14d_pct: Decimal | None = None
     htf_pos_14d: Decimal | None = None
+    enrollment_derivatives: PbuEnrollmentDerivatives | None = None
 
     def stage_summary_dict(self, *, base_asset: str, last_price: Decimal) -> dict[str, Any]:
         below_ema80 = bool(last_price < self.ema80_1h) if self.ema80_1h is not None else None
@@ -370,10 +375,113 @@ class PbuEvaluation:
             "htf_pos_14d": (
                 round(float(self.htf_pos_14d), 4) if self.htf_pos_14d is not None else None
             ),
+            "enrollment_derivatives": (
+                self.enrollment_derivatives.as_dict()
+                if self.enrollment_derivatives is not None
+                else None
+            ),
         }
         if self.projected_levels:
             payload.update(self.projected_levels)
         return payload
+
+
+ENROLLMENT_DERIVATIVES_SCHEMA = "pbu-enrollment-derivatives-v1"
+ENROLLMENT_RATIO_METRIC_NAME = "binance_taker_buy_sell_ratio_1h_4h"
+
+
+@dataclass(frozen=True)
+class PbuEnrollmentDerivatives:
+    """Bounded observation-only derivatives telemetry captured at PBU enrollment (never a veto)."""
+
+    schema: str = ENROLLMENT_DERIVATIVES_SCHEMA
+    captured_at: datetime | None = None
+    snapshot_observed_at: datetime | None = None
+    funding_rate: Decimal | None = None
+    basis_rate: Decimal | None = None
+    open_interest_change_1h: Decimal | None = None
+    open_interest_change_4h: Decimal | None = None
+    open_interest_change_24h: Decimal | None = None
+    taker_buy_sell_ratio_1h: Decimal | None = None
+    taker_buy_sell_ratio_4h: Decimal | None = None
+    ratio_metric_name: str = ENROLLMENT_RATIO_METRIC_NAME
+    component_observed_at: Mapping[str, datetime | None] | None = None
+    degraded_telemetry: bool = False
+    missing_reason: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        components = (
+            {
+                k: (v.astimezone(UTC).isoformat() if v is not None else None)
+                for k, v in self.component_observed_at.items()
+            }
+            if self.component_observed_at is not None
+            else None
+        )
+        return {
+            "schema": self.schema,
+            "captured_at": self.captured_at.astimezone(UTC).isoformat() if self.captured_at else None,
+            "snapshot_observed_at": (
+                self.snapshot_observed_at.astimezone(UTC).isoformat()
+                if self.snapshot_observed_at
+                else None
+            ),
+            "funding_rate": float(self.funding_rate) if self.funding_rate is not None else None,
+            "basis_rate": float(self.basis_rate) if self.basis_rate is not None else None,
+            "open_interest_change_1h": (
+                float(self.open_interest_change_1h) if self.open_interest_change_1h is not None else None
+            ),
+            "open_interest_change_4h": (
+                float(self.open_interest_change_4h) if self.open_interest_change_4h is not None else None
+            ),
+            "open_interest_change_24h": (
+                float(self.open_interest_change_24h) if self.open_interest_change_24h is not None else None
+            ),
+            "taker_buy_sell_ratio_1h": (
+                float(self.taker_buy_sell_ratio_1h) if self.taker_buy_sell_ratio_1h is not None else None
+            ),
+            "taker_buy_sell_ratio_4h": (
+                float(self.taker_buy_sell_ratio_4h) if self.taker_buy_sell_ratio_4h is not None else None
+            ),
+            "ratio_metric_name": self.ratio_metric_name,
+            "component_observed_at": components,
+            "degraded_telemetry": self.degraded_telemetry,
+            "missing_reason": self.missing_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PbuEnrollmentDerivatives:
+        def _opt_dt(val: Any) -> datetime | None:
+            return datetime.fromisoformat(str(val)) if isinstance(val, str) and val else None
+
+        def _opt_dec(val: Any) -> Decimal | None:
+            if val is None:
+                return None
+            d = Decimal(str(val))
+            return d if d.is_finite() else None
+
+        raw_comp = data.get("component_observed_at")
+        components = (
+            {str(k): _opt_dt(v) for k, v in raw_comp.items()}
+            if isinstance(raw_comp, Mapping)
+            else None
+        )
+        return cls(
+            schema=str(data.get("schema") or ENROLLMENT_DERIVATIVES_SCHEMA),
+            captured_at=_opt_dt(data.get("captured_at")),
+            snapshot_observed_at=_opt_dt(data.get("snapshot_observed_at")),
+            funding_rate=_opt_dec(data.get("funding_rate")),
+            basis_rate=_opt_dec(data.get("basis_rate")),
+            open_interest_change_1h=_opt_dec(data.get("open_interest_change_1h")),
+            open_interest_change_4h=_opt_dec(data.get("open_interest_change_4h")),
+            open_interest_change_24h=_opt_dec(data.get("open_interest_change_24h")),
+            taker_buy_sell_ratio_1h=_opt_dec(data.get("taker_buy_sell_ratio_1h")),
+            taker_buy_sell_ratio_4h=_opt_dec(data.get("taker_buy_sell_ratio_4h")),
+            ratio_metric_name=str(data.get("ratio_metric_name") or ENROLLMENT_RATIO_METRIC_NAME),
+            component_observed_at=components,
+            degraded_telemetry=bool(data.get("degraded_telemetry", False)),
+            missing_reason=str(data["missing_reason"]) if data.get("missing_reason") is not None else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -436,6 +544,7 @@ class PbuWatchEpisode:
     htf_pump_14d_pct: Decimal | None = None
     htf_dd_14d_pct: Decimal | None = None
     htf_pos_14d: Decimal | None = None
+    enrollment_derivatives: PbuEnrollmentDerivatives | None = None
 
     def as_dict(self) -> dict[str, Any]:
         tick = self.breakdown_trigger.price_tick if self.breakdown_trigger else None
@@ -541,6 +650,11 @@ class PbuWatchEpisode:
             ),
             "htf_pos_14d": (
                 round(float(self.htf_pos_14d), 4) if self.htf_pos_14d is not None else None
+            ),
+            "enrollment_derivatives": (
+                self.enrollment_derivatives.as_dict()
+                if self.enrollment_derivatives is not None
+                else None
             ),
         }
 
@@ -2397,14 +2511,24 @@ PBU_RADAR_ARM_MIN_PROFIT_FACTOR = 1.75
 
 
 def is_pbu_tier_a_blowoff(episode: PbuWatchEpisode) -> bool:
-    """Empirically validated high-conviction PBU cohort (TIER A + >=20% 72h pump + no >=+3pp rebound)."""
+    """Empirically validated high-conviction PBU cohort (TIER A + >=20% 72h pump + verified RS6 < +3pp)."""
     return (
         episode.conviction_tier == "tier_a"
         and has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
-        and (
-            episode.rel_ret_6h_vs_btc is None
-            or episode.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
-        )
+        and episode.rel_ret_6h_vs_btc is not None
+        and episode.rel_ret_6h_vs_btc.is_finite()
+        and episode.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
+    )
+
+
+def is_pbu_priority_evaluation(evaluation: PbuEvaluation) -> bool:
+    """Explicit priority cohort check for new admissions (matches `is_pbu_tier_a_blowoff`)."""
+    return (
+        evaluation.conviction_tier == "tier_a"
+        and has_verified_pbu_prior_pump(evaluation.pre_peak_pump_pct)
+        and evaluation.rel_ret_6h_vs_btc is not None
+        and evaluation.rel_ret_6h_vs_btc.is_finite()
+        and evaluation.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
     )
 
 
@@ -2425,6 +2549,25 @@ def _summarize_r_overlay(measured: Sequence[PbuWatchEpisode], attr: str) -> dict
         "mean_r": mean_r,
         "cumulative_r": sum_r,
         "profit_factor": profit_factor,
+    }
+
+
+def _summarize_paired_exits(measured: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
+    """Compare baseline, BE@+0.75R, and 50% T1+BE strictly over identical episode IDs."""
+    paired = [
+        e
+        for e in measured
+        if e.coverage_complete
+        and e.realized_r is not None
+        and e.be_simulated_r is not None
+        and e.partial_t1_be_simulated_r is not None
+    ]
+    return {
+        "paired_measured_count": len(paired),
+        "episode_ids": [e.episode_id for e in paired],
+        "baseline": _summarize_r_overlay(paired, "realized_r"),
+        "be_075r": _summarize_r_overlay(paired, "be_simulated_r"),
+        "partial50_t1_be": _summarize_r_overlay(paired, "partial_t1_be_simulated_r"),
     }
 
 
@@ -2473,6 +2616,7 @@ def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
         "profit_factor": profit_factor,
         "be_075r": _summarize_r_overlay(measured, "be_simulated_r"),
         "partial50_t1_be": _summarize_r_overlay(measured, "partial_t1_be_simulated_r"),
+        "paired_exits": _summarize_paired_exits(measured),
     }
 
 
@@ -2492,34 +2636,54 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
     }
     measured = int(tier_a_blowoff["measured_count"])
+    paired = tier_a_blowoff["paired_exits"]
+    paired_count = int(paired["paired_measured_count"])
     wr = tier_a_blowoff["positive_rate_pct"]
     pf = tier_a_blowoff["profit_factor"]
-    edge_ok = (
-        wr is not None
+    # Require defined PF (downside observed & bounded), verified WR, and full sample size.
+    baseline_eligible = (
+        measured >= PBU_RADAR_ARM_MIN_MEASURED
+        and wr is not None
         and wr >= PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT
-        and (pf is None or pf >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR)
+        and pf is not None
+        and pf >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR
         and int(tier_a_blowoff["positive_resolved"]) > 0
     )
-    ready = measured >= PBU_RADAR_ARM_MIN_MEASURED and edge_ok
+    # Exit-policy selection requires 30 complete paired rows across identical episode IDs.
+    exit_comparison_ready = paired_count >= PBU_RADAR_ARM_MIN_MEASURED
+    ready = baseline_eligible and exit_comparison_ready
+    if ready:
+        status = "ready_for_flag_review"
+    elif measured < PBU_RADAR_ARM_MIN_MEASURED:
+        status = "collecting_sample"
+    elif baseline_eligible and not exit_comparison_ready:
+        status = "collecting_paired_exit_sample"
+    else:
+        status = "below_edge_threshold"
     graduation_readiness = {
         "cohort": "tier_a_blowoff",
-        "criteria": "tier_a + pre_peak_pump_pct >= 20% + rel_ret_6h_vs_btc < +3pp",
+        "criteria": "tier_a + pre_peak_pump_pct >= 20% + verified rel_ret_6h_vs_btc < +3pp",
         "min_required_measured": PBU_RADAR_ARM_MIN_MEASURED,
         "min_positive_rate_pct": PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT,
         "min_profit_factor": PBU_RADAR_ARM_MIN_PROFIT_FACTOR,
         "measured_count": measured,
         "remaining_for_sample": max(0, PBU_RADAR_ARM_MIN_MEASURED - measured),
+        "paired_measured_count": paired_count,
+        "remaining_for_paired_sample": max(0, PBU_RADAR_ARM_MIN_MEASURED - paired_count),
+        "baseline_eligible": baseline_eligible,
+        "exit_comparison_ready": exit_comparison_ready,
         "baseline_positive_rate_pct": wr,
         "baseline_profit_factor": pf,
         "be_075r_profit_factor": tier_a_blowoff["be_075r"]["profit_factor"],
         "partial50_t1_be_positive_rate_pct": tier_a_blowoff["partial50_t1_be"]["positive_rate_pct"],
         "partial50_t1_be_profit_factor": tier_a_blowoff["partial50_t1_be"]["profit_factor"],
+        "paired_exits": {
+            "baseline": paired["baseline"],
+            "be_075r": paired["be_075r"],
+            "partial50_t1_be": paired["partial50_t1_be"],
+        },
         "ready_for_dedicated_radar_arm": ready,
-        "status": (
-            "ready_for_flag_review"
-            if ready
-            else ("collecting_sample" if measured < PBU_RADAR_ARM_MIN_MEASURED else "below_edge_threshold")
-        ),
+        "status": status,
     }
     return {
         "validation_status": "shadow_research_only",

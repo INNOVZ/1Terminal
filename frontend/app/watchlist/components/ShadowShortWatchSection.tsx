@@ -66,6 +66,10 @@ interface PbuGraduationReadiness {
   min_profit_factor: number;
   measured_count: number;
   remaining_for_sample: number;
+  paired_measured_count?: number;
+  remaining_for_paired_sample?: number;
+  baseline_eligible?: boolean;
+  exit_comparison_ready?: boolean;
   baseline_positive_rate_pct: number | null;
   baseline_profit_factor: number | null;
   be_075r_profit_factor: number | null;
@@ -394,7 +398,9 @@ export default function ShadowShortWatchSection() {
             Radar Arm Readiness
           </div>
           <div style={{ fontSize: "16px", fontWeight: 800, color: grad?.ready_for_dedicated_radar_arm ? "#34d399" : "#facc15", marginTop: "6px" }}>
-            {grad ? `${grad.measured_count}/${grad.min_required_measured} TIER A Blow-Off` : "Collecting"}
+            {grad
+              ? `${grad.measured_count}/${grad.min_required_measured} base · ${grad.paired_measured_count ?? 0}/${grad.min_required_measured} paired`
+              : "Collecting"}
           </div>
           <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
             {tierABlowoff?.profit_factor != null ? `Base PF ${tierABlowoff.profit_factor.toFixed(2)}` : "Base PF —"}

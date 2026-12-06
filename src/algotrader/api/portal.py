@@ -191,7 +191,10 @@ async def _run_pbu_watch_cycle() -> dict[str, Any]:
                 "live_radar_unaffected": True,
             }
         service = await asyncio.to_thread(_get_pbu_watch_service, runtime)
-        return await service.run_cycle(runtime.futures_market)
+        return await service.run_cycle(
+            runtime.futures_market,
+            derivatives_port=runtime.futures_market,
+        )
 
 
 async def get_portal_runtime(settings: Settings | None = None) -> Runtime:
