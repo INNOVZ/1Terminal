@@ -19,13 +19,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from algotrader.adapters.external.models import MacroSentimentContext
-from algotrader.application.pbu_handoff_capture import FRAME_SCHEMA
+from algotrader.application.pbu_handoff_capture import (
+    DERIVATIVES_FRAME_SCHEMA,
+    FRAME_SCHEMA,
+    MAX_DERIVATIVES_CAPTURE_SKEW,
+    archived_inputs,
+)
 from algotrader.application.pbu_short_handoff import (
     MAX_CHECKS_PER_FRAME,
     MAX_SIGNAL_AGE,
     POLICY,
-    HandoffInputs,
     PbuHandoffSignal,
     RadarFrame,
     evaluate_pbu_short_handoff,
@@ -34,8 +37,7 @@ from algotrader.application.pbu_short_handoff import (
 from algotrader.application.scan_recording import screening_identity
 from algotrader.config import Settings
 from algotrader.domain.crypto_screener_models import ScreenerMode
-from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Quote
-from algotrader.domain.scan_observations import ScanRecord
+from algotrader.domain.models import DerivativesSnapshot, Direction, Quote
 from algotrader.domain.screener_policy import COI_OVEREXTENDED_THRESHOLD, COI_OVERSOLD_THRESHOLD
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 from scripts.replay_contract import digest
@@ -70,72 +72,41 @@ def read_signals(
     return sorted(unique.values(), key=lambda e: (e.observed_at, e.symbol, e.enrolled_at))
 
 
-def archived_inputs(
-    record: ScanRecord, signal: PbuHandoffSignal,
-) -> tuple[HandoffInputs | None, tuple[str, ...]]:
-    instrument = next((inst for inst in record.cohort if inst.id.symbol == signal.symbol), None)
-    if instrument is None:
-        return None, ("contract_absent_from_scan_cohort",)
-
-    quote = None
-    macro = None
-    derivatives = None
-    histories: dict[tuple[str, str], tuple[Candle, ...]] = {}
-    for call in record.inputs:
-        if call.error is not None:
-            continue
-        if call.method == "quotes":
-            quote = next(
-                (q for q in call.result if isinstance(q, Quote) and q.instrument_id == instrument.id),
-                quote,
-            )
-        elif call.method == "macro" and isinstance(call.result, MacroSentimentContext):
-            macro = call.result
-        else:
-            inst = call.arguments.get("instrument")
-            if inst is None:
-                continue
-            if call.method == "derivatives_snapshot" and inst.id == instrument.id:
-                if isinstance(call.result, DerivativesSnapshot):
-                    derivatives = call.result
-            elif call.method == "candles" and inst.id.symbol in {signal.symbol, "BTCUSDT"}:
-                histories[(inst.id.symbol, call.arguments["interval"])] = tuple(call.result)
-
-    allocation = next(
-        (item for item in record.decisions if item.get("symbol") == signal.symbol
-         and item.get("stage") == "selection_evidence"),
-        {},
-    )
-    market_inputs = {
-        "quote_missing": quote,
-        "derivatives_missing": derivatives,
-        "macro_missing": macro,
-        "symbol_1h_history_missing": histories.get((signal.symbol, "1h")),
-        "symbol_4h_history_missing": histories.get((signal.symbol, "4h")),
-        "symbol_1w_history_missing": histories.get((signal.symbol, "1w")),
-        "btc_1h_history_missing": histories.get(("BTCUSDT", "1h")),
-    }
-    missing = tuple(reason for reason, evidence in market_inputs.items() if not evidence)
-    if allocation.get("selected") is False:
-        missing += ("contract_not_selected_at_stage0",)
-    elif allocation.get("selected") is not True:
-        missing += ("stage0_allocation_missing",)
-    if missing or quote is None or derivatives is None or macro is None:
-        return None, missing
-    return HandoffInputs(
-        instrument=instrument,
-        quote=quote,
-        derivatives=derivatives,
-        candles=(
-            histories.get((signal.symbol, "1h"), ()),
-            histories.get((signal.symbol, "4h"), ()),
-            histories.get((signal.symbol, "1w"), ()),
-        ),
-        btc_candles=histories.get(("BTCUSDT", "1h"), ()),
-        macro=macro,
-        is_discovery_tier=not (allocation.get("selected") is True and allocation.get("core") is True),
-        coi_score=record.request.get("coi_score"),
-    ), ()
+def supplemental_derivatives(
+    raw: dict[str, Any] | None, frame: dict[str, Any], signal: PbuHandoffSignal,
+) -> tuple[DerivativesSnapshot, Quote | None, datetime] | None:
+    if raw is None:
+        return None
+    if raw.get("schema") != DERIVATIVES_FRAME_SCHEMA or raw.get("baseline_observed_at") != frame["baseline_observed_at"]:
+        raise ValueError("PBU derivatives do not match their handoff frame")
+    rows = raw.get("attempts")
+    if not isinstance(rows, list) or len(rows) > MAX_CHECKS_PER_FRAME:
+        raise ValueError("PBU derivatives exceed capture budget")
+    matches = [row for row in rows if row["episode_id"] == signal.episode_id and row["symbol"] == signal.symbol]
+    if len(matches) > 1:
+        raise ValueError("duplicate PBU derivatives capture for an episode")
+    if not matches or matches[0]["status"] != "captured":
+        return None
+    row = matches[0]
+    decision = utc(row["captured_at"])
+    baseline = utc(frame["baseline_observed_at"])
+    snapshot = row["snapshot"]
+    if (
+        not isinstance(snapshot, DerivativesSnapshot) or not baseline <= decision <= baseline + MAX_DERIVATIVES_CAPTURE_SKEW
+        or snapshot.observed_at.utcoffset() is None or not baseline <= snapshot.observed_at <= decision
+        or decision >= signal.expires_at or decision - signal.observed_at > MAX_SIGNAL_AGE
+        or not snapshot.component_observed_at or not snapshot.is_fresh_at(decision)
+    ):
+        raise ValueError("invalid PBU supplemental derivatives timestamps or data")
+    quote = row.get("quote")
+    if quote is not None and (
+        not isinstance(quote, Quote) or quote.instrument_id.symbol != signal.symbol
+        or quote.received_at is None or quote.received_at.utcoffset() is None
+        or not baseline <= quote.received_at <= decision
+        or not quote.is_fresh_at(decision, max_age_seconds=60, max_future_seconds=0)
+    ):
+        raise ValueError("invalid PBU supplemental quote timestamps or data")
+    return snapshot, quote, decision
 
 
 def radar_context(raw: dict[str, Any], at: datetime, coi: float | None, top_n: int) -> RadarFrame:
@@ -168,6 +139,7 @@ async def replay(
     attempts = Counter()
     decided = set()
     input_gaps: Counter[str] = Counter()
+    deriv_coverage: Counter[str] = Counter()
     capacity_deferred_checks = 0
     archived_scans = []
     # Scan IDs are random. Use the time metadata from the loaded records to order the event stream.
@@ -232,10 +204,12 @@ async def replay(
         # Keep the causal arrival order for ties. An earlier missing-input attempt cannot
         # occupy the same slot ahead of a never-checked signal on every later frame.
         ordered = sorted(due, key=lambda signal: attempts[signal.episode_id])
+        supplemental_frame = archive.read_pbu_derivatives_frame(scan_id) if frame else None
         for signal in ordered[:MAX_CHECKS_PER_FRAME]:
             attempts[signal.episode_id] += 1
             known_issue = frame.get("unavailable_episodes", {}).get(signal.episode_id) if frame else None
             if known_issue:
+                deriv_coverage["unavailable"] += 1
                 decision = {
                     "status": "withheld" if known_issue == "pbu_episode_resolved_before_handoff" else "unavailable",
                     "reasons": [known_issue], "episode_id": signal.episode_id,
@@ -243,11 +217,34 @@ async def replay(
                 }
             else:
                 inputs, missing = archived_inputs(record, signal)
+                decision_at = completed
+                patched = False
+                repairable = "derivatives_missing" in missing and set(missing) <= {"derivatives_missing", "quote_missing"}
+                if frame and (repairable or (
+                    inputs is not None and not inputs.derivatives.is_fresh_at(completed)
+                )):
+                    supplement = supplemental_derivatives(supplemental_frame, frame, signal)
+                    if supplement is not None:
+                        snapshot, quote, decision_at = supplement
+                        inputs, missing = archived_inputs(
+                            record, signal, supplemental_derivatives=snapshot, supplemental_quote=quote,
+                        )
+                        patched = True
+                if patched:
+                    deriv_coverage["captured"] += 1
+                elif inputs is not None and inputs.derivatives.is_fresh_at(decision_at):
+                    deriv_coverage["reused"] += 1
+                elif inputs is not None:
+                    deriv_coverage["stale"] += 1
+                else:
+                    deriv_coverage["unavailable"] += 1
                 input_gaps.update(missing)
                 decision = await evaluate_pbu_short_handoff(
-                    signal, decision_at=completed, inputs=inputs, settings=settings,
+                    signal, decision_at=decision_at, inputs=inputs, settings=settings,
                     feature_contract=record.request.get("feature_contract", "legacy"), radar=context,
                 )
+                if patched:
+                    decision["derivatives_source"] = "research_supplement"
                 if missing:
                     decision["archived_input_gaps"] = list(missing)
             decision["scan_id"] = scan_id
@@ -305,6 +302,13 @@ async def replay(
             (later_at - at).total_seconds() / 60 if later_at else None
         )
 
+    reused_n = int(deriv_coverage["reused"])
+    captured_n = int(deriv_coverage["captured"])
+    stale_n = int(deriv_coverage["stale"])
+    unavailable_n = int(deriv_coverage["unavailable"])
+    deferred_n = int(capacity_deferred_checks)
+    verified_n = reused_n + captured_n
+    total_deriv_checks = reused_n + captured_n + stale_n + unavailable_n + deferred_n
     return {
         "schema": POLICY,
         "performance_claims_permitted": False,
@@ -316,6 +320,18 @@ async def replay(
         "capacity_per_frame": MAX_CHECKS_PER_FRAME,
         "max_signal_age_minutes": MAX_SIGNAL_AGE.total_seconds() / 60,
         "coverage": dict(coverage),
+        "derivatives_coverage": {
+            "reused": reused_n,
+            "captured": captured_n,
+            "stale": stale_n,
+            "unavailable": unavailable_n,
+            "deferred": deferred_n,
+            "verified_count": verified_n,
+            "total_checks": total_deriv_checks,
+            "verified_coverage_pct": (
+                round(verified_n / total_deriv_checks * 100.0, 1) if total_deriv_checks > 0 else None
+            ),
+        },
         "handoff_statuses": dict(Counter(row["status"] for row in rows)),
         "radar_frames_supplied": len(radar_frames),
         "captured_frames": len(captures),

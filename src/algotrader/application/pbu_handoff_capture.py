@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from algotrader.application.pbu_short_handoff import MAX_SIGNAL_AGE, PbuHandoffSignal
+from algotrader.adapters.external.models import MacroSentimentContext
+from algotrader.application.pbu_short_handoff import MAX_SIGNAL_AGE, HandoffInputs, PbuHandoffSignal
+from algotrader.domain.models import Candle, DerivativesSnapshot, Quote
+from algotrader.domain.scan_observations import ScanRecord
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 
 FRAME_SCHEMA = "pbu-handoff-frame-v1"
+DERIVATIVES_FRAME_SCHEMA = "pbu-research-derivatives-v1"
+MAX_DERIVATIVES_CAPTURE_SKEW = timedelta(seconds=15)
 MAX_EPISODES_PER_FRAME = 40
 MAX_LEDGER_READ = 100
 EPISODE_EVIDENCE_FIELDS = (
@@ -80,3 +85,74 @@ def record_pbu_handoff_frame(
             for _, payload in eligible[:MAX_EPISODES_PER_FRAME]
         ],
     })
+
+
+def archived_inputs(
+    record: ScanRecord, signal: PbuHandoffSignal,
+    *, supplemental_derivatives: DerivativesSnapshot | None = None, supplemental_quote: Quote | None = None,
+) -> tuple[HandoffInputs | None, tuple[str, ...]]:
+    instrument = next((inst for inst in record.cohort if inst.id.symbol == signal.symbol), None)
+    if instrument is None:
+        return None, ("contract_absent_from_scan_cohort",)
+
+    quote = None
+    macro = None
+    derivatives = None
+    histories: dict[tuple[str, str], tuple[Candle, ...]] = {}
+    for call in record.inputs:
+        if call.error is not None:
+            continue
+        if call.method == "quotes":
+            quote = next(
+                (q for q in call.result if isinstance(q, Quote) and q.instrument_id == instrument.id),
+                quote,
+            )
+        elif call.method == "macro" and isinstance(call.result, MacroSentimentContext):
+            macro = call.result
+        else:
+            inst = call.arguments.get("instrument")
+            if inst is None:
+                continue
+            if call.method == "derivatives_snapshot" and inst.id == instrument.id:
+                if isinstance(call.result, DerivativesSnapshot):
+                    derivatives = call.result
+            elif call.method == "candles" and inst.id.symbol in {signal.symbol, "BTCUSDT"}:
+                histories[(inst.id.symbol, call.arguments["interval"])] = tuple(call.result)
+
+    allocation = next(
+        (item for item in record.decisions if item.get("symbol") == signal.symbol
+         and item.get("stage") == "selection_evidence"),
+        {},
+    )
+    derivatives = supplemental_derivatives if supplemental_derivatives is not None else derivatives
+    quote = supplemental_quote if supplemental_quote is not None else quote
+    market_inputs = {
+        "quote_missing": quote,
+        "derivatives_missing": derivatives,
+        "macro_missing": macro,
+        "symbol_1h_history_missing": histories.get((signal.symbol, "1h")),
+        "symbol_4h_history_missing": histories.get((signal.symbol, "4h")),
+        "symbol_1w_history_missing": histories.get((signal.symbol, "1w")),
+        "btc_1h_history_missing": histories.get(("BTCUSDT", "1h")),
+    }
+    missing = tuple(reason for reason, evidence in market_inputs.items() if not evidence)
+    if allocation.get("selected") is False:
+        missing += ("contract_not_selected_at_stage0",)
+    elif allocation.get("selected") is not True:
+        missing += ("stage0_allocation_missing",)
+    if missing or quote is None or derivatives is None or macro is None:
+        return None, missing
+    return HandoffInputs(
+        instrument=instrument,
+        quote=quote,
+        derivatives=derivatives,
+        candles=(
+            histories.get((signal.symbol, "1h"), ()),
+            histories.get((signal.symbol, "4h"), ()),
+            histories.get((signal.symbol, "1w"), ()),
+        ),
+        btc_candles=histories.get(("BTCUSDT", "1h"), ()),
+        macro=macro,
+        is_discovery_tier=not (allocation.get("selected") is True and allocation.get("core") is True),
+        coi_score=record.request.get("coi_score"),
+    ), ()

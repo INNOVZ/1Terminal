@@ -301,7 +301,7 @@ async def test_archived_handoff_pairs_with_baseline_and_counts_only_first_matchi
 
 
 @pytest.mark.asyncio
-async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break():
+async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break(tmp_path, monkeypatch):
     prior_signal, inputs = _frame()
     bars = list(inputs.candles[0])
     bars[-3] = replace(bars[-3], open=D("106"))
@@ -370,3 +370,113 @@ async def test_rejection_recheck_runs_the_real_short_engine_before_shelf_break()
     )
     assert overlap["status"] == "already_on_radar"
     assert overlap["episode_id"] == result["episode_id"]
+
+    from unittest.mock import AsyncMock
+
+    from algotrader.application.pbu_handoff_capture import FRAME_SCHEMA
+    from algotrader.domain.crypto_screener_models import ScreenerMode
+    from algotrader.domain.scan_observations import RecordedCall, ScanRecord
+    from algotrader.infrastructure.scan_archive import LocalScanArchive
+    from scripts import research_pbu_capture_once
+    from scripts.research_pbu_handoff_replay import replay, supplemental_derivatives
+
+    archive = LocalScanArchive(tmp_path)
+    scan_id = "8b64df64-11df-4d57-84d3-259769ec8dcb"
+    baseline = NOW + timedelta(seconds=2)
+    captured = NOW + timedelta(seconds=3)
+    inst = inputs.instrument
+    btc = replace(inst, id=replace(inst.id, symbol="BTCUSDT"))
+    calls = [
+        ("quotes", {}, (inputs.quote,)),
+        ("macro", {}, inputs.macro),
+        ("candles", {"instrument": btc, "interval": "1h"}, inputs.btc_candles),
+    ]
+    calls.extend(("candles", {"instrument": inst, "interval": interval}, history)
+                 for interval, history in zip(("1h", "4h", "1w"), (bars, *inputs.candles[1:]), strict=True))
+    record = ScanRecord(
+        scan_id, NOW, NOW, "complete", {"configuration": {"bearish_continuation_enabled": True}},
+        {"mode": ScreenerMode.ALL, "derivatives_enabled": True, "feature_contract": "discovery_v2"},
+        tuple(RecordedCall(method, index, args, value) for index, (method, args, value) in enumerate(calls)),
+        ({"symbol": signal.symbol, "stage": "selection_evidence", "selected": True, "core": True},), (), {}, (inst,),
+    )
+    archive.write_scan(record)
+    frame = {
+        "schema": FRAME_SCHEMA, "scan_id": scan_id, "started_at": NOW.isoformat(),
+        "decision_at": NOW.isoformat(), "baseline_observed_at": baseline.isoformat(),
+        "complete": True, "active": [], "blocked_short_symbols": [], "capture_overflow": 0,
+        "episodes": [episode], "unavailable_episodes": {},
+    }
+    archive.write_pbu_handoff_frame(scan_id, frame)
+    before = await replay({}, archive, {}, entry_basis="rejection")
+    assert before["archived_input_gap_attempt_counts"] == {"derivatives_missing": 1}
+    assert before["derivatives_coverage"] == {
+        "reused": 0, "captured": 0, "stale": 0, "unavailable": 1, "deferred": 0,
+        "verified_count": 0, "total_checks": 1, "verified_coverage_pct": 0.0,
+    }
+
+    provider = AsyncMock()
+    provider.derivatives_snapshot.return_value = replace(
+        inputs.derivatives, observed_at=captured,
+        component_observed_at=dict.fromkeys(("premium", "open_interest", "depth", "depth_event"), captured),
+    )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return captured.astimezone(tz)
+
+    monkeypatch.setattr(research_pbu_capture_once, "datetime", Clock)
+    receipt = await research_pbu_capture_once.capture_derivatives_frame(archive, frame, provider)
+    assert receipt == [{"episode_id": signal.episode_id, "symbol": signal.symbol, "status": "captured",
+                        "captured_at": captured.isoformat()}]
+    assert await research_pbu_capture_once.capture_derivatives_frame(archive, frame, provider) == receipt
+    provider.derivatives_snapshot.assert_awaited_once_with(inst)
+    after = await replay({}, archive, {}, entry_basis="rejection")
+    assert after["handoff_statuses"] == {"would_publish": 1}, after["rows"]
+    assert after["rows"][0]["decision_at"] == captured.isoformat()
+    assert after["rows"][0]["derivatives_source"] == "research_supplement"
+    assert after["derivatives_coverage"] == {
+        "reused": 0, "captured": 1, "stale": 0, "unavailable": 0, "deferred": 0,
+        "verified_count": 1, "total_checks": 1, "verified_coverage_pct": 100.0,
+    }
+    assert archive.read_scan(scan_id) == record
+    assert archive.read_pbu_handoff_frame(scan_id) == frame
+
+    supplement = archive.read_pbu_derivatives_frame(scan_id)
+    assert supplement is not None
+    supplement["attempts"][0]["captured_at"] = NOW.isoformat()
+    with pytest.raises(ValueError, match="timestamps"):
+        supplemental_derivatives(supplement, frame, signal)
+
+    stale_archive = LocalScanArchive(tmp_path / "expired-quote")
+    stale_time = NOW - timedelta(seconds=59)
+    stale = replace(inputs.quote, exchange_observed_at=stale_time, received_at=stale_time,
+                    book_observed_at=stale_time, ticker_observed_at=stale_time)
+    stale_calls = (replace(record.inputs[0], result=(stale,)), *record.inputs[1:])
+    stale_archive.write_scan(replace(record, inputs=stale_calls))
+    stale_archive.write_pbu_handoff_frame(scan_id, frame)
+    refreshed = replace(inputs.quote, exchange_observed_at=captured, received_at=captured,
+                        book_observed_at=captured, ticker_observed_at=captured)
+    quote_provider = AsyncMock(return_value=refreshed)
+    await research_pbu_capture_once.capture_derivatives_frame(
+        stale_archive, frame, provider, quote_provider=quote_provider,
+    )
+    quote_provider.assert_awaited_once_with(inst)
+    replay_refreshed = await replay({}, stale_archive, {}, entry_basis="rejection")
+    assert replay_refreshed["handoff_statuses"] == {"would_publish": 1}, replay_refreshed["rows"]
+    assert replay_refreshed["rows"][0]["decision_at"] == captured.isoformat()
+
+    reuse_archive = LocalScanArchive(tmp_path / "baseline-complete")
+    reuse_archive.write_scan(replace(record, inputs=(
+        *record.inputs, RecordedCall("derivatives_snapshot", len(record.inputs), {"instrument": inst}, inputs.derivatives),
+    )))
+    reuse_archive.write_pbu_handoff_frame(scan_id, frame)
+    provider.reset_mock()
+    reuse = await research_pbu_capture_once.capture_derivatives_frame(reuse_archive, frame, provider)
+    assert reuse[0]["status"] == "reused_baseline"
+    provider.derivatives_snapshot.assert_not_awaited()
+    reuse_replay = await replay({}, reuse_archive, {}, entry_basis="rejection")
+    assert reuse_replay["derivatives_coverage"] == {
+        "reused": 1, "captured": 0, "stale": 0, "unavailable": 0, "deferred": 0,
+        "verified_count": 1, "total_checks": 1, "verified_coverage_pct": 100.0,
+    }

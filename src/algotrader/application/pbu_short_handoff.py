@@ -35,6 +35,7 @@ from algotrader.domain.scan_observations import ScanDecisionJournal
 from algotrader.domain.screener_policy import publication_rejection_reasons
 
 MAX_SIGNAL_AGE = timedelta(minutes=90)
+MAX_REJECTION_ENROLLMENT_DELAY = timedelta(minutes=15)
 MAX_CHECKS_PER_FRAME = 4
 POLICY = "pbu-short-handoff-shadow-v1"
 ROUND_TRIP_FRICTION = Decimal("0.002")
@@ -106,7 +107,7 @@ class PbuHandoffSignal:
             if (
                 episode.get("conviction_tier") != "tier_a"
                 or not has_verified_pbu_prior_pump(episode.get("pre_peak_pump_pct"))
-                or not timedelta(0) <= enrolled_at - rejection.closed_at <= timedelta(minutes=15)
+                or not timedelta(0) <= enrolled_at - rejection.closed_at <= MAX_REJECTION_ENROLLMENT_DELAY
                 or retest.high < plan.retest_ema20 * DEFAULT_PBU_POLICY.retest_ema20_tolerance
                 or rejection.close >= bars[-2].close
                 or not target < rejection.close < stop

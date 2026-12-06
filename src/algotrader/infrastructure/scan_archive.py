@@ -166,6 +166,25 @@ class LocalScanArchive:
             raise ArchiveIntegrityError("invalid PBU handoff frame")
         return frame
 
+    def write_pbu_derivatives_frame(self, scan_id: str, frame: dict[str, Any]) -> None:
+        scan = self.root / "scans" / validated_id(scan_id)
+        if not (scan / "pbu-handoff" / "manifest.json").is_file():
+            raise ArchiveIntegrityError("PBU derivatives require a saved handoff frame")
+        if frame.get("scan_id") != scan_id or len(canonical_bytes(frame)) > 32 * 1024:
+            raise ValueError("invalid PBU derivatives frame")
+        self._write(scan / "pbu-derivatives", frame)
+
+    def read_pbu_derivatives_frame(self, scan_id: str) -> dict[str, Any] | None:
+        path = self.root / "scans" / validated_id(scan_id) / "pbu-derivatives"
+        if not path.exists():
+            return None
+        if (path / "payload.json").stat().st_size > 32 * 1024:
+            raise ArchiveIntegrityError("PBU derivatives frame exceeds its size cap")
+        frame = self._read(path)
+        if not isinstance(frame, dict) or frame.get("scan_id") != scan_id:
+            raise ArchiveIntegrityError("invalid PBU derivatives frame")
+        return frame
+
     def scan_ids(self) -> tuple[str, ...]:
         directory = self.root / "scans"
         if not directory.exists():
