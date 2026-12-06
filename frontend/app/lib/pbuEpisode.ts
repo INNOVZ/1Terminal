@@ -41,6 +41,8 @@ export interface PbuShadowEpisode {
   prior_staging_cycles: number;
   be_stop_armed: boolean;
   be_simulated_r: number | null;
+  partial_t1_armed?: boolean;
+  partial_t1_be_simulated_r?: number | null;
   range_48h_pct?: number;
   drawdown_from_peak_pct: number;
   quote_volume_24h: number;

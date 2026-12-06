@@ -98,6 +98,7 @@ class PbuWatchPolicy:
     # Tier-A conviction telemetry thresholds (shadow-tracked alongside Tier-B)
     tier_a_max_volume_decay: Decimal = Decimal("0.70")
     be_shadow_trigger_r: Decimal = Decimal("0.75")
+    partial_t1_trigger_r: Decimal = Decimal("1.0")
     # Prior gainer / blow-off regime thresholds (Stage 0 early watch & legacy v2 tracks)
     min_prior_pump_pct: Decimal = Decimal("25.0")
     min_range_48h_pct: Decimal = Decimal("40.0")
@@ -411,6 +412,8 @@ class PbuWatchEpisode:
     prior_staging_cycles: int = 0
     be_stop_armed: bool = False
     be_simulated_r: Decimal | None = None
+    partial_t1_armed: bool = False
+    partial_t1_be_simulated_r: Decimal | None = None
     current_return_pct: Decimal = ZERO
     peak_mfe_pct: Decimal = ZERO
     worst_mae_pct: Decimal = ZERO
@@ -494,6 +497,12 @@ class PbuWatchEpisode:
             "be_stop_armed": self.be_stop_armed,
             "be_simulated_r": (
                 round(float(self.be_simulated_r), 3) if self.be_simulated_r is not None else None
+            ),
+            "partial_t1_armed": self.partial_t1_armed,
+            "partial_t1_be_simulated_r": (
+                round(float(self.partial_t1_be_simulated_r), 3)
+                if self.partial_t1_be_simulated_r is not None
+                else None
             ),
             "range_48h_pct": round(float(self.range_48h_pct), 2),
             "drawdown_from_peak_pct": round(float(self.drawdown_from_peak_pct), 2),
@@ -1950,11 +1959,32 @@ def advance_pbu_episode(
     mfe = ZERO if repaired_entry_gap else episode.peak_mfe_pct
     mae = ZERO if repaired_entry_gap else episode.worst_mae_pct
     latest_price = episode.latest_price
-    # Replay +0.75R breakeven shadow telemetry idempotently from bar 0 across `post_bars`, while
-    # preserving any terminal quote-triggered BE exit already locked on an earlier cycle.
+    # Replay +0.75R breakeven and 50% T1 (1.0R) partial + BE shadow telemetry idempotently from
+    # bar 0 across `outcome_path`, while preserving any terminal quote-triggered exit already locked.
     be_simulated_r: Decimal | None = episode.be_simulated_r
     be_stop_armed = episode.be_stop_armed if be_simulated_r is not None else False
     be_stop_px = episode.entry_price * (Decimal("1") - policy.friction_fraction)
+    partial_t1_be_simulated_r: Decimal | None = episode.partial_t1_be_simulated_r
+    partial_t1_armed = episode.partial_t1_armed if partial_t1_be_simulated_r is not None else False
+    t1_price = episode.entry_price * (
+        Decimal("1") - episode.risk_fraction * policy.partial_t1_trigger_r
+    )
+    t1_leg_r = _realized_r(
+        entry=episode.entry_price,
+        exit_price=t1_price,
+        risk_fraction=episode.risk_fraction,
+        friction_fraction=policy.friction_fraction,
+    )
+    half = Decimal("2")
+
+    def _blended_partial_r(rest_exit_px: Decimal) -> Decimal:
+        rest_r = _realized_r(
+            entry=episode.entry_price,
+            exit_price=rest_exit_px,
+            risk_fraction=episode.risk_fraction,
+            friction_fraction=policy.friction_fraction,
+        )
+        return ((t1_leg_r + rest_r) / half).quantize(Decimal("0.001"))
     trigger = episode.breakdown_trigger
     previous_close: Decimal | None = None
     if trigger and trigger.rule_version == BREAKDOWN_RULE_VERSION and not episode.breakdown_observation:
@@ -2014,6 +2044,27 @@ def advance_pbu_episode(
             ):
                 be_stop_armed = True
 
+        # Strictly causal 50% T1 (1.0R) partial + BE on remaining 50% shadow telemetry.
+        if partial_t1_be_simulated_r is None and episode.entry_price > ZERO and episode.risk_fraction > ZERO:
+            if not partial_t1_armed:
+                if bar.high >= episode.stop_price:
+                    partial_t1_be_simulated_r = _realized_r(
+                        entry=episode.entry_price,
+                        exit_price=episode.stop_price,
+                        risk_fraction=episode.risk_fraction,
+                        friction_fraction=policy.friction_fraction,
+                    )
+                elif bar.low <= episode.target_price:
+                    partial_t1_armed = True
+                    partial_t1_be_simulated_r = _blended_partial_r(episode.target_price)
+                elif bar.low <= t1_price:
+                    partial_t1_armed = True
+            else:
+                if bar.high >= be_stop_px:
+                    partial_t1_be_simulated_r = _blended_partial_r(be_stop_px)
+                elif bar.low <= episode.target_price:
+                    partial_t1_be_simulated_r = _blended_partial_r(episode.target_price)
+
         bar_ts = bar.closed_at.astimezone(UTC)
         hit_stop = bar.high >= episode.stop_price
         hit_target = bar.low <= episode.target_price
@@ -2063,6 +2114,10 @@ def advance_pbu_episode(
                 coverage_gap_reason=None,
                 be_stop_armed=be_stop_armed,
                 be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                partial_t1_armed=partial_t1_armed,
+                partial_t1_be_simulated_r=(
+                    partial_t1_be_simulated_r if partial_t1_be_simulated_r is not None else res_r
+                ),
                 evaluation_count=episode.evaluation_count + 1,
             )
         if hit_target:
@@ -2091,6 +2146,12 @@ def advance_pbu_episode(
                 coverage_gap_reason=None,
                 be_stop_armed=be_stop_armed,
                 be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                partial_t1_armed=partial_t1_armed,
+                partial_t1_be_simulated_r=(
+                    partial_t1_be_simulated_r
+                    if partial_t1_be_simulated_r is not None
+                    else _blended_partial_r(episode.target_price)
+                ),
                 evaluation_count=episode.evaluation_count + 1,
             )
 
@@ -2135,7 +2196,7 @@ def advance_pbu_episode(
         if q_ret < mae:
             mae = q_ret
         if outcome_minutes is None and ref_now < episode.expires_at and coverage_complete and bars_current_to_now:
-            # Lock quote-observed breakeven shadow exit immediately if already armed by a prior closed bar.
+            # Lock quote-observed breakeven & 50% T1+BE shadow exits immediately if already armed.
             if be_simulated_r is None and be_stop_armed and latest_price >= be_stop_px:
                 be_simulated_r = _realized_r(
                     entry=episode.entry_price,
@@ -2143,6 +2204,8 @@ def advance_pbu_episode(
                     risk_fraction=episode.risk_fraction,
                     friction_fraction=policy.friction_fraction,
                 )
+            if partial_t1_be_simulated_r is None and partial_t1_armed and latest_price >= be_stop_px:
+                partial_t1_be_simulated_r = _blended_partial_r(be_stop_px)
             if latest_price >= episode.stop_price:
                 res_r = _realized_r(
                     entry=episode.entry_price,
@@ -2167,6 +2230,10 @@ def advance_pbu_episode(
                     coverage_gap_reason=coverage_gap_reason,
                     be_stop_armed=be_stop_armed,
                     be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                    partial_t1_armed=partial_t1_armed,
+                    partial_t1_be_simulated_r=(
+                        partial_t1_be_simulated_r if partial_t1_be_simulated_r is not None else res_r
+                    ),
                     evaluation_count=episode.evaluation_count + 1,
                 )
             if latest_price <= episode.target_price:
@@ -2176,6 +2243,9 @@ def advance_pbu_episode(
                     risk_fraction=episode.risk_fraction,
                     friction_fraction=policy.friction_fraction,
                 )
+                if partial_t1_be_simulated_r is None:
+                    partial_t1_armed = True
+                    partial_t1_be_simulated_r = _blended_partial_r(latest_price)
                 return replace(
                     episode,
                     state=PbuWatchState.TARGET_REACHED,
@@ -2193,6 +2263,8 @@ def advance_pbu_episode(
                     coverage_gap_reason=coverage_gap_reason,
                     be_stop_armed=be_stop_armed,
                     be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+                    partial_t1_armed=partial_t1_armed,
+                    partial_t1_be_simulated_r=partial_t1_be_simulated_r,
                     evaluation_count=episode.evaluation_count + 1,
                 )
 
@@ -2246,6 +2318,8 @@ def advance_pbu_episode(
                 coverage_gap_reason=fail_reason,
                 be_stop_armed=be_stop_armed,
                 be_simulated_r=None,
+                partial_t1_armed=partial_t1_armed,
+                partial_t1_be_simulated_r=None,
                 evaluation_count=episode.evaluation_count + 1,
             )
         if expiry_sample is not None:
@@ -2268,6 +2342,12 @@ def advance_pbu_episode(
                 risk_fraction=episode.risk_fraction,
                 friction_fraction=policy.friction_fraction,
             )
+        if partial_t1_be_simulated_r is None:
+            if partial_t1_armed:
+                rest_px = be_stop_px if exit_px >= be_stop_px else exit_px
+                partial_t1_be_simulated_r = _blended_partial_r(rest_px)
+            else:
+                partial_t1_be_simulated_r = res_r
         return replace(
             episode,
             state=PbuWatchState.EXPIRED_24H,
@@ -2288,6 +2368,8 @@ def advance_pbu_episode(
             coverage_gap_reason=None,
             be_stop_armed=be_stop_armed,
             be_simulated_r=be_simulated_r if be_simulated_r is not None else res_r,
+            partial_t1_armed=partial_t1_armed,
+            partial_t1_be_simulated_r=partial_t1_be_simulated_r,
             evaluation_count=episode.evaluation_count + 1,
         )
 
@@ -2303,8 +2385,47 @@ def advance_pbu_episode(
         coverage_gap_reason=coverage_gap_reason,
         be_stop_armed=be_stop_armed,
         be_simulated_r=be_simulated_r,
+        partial_t1_armed=partial_t1_armed,
+        partial_t1_be_simulated_r=partial_t1_be_simulated_r,
         evaluation_count=episode.evaluation_count + 1,
     )
+
+
+PBU_RADAR_ARM_MIN_MEASURED = 30
+PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT = 60.0
+PBU_RADAR_ARM_MIN_PROFIT_FACTOR = 1.75
+
+
+def is_pbu_tier_a_blowoff(episode: PbuWatchEpisode) -> bool:
+    """Empirically validated high-conviction PBU cohort (TIER A + >=20% 72h pump + no >=+3pp rebound)."""
+    return (
+        episode.conviction_tier == "tier_a"
+        and has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
+        and (
+            episode.rel_ret_6h_vs_btc is None
+            or episode.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
+        )
+    )
+
+
+def _summarize_r_overlay(measured: Sequence[PbuWatchEpisode], attr: str) -> dict[str, Any]:
+    values = [val for e in measured if (val := getattr(e, attr)) is not None]
+    positive = sum(1 for v in values if v > ZERO)
+    breakeven = sum(1 for v in values if v == ZERO)
+    pos_r = sum((v for v in values if v > ZERO), ZERO)
+    neg_r = abs(sum((v for v in values if v < ZERO), ZERO))
+    profit_factor = round(float(pos_r / neg_r), 3) if neg_r > ZERO else None
+    mean_r = round(float(sum(values, ZERO) / len(values)), 3) if values else None
+    sum_r = round(float(sum(values, ZERO)), 3) if values else 0.0
+    return {
+        "measured_count": len(values),
+        "positive_resolved": positive,
+        "breakeven_resolved": breakeven,
+        "positive_rate_pct": round(positive / len(values) * 100.0, 1) if values else None,
+        "mean_r": mean_r,
+        "cumulative_r": sum_r,
+        "profit_factor": profit_factor,
+    }
 
 
 def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
@@ -2350,11 +2471,13 @@ def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
         "mean_realized_r": mean_r,
         "cumulative_realized_r": sum_r,
         "profit_factor": profit_factor,
+        "be_075r": _summarize_r_overlay(measured, "be_simulated_r"),
+        "partial50_t1_be": _summarize_r_overlay(measured, "partial_t1_be_simulated_r"),
     }
 
 
 def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
-    """Compute overall, per-track, and per-conviction-tier shadow performance summary."""
+    """Compute overall, per-track, per-conviction-tier, quality-cohort, and graduation summaries."""
     by_track = {
         track.value: _summarize_subset([e for e in episodes if e.track is track])
         for track in PbuTrack
@@ -2363,10 +2486,47 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         tier: _summarize_subset([e for e in episodes if e.conviction_tier == tier])
         for tier in ("tier_a", "tier_b")
     }
+    tier_a_blowoff = _summarize_subset([e for e in episodes if is_pbu_tier_a_blowoff(e)])
+    by_quality = {
+        "tier_a_blowoff": tier_a_blowoff,
+        "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
+    }
+    measured = int(tier_a_blowoff["measured_count"])
+    wr = tier_a_blowoff["positive_rate_pct"]
+    pf = tier_a_blowoff["profit_factor"]
+    edge_ok = (
+        wr is not None
+        and wr >= PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT
+        and (pf is None or pf >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR)
+        and int(tier_a_blowoff["positive_resolved"]) > 0
+    )
+    ready = measured >= PBU_RADAR_ARM_MIN_MEASURED and edge_ok
+    graduation_readiness = {
+        "cohort": "tier_a_blowoff",
+        "criteria": "tier_a + pre_peak_pump_pct >= 20% + rel_ret_6h_vs_btc < +3pp",
+        "min_required_measured": PBU_RADAR_ARM_MIN_MEASURED,
+        "min_positive_rate_pct": PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT,
+        "min_profit_factor": PBU_RADAR_ARM_MIN_PROFIT_FACTOR,
+        "measured_count": measured,
+        "remaining_for_sample": max(0, PBU_RADAR_ARM_MIN_MEASURED - measured),
+        "baseline_positive_rate_pct": wr,
+        "baseline_profit_factor": pf,
+        "be_075r_profit_factor": tier_a_blowoff["be_075r"]["profit_factor"],
+        "partial50_t1_be_positive_rate_pct": tier_a_blowoff["partial50_t1_be"]["positive_rate_pct"],
+        "partial50_t1_be_profit_factor": tier_a_blowoff["partial50_t1_be"]["profit_factor"],
+        "ready_for_dedicated_radar_arm": ready,
+        "status": (
+            "ready_for_flag_review"
+            if ready
+            else ("collecting_sample" if measured < PBU_RADAR_ARM_MIN_MEASURED else "below_edge_threshold")
+        ),
+    }
     return {
         "validation_status": "shadow_research_only",
         "live_radar_unaffected": True,
         **_summarize_subset(episodes),
         "by_track": by_track,
         "by_tier": by_tier,
+        "by_quality": by_quality,
+        "graduation_readiness": graduation_readiness,
     }

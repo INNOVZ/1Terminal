@@ -452,6 +452,22 @@ export default function PbuEpisodePanel({
       ? "Complete to last evaluation"
       : episode.coverage_gap_reason?.replaceAll("_", " ") ?? "Incomplete"],
   ];
+  if (episode.be_simulated_r !== null && episode.be_simulated_r !== undefined) {
+    telemetryRows.push([
+      "Shadow BE @ +0.75R",
+      `${episode.be_simulated_r > 0 ? "+" : ""}${episode.be_simulated_r.toFixed(2)}R`,
+    ]);
+  } else if (episode.be_stop_armed) {
+    telemetryRows.push(["Shadow BE @ +0.75R", "Armed (stop at BE)"]);
+  }
+  if (episode.partial_t1_be_simulated_r !== null && episode.partial_t1_be_simulated_r !== undefined) {
+    telemetryRows.push([
+      "Shadow 50% T1 + BE",
+      `${episode.partial_t1_be_simulated_r > 0 ? "+" : ""}${episode.partial_t1_be_simulated_r.toFixed(2)}R`,
+    ]);
+  } else if (episode.partial_t1_armed) {
+    telemetryRows.push(["Shadow 50% T1 + BE", "T1 taken · rest at BE"]);
+  }
   if (resolved) {
     telemetryRows.push(["Modeled result", episode.realized_r === null ? "Unavailable" : `${episode.realized_r.toFixed(2)}R`]);
     if (episode.resolved_price_as_of) telemetryRows.push(["Exit observed", utc(episode.resolved_price_as_of)]);

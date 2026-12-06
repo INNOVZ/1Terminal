@@ -34,6 +34,16 @@ export interface PbuStageCandidate {
   conviction_tier: string | null;
 }
 
+interface PbuOverlaySummary {
+  measured_count: number;
+  positive_resolved: number;
+  breakeven_resolved: number;
+  positive_rate_pct: number | null;
+  mean_r: number | null;
+  cumulative_r: number;
+  profit_factor: number | null;
+}
+
 interface PbuTierSummary {
   active_count: number;
   resolved_count: number;
@@ -41,8 +51,28 @@ interface PbuTierSummary {
   positive_resolved: number;
   positive_rate_pct: number | null;
   total_realized_r?: number;
+  cumulative_realized_r?: number;
   mean_realized_r: number | null;
   profit_factor?: number | null;
+  be_075r?: PbuOverlaySummary;
+  partial50_t1_be?: PbuOverlaySummary;
+}
+
+interface PbuGraduationReadiness {
+  cohort: string;
+  criteria: string;
+  min_required_measured: number;
+  min_positive_rate_pct: number;
+  min_profit_factor: number;
+  measured_count: number;
+  remaining_for_sample: number;
+  baseline_positive_rate_pct: number | null;
+  baseline_profit_factor: number | null;
+  be_075r_profit_factor: number | null;
+  partial50_t1_be_positive_rate_pct: number | null;
+  partial50_t1_be_profit_factor: number | null;
+  ready_for_dedicated_radar_arm: boolean;
+  status: string;
 }
 
 interface PbuSummary extends PbuTierSummary {
@@ -52,6 +82,8 @@ interface PbuSummary extends PbuTierSummary {
   invalidated: number;
   be_total_r?: number | null;
   by_tier?: Record<string, PbuTierSummary>;
+  by_quality?: Record<string, PbuTierSummary>;
+  graduation_readiness?: PbuGraduationReadiness;
 }
 
 interface PbuLatestCycle {
@@ -160,6 +192,8 @@ export default function ShadowShortWatchSection() {
   const stats = data?.summary;
   const tierA = stats?.by_tier?.tier_a;
   const tierB = stats?.by_tier?.tier_b;
+  const tierABlowoff = stats?.by_quality?.tier_a_blowoff;
+  const grad = stats?.graduation_readiness;
   const latest = data?.latest_cycle;
 
   const avgActiveRet = useMemo(() => {
@@ -354,6 +388,20 @@ export default function ShadowShortWatchSection() {
             {tierA?.positive_rate_pct != null ? `A WR ${tierA.positive_rate_pct.toFixed(0)}%` : "24h window live"}
           </div>
         </div>
+
+        <div style={{ padding: "14px", borderRadius: "10px", background: "rgba(255,255,255,0.03)", border: "1px solid rgba(167, 139, 250, 0.25)" }}>
+          <div style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 700, textTransform: "uppercase" }}>
+            Radar Arm Readiness
+          </div>
+          <div style={{ fontSize: "16px", fontWeight: 800, color: grad?.ready_for_dedicated_radar_arm ? "#34d399" : "#facc15", marginTop: "6px" }}>
+            {grad ? `${grad.measured_count}/${grad.min_required_measured} TIER A Blow-Off` : "Collecting"}
+          </div>
+          <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "4px" }}>
+            {tierABlowoff?.profit_factor != null ? `Base PF ${tierABlowoff.profit_factor.toFixed(2)}` : "Base PF —"}
+            {tierABlowoff?.be_075r?.profit_factor != null ? ` · BE ${tierABlowoff.be_075r.profit_factor.toFixed(2)}` : ""}
+            {tierABlowoff?.partial50_t1_be?.profit_factor != null ? ` · T1 ${tierABlowoff.partial50_t1_be.profit_factor.toFixed(2)}` : ""}
+          </div>
+        </div>
       </div>
 
       {/* Active Confirmed Shadow Shorts */}
@@ -510,6 +558,9 @@ export default function ShadowShortWatchSection() {
                       {ep.be_stop_armed && (
                         <span style={{ color: "#38bdf8", fontWeight: 700 }}>BE Armed</span>
                       )}
+                      {ep.partial_t1_armed && (
+                        <span style={{ color: "#34d399", fontWeight: 700 }}>50% T1 Taken</span>
+                      )}
                     </div>
                     <Link
                       href={pbuEpisodeHref(ep.episode_id)}
@@ -601,6 +652,7 @@ export default function ShadowShortWatchSection() {
                     <th style={{ padding: "10px 10px" }}>Outcome</th>
                     <th style={{ padding: "10px 10px" }}>Realized R</th>
                     <th style={{ padding: "10px 10px" }}>BE Shadow R</th>
+                    <th style={{ padding: "10px 10px" }}>50% T1+BE R</th>
                     <th style={{ padding: "10px 10px" }}>MFE / MAE</th>
                     <th style={{ padding: "10px 14px", textAlign: "right" }}>Chart</th>
                   </tr>
@@ -627,6 +679,22 @@ export default function ShadowShortWatchSection() {
                         </td>
                         <td style={{ padding: "10px 10px", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
                           {ep.be_simulated_r != null ? `${ep.be_simulated_r > 0 ? "+" : ""}${ep.be_simulated_r.toFixed(3)}R` : "—"}
+                        </td>
+                        <td
+                          style={{
+                            padding: "10px 10px",
+                            fontFamily: "var(--font-mono)",
+                            color:
+                              ep.partial_t1_be_simulated_r == null
+                                ? "var(--text-muted)"
+                                : ep.partial_t1_be_simulated_r > 0
+                                  ? "#34d399"
+                                  : "#f87171",
+                          }}
+                        >
+                          {ep.partial_t1_be_simulated_r != null
+                            ? `${ep.partial_t1_be_simulated_r > 0 ? "+" : ""}${ep.partial_t1_be_simulated_r.toFixed(3)}R`
+                            : "—"}
                         </td>
                         <td style={{ padding: "10px 10px", fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
                           +{ep.peak_mfe_pct.toFixed(1)}% / {ep.worst_mae_pct.toFixed(1)}%

@@ -169,6 +169,10 @@ class PostBlowoffUnwindWatchStore:
             "be_simulated_r": (
                 str(ep.be_simulated_r) if ep.be_simulated_r is not None else None
             ),
+            "partial_t1_armed": ep.partial_t1_armed,
+            "partial_t1_be_simulated_r": (
+                str(ep.partial_t1_be_simulated_r) if ep.partial_t1_be_simulated_r is not None else None
+            ),
             "current_return_pct": str(ep.current_return_pct),
             "peak_mfe_pct": str(ep.peak_mfe_pct),
             "worst_mae_pct": str(ep.worst_mae_pct),
@@ -272,6 +276,12 @@ class PostBlowoffUnwindWatchStore:
             be_stop_armed=bool(d.get("be_stop_armed", False)),
             be_simulated_r=(
                 Decimal(str(d["be_simulated_r"])) if d.get("be_simulated_r") is not None else None
+            ),
+            partial_t1_armed=bool(d.get("partial_t1_armed", False)),
+            partial_t1_be_simulated_r=(
+                Decimal(str(d["partial_t1_be_simulated_r"]))
+                if d.get("partial_t1_be_simulated_r") is not None
+                else None
             ),
             current_return_pct=Decimal(str(d.get("current_return_pct", "0"))),
             peak_mfe_pct=Decimal(str(d.get("peak_mfe_pct", "0"))),

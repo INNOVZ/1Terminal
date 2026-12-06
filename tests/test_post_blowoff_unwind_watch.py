@@ -2226,6 +2226,17 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         assert snap3["resolved"][0]["watchlist_status"] == "resolved"
         assert snap3["summary"]["target_reached"] == 1
         assert snap3["summary"]["by_tier"]["tier_a"]["positive_rate_pct"] == 100.0
+        assert snap3["resolved"][0]["partial_t1_armed"] is True
+        assert snap3["resolved"][0]["partial_t1_be_simulated_r"] is not None
+        assert snap3["resolved"][0]["partial_t1_be_simulated_r"] > 0
+        assert snap3["summary"]["partial50_t1_be"]["measured_count"] == 1
+        assert snap3["summary"]["be_075r"]["measured_count"] == 1
+        assert (
+            snap3["summary"]["by_quality"]["tier_a_blowoff"]["measured_count"]
+            + snap3["summary"]["by_quality"]["other"]["measured_count"]
+            == 1
+        )
+        assert snap3["summary"]["graduation_readiness"]["status"] == "collecting_sample"
         resolved_detail = await client.get(detail_url)
         assert resolved_detail.status_code == 200
         assert resolved_detail.json()["episode"] == snap3["resolved"][0]
@@ -2656,3 +2667,232 @@ async def test_pbu_excludes_collapsed_priority_and_preserves_14d_diagnostics(tmp
     assert p14 == D("150.00")
     assert dd14 == D("-44.00")
     assert pos14 is not None and D("0.25") <= pos14 <= D("0.30")
+
+
+def test_pbu_partial_t1_be_causal_exit_telemetry_and_sqlite_roundtrip(tmp_path: Path) -> None:
+    """Verify strictly causal 50% T1 (1.0R) partial + BE on rest across all barrier paths & legacy DB rows."""
+    import json
+    import sqlite3
+
+    from algotrader.domain.post_blowoff_unwind_watch import PbuWatchEpisode
+
+    def _bar(idx: int, *, high: str, low: str, close: str) -> Candle:
+        opened = T0 + timedelta(hours=idx)
+        return Candle(
+            opened_at=opened,
+            closed_at=opened + timedelta(hours=1) - timedelta(milliseconds=1),
+            open=D(close),
+            high=D(high),
+            low=D(low),
+            close=D(close),
+            volume=D("1000"),
+            closed=True,
+        )
+
+    base_ep = PbuWatchEpisode(
+        episode_id="t1-ep-base",
+        symbol="T1USDT",
+        base_asset="T1",
+        state=PbuWatchState.WATCHING,
+        enrolled_at=T0,
+        expires_at=T0 + timedelta(hours=24),
+        updated_at=T0,
+        entry_price=D("1.0000"),
+        stop_price=D("1.1000"),
+        target_price=D("0.8000"),
+        atr_1h=D("0.03"),
+        risk_fraction=D("0.10"),
+        range_48h_pct=D("40.0"),
+        drawdown_from_peak_pct=D("-20.0"),
+        pos_in_range_48h=D("0.25"),
+        quote_volume_24h=D("50000000"),
+        latest_price=D("1.0000"),
+        track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+        conviction_tier="tier_a",
+        pre_peak_pump_pct=D("35.0"),
+        rel_ret_6h_vs_btc=D("-1.5"),
+    )
+
+    # Path 1: T1 (0.90) reached on bar 0 -> rebound through BE (0.998) & stop (1.10) on bar 1.
+    # Baseline stops at -1.020R, BE@0.75R exits 0.000R, 50% T1+BE locks +0.490R!
+    ep_giveback = advance_pbu_episode(
+        base_ep,
+        now=T0 + timedelta(hours=2),
+        quote=_quote("T1USDT", "1.1000", now=T0 + timedelta(hours=2)),
+        closed_1h_bars=[
+            _bar(0, high="1.0100", low="0.8950", close="0.9100"),
+            _bar(1, high="1.1100", low="0.9000", close="1.1000"),
+        ],
+    )
+    assert ep_giveback.state is PbuWatchState.STOP_BREACHED
+    assert ep_giveback.realized_r == D("-1.020")
+    assert ep_giveback.be_stop_armed is True
+    assert ep_giveback.be_simulated_r == D("0.000")
+    assert ep_giveback.partial_t1_armed is True
+    assert ep_giveback.partial_t1_be_simulated_r == D("0.490")
+
+    # Path 2: T1 hit on bar 0, T2 (0.80) hit on bar 1 -> blended (+0.98 + +1.98) / 2 = +1.480R.
+    ep_runner = advance_pbu_episode(
+        replace(base_ep, episode_id="t1-ep-runner"),
+        now=T0 + timedelta(hours=2),
+        quote=_quote("T1USDT", "0.8000", now=T0 + timedelta(hours=2)),
+        closed_1h_bars=[
+            _bar(0, high="1.0100", low="0.8950", close="0.9050"),
+            _bar(1, high="0.9200", low="0.7900", close="0.8000"),
+        ],
+    )
+    assert ep_runner.state is PbuWatchState.TARGET_REACHED
+    assert ep_runner.realized_r == D("1.980")
+    assert ep_runner.partial_t1_armed is True
+    assert ep_runner.partial_t1_be_simulated_r == D("1.480")
+
+    # Path 3: Stop hit BEFORE T1 -> full stop -1.020R, partial_t1_armed stays False.
+    ep_stop = advance_pbu_episode(
+        replace(base_ep, episode_id="t1-ep-stop"),
+        now=T0 + timedelta(hours=1),
+        quote=_quote("T1USDT", "1.1000", now=T0 + timedelta(hours=1)),
+        closed_1h_bars=[_bar(0, high="1.1050", low="0.9500", close="1.1000")],
+    )
+    assert ep_stop.state is PbuWatchState.STOP_BREACHED
+    assert ep_stop.partial_t1_armed is False
+    assert ep_stop.partial_t1_be_simulated_r == D("-1.020")
+
+    # Path 4: T1 hit on bar 0, then drifts to +1.5R (0.85) at 24h expiry -> (+0.98 + +1.48)/2 = +1.230R.
+    bars_24h = [_bar(0, high="1.0100", low="0.8950", close="0.9000")] + [
+        _bar(i, high="0.9500", low="0.8400", close="0.8500") for i in range(1, 24)
+    ]
+    ep_exp = advance_pbu_episode(
+        replace(base_ep, episode_id="t1-ep-exp"),
+        now=T0 + timedelta(hours=24),
+        quote=_quote("T1USDT", "0.8500", now=T0 + timedelta(hours=24)),
+        closed_1h_bars=bars_24h,
+    )
+    assert ep_exp.state is PbuWatchState.EXPIRED_24H
+    assert ep_exp.realized_r == D("1.480")
+    assert ep_exp.partial_t1_armed is True
+    assert ep_exp.partial_t1_be_simulated_r == D("1.230")
+
+    # Path 5: SQLite round-trip + legacy JSON payload missing partial_t1_* keys
+    db = tmp_path / "partial_t1.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    store.save_cycle(
+        {"cycle_id": "c1", "evaluated_at": T0.isoformat()},
+        [ep_giveback, ep_runner, ep_stop, ep_exp],
+    )
+    loaded = store.get_episode("t1-ep-giveback") or store.get_episode("t1-ep-base")
+    assert loaded is not None
+    assert loaded.partial_t1_armed is True
+    assert loaded.partial_t1_be_simulated_r == D("0.490")
+
+    # Simulate legacy SQLite row without partial_t1_* keys
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT payload FROM pbu_shadow_episodes WHERE episode_id = ?",
+            ("t1-ep-stop",),
+        ).fetchone()
+        assert row is not None
+        legacy_obj = json.loads(row[0])
+        legacy_obj.pop("partial_t1_armed", None)
+        legacy_obj.pop("partial_t1_be_simulated_r", None)
+        conn.execute(
+            "UPDATE pbu_shadow_episodes SET payload = ? WHERE episode_id = ?",
+            (json.dumps(legacy_obj), "t1-ep-stop"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    legacy_loaded = store.get_episode("t1-ep-stop")
+    assert legacy_loaded is not None
+    assert legacy_loaded.partial_t1_armed is False
+    assert legacy_loaded.partial_t1_be_simulated_r is None
+
+
+def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
+    """Verify by_quality.tier_a_blowoff, be_075r / partial50_t1_be overlays, and graduation_readiness gate."""
+    from algotrader.domain.post_blowoff_unwind_watch import (
+        PbuWatchEpisode,
+        is_pbu_tier_a_blowoff,
+        summarize_pbu_episodes,
+    )
+
+    def _ep(
+        idx: int,
+        *,
+        tier: str = "tier_a",
+        pump: str = "45.0",
+        rel6h: str | None = "-2.0",
+        realized_r: str = "1.500",
+        be_r: str = "1.500",
+        t1_r: str = "1.250",
+        state: PbuWatchState = PbuWatchState.EXPIRED_24H,
+    ) -> PbuWatchEpisode:
+        return PbuWatchEpisode(
+            episode_id=f"sum-{idx}",
+            symbol=f"S{idx}USDT",
+            base_asset=f"S{idx}",
+            state=state,
+            enrolled_at=T0,
+            expires_at=T0 + timedelta(hours=24),
+            updated_at=T0 + timedelta(hours=24),
+            entry_price=D("1.0"),
+            stop_price=D("1.1"),
+            target_price=D("0.8"),
+            atr_1h=D("0.03"),
+            risk_fraction=D("0.10"),
+            range_48h_pct=D("40.0"),
+            drawdown_from_peak_pct=D("-20.0"),
+            pos_in_range_48h=D("0.25"),
+            quote_volume_24h=D("50000000"),
+            latest_price=D("0.85"),
+            track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+            conviction_tier=tier,
+            pre_peak_pump_pct=D(pump),
+            rel_ret_6h_vs_btc=D(rel6h) if rel6h is not None else None,
+            be_stop_armed=D(be_r) >= D("0"),
+            be_simulated_r=D(be_r),
+            partial_t1_armed=D(t1_r) > D("0"),
+            partial_t1_be_simulated_r=D(t1_r),
+            resolved_at=T0 + timedelta(hours=24),
+            resolved_price=D("0.85"),
+            resolved_return_pct=D("15.0") if D(realized_r) > D("0") else D("-10.0"),
+            realized_r=D(realized_r),
+        )
+
+    # Cohort membership checks
+    assert is_pbu_tier_a_blowoff(_ep(0, tier="tier_a", pump="25.0", rel6h="-1.0")) is True
+    assert is_pbu_tier_a_blowoff(_ep(1, tier="tier_b", pump="45.0", rel6h="-1.0")) is False
+    assert is_pbu_tier_a_blowoff(_ep(2, tier="tier_a", pump="15.0", rel6h="-1.0")) is False
+    assert is_pbu_tier_a_blowoff(_ep(3, tier="tier_a", pump="45.0", rel6h="3.5")) is False
+
+    # Small sample (n=3 tier_a_blowoff + 1 other) -> collecting_sample, overlays computed accurately
+    small = [
+        _ep(1, realized_r="-1.020", be_r="0.000", t1_r="0.490", state=PbuWatchState.STOP_BREACHED),
+        _ep(2, realized_r="1.980", be_r="1.980", t1_r="1.480", state=PbuWatchState.TARGET_REACHED),
+        _ep(3, realized_r="-1.020", be_r="-1.020", t1_r="-1.020", state=PbuWatchState.STOP_BREACHED),
+        _ep(4, tier="tier_b", realized_r="-1.020", be_r="-1.020", t1_r="-1.020", state=PbuWatchState.STOP_BREACHED),
+    ]
+    s_small = summarize_pbu_episodes(small)
+    q = s_small["by_quality"]["tier_a_blowoff"]
+    assert q["measured_count"] == 3
+    assert q["be_075r"]["breakeven_resolved"] == 1
+    assert q["be_075r"]["profit_factor"] == round(1.980 / 1.020, 3)
+    assert q["partial50_t1_be"]["positive_resolved"] == 2
+    assert q["partial50_t1_be"]["positive_rate_pct"] == 66.7
+    assert q["partial50_t1_be"]["profit_factor"] == round((0.490 + 1.480) / 1.020, 3)
+    assert s_small["graduation_readiness"]["status"] == "collecting_sample"
+    assert s_small["graduation_readiness"]["remaining_for_sample"] == 27
+    assert s_small["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
+
+    # Sufficient sample (n=30 tier_a_blowoff: 22 wins @ +1.5R, 8 stops @ -1.0R -> 73.3% WR, PF 4.125)
+    ready_eps = [
+        _ep(i, realized_r="1.500", be_r="1.500", t1_r="1.250") for i in range(22)
+    ] + [
+        _ep(100 + i, realized_r="-1.000", be_r="-1.000", t1_r="-1.000", state=PbuWatchState.STOP_BREACHED)
+        for i in range(8)
+    ]
+    s_ready = summarize_pbu_episodes(ready_eps)
+    assert s_ready["graduation_readiness"]["measured_count"] == 30
+    assert s_ready["graduation_readiness"]["remaining_for_sample"] == 0
+    assert s_ready["graduation_readiness"]["ready_for_dedicated_radar_arm"] is True
+    assert s_ready["graduation_readiness"]["status"] == "ready_for_flag_review"
