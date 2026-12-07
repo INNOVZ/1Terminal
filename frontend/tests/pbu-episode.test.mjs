@@ -238,3 +238,52 @@ test("pbuEffectiveChecklist and pbuStageChecklist return 5 explicit verification
   assert.equal(stageChecks[1].passed, false);
   assert.equal(stageChecks[3].status, "unknown");
 });
+
+test("dead-cat bounces below +15% net 72h pump are excluded from Watchlist sidebar", () => {
+  const now = Date.parse("2026-12-07T14:05:00+00:00");
+  const dcbEpisode = {
+    ...baseEpisode,
+    episode_id: "xpl-dcb",
+    symbol: "XPLUSDT",
+    enrolled_at: "2026-12-07T13:03:00+00:00",
+    expires_at: "2026-12-08T13:03:00+00:00",
+    updated_at: "2026-12-07T14:03:00+00:00",
+    pre_peak_pump_pct: 20.9,
+    net_pump_vs_72h_open_pct: -39.7,
+    radar_lane: "WATCHLIST",
+  };
+  const trueBlowoffEpisode = {
+    ...baseEpisode,
+    episode_id: "strk-true",
+    symbol: "STRKUSDT",
+    enrolled_at: "2026-12-07T13:03:00+00:00",
+    expires_at: "2026-12-08T13:03:00+00:00",
+    updated_at: "2026-12-07T14:03:00+00:00",
+    pre_peak_pump_pct: 65.0,
+    net_pump_vs_72h_open_pct: 48.0,
+    radar_lane: "WATCHLIST",
+  };
+  const dcbStage = {
+    symbol: "EVAAUSDT",
+    stage: "exhaustion_staging",
+    reason: "awaiting_ordered_ema20_retest",
+    observed_at: "2026-12-07T14:03:00+00:00",
+    expires_at: "2026-12-07T15:18:00+00:00",
+    radar_lane: "WATCHLIST",
+    conviction_tier: "tier_a",
+    pre_peak_pump_pct: 97.3,
+    net_pump_vs_72h_open_pct: -69.3,
+    below_ema80: true,
+    volume_decay_ratio: 0.37,
+    rsi_1h: 37.8,
+    drawdown_from_peak_pct: -28.7,
+    rel_ret_6h_vs_btc: -6.2,
+    last_price: 0.434,
+    ema20_1h: 0.445,
+  };
+  assert.equal(isPbuMainWatchlistEpisode(dcbEpisode), false);
+  assert.equal(isPbuMainWatchlistEpisode(trueBlowoffEpisode), true);
+  assert.equal(isPbuMainWatchlistStage(dcbStage), false);
+  const cards = rankPbuWatchlistCards([dcbEpisode, trueBlowoffEpisode], [dcbStage], [], now);
+  assert.deepEqual(cards.map((c) => c.symbol), ["STRKUSDT"]);
+});

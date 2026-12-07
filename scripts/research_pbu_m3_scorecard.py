@@ -25,8 +25,12 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
     PBU_EMA20_DIST_CAP_SHADOW_PCT,
     PBU_EMA20_DIST_FORMULA_SPEC,
+    PBU_NET_PUMP_FORMULA_SPEC,
+    PBU_NET_PUMP_VS_72H_OPEN_MIN_PCT,
     PBU_PARTIAL_25R_COMPLETE_STATES,
+    PBU_PEAK_VS_98H_HIGH_MIN_RATIO,
     compute_pbu_conviction_score_raw_fields,
+    has_verified_pbu_net_pump,
     has_verified_pbu_prior_pump,
     passes_pbu_breadth_cap,
     passes_pbu_ema20_distance_cap,
@@ -337,6 +341,44 @@ def _summarize_closed_4h_ema50_challenger(episodes: Sequence[Mapping[str, Any]])
     }
 
 
+def _summarize_net_pump_challenger(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Read-only dead-cat-bounce filter study: true net 72h pump (>=15%) & 98h peak ratio (>=0.90)."""
+    net_ge_15 = [
+        ep
+        for ep in episodes
+        if has_verified_pbu_net_pump(ep.get("net_pump_vs_72h_open_pct")) is True
+    ]
+    net_lt_15 = [
+        ep
+        for ep in episodes
+        if has_verified_pbu_net_pump(ep.get("net_pump_vs_72h_open_pct")) is False
+    ]
+    peak98_ge_90 = [
+        ep
+        for ep in episodes
+        if (ratio := _as_float(ep.get("peak_vs_98h_high_ratio"))) is not None
+        and ratio >= float(PBU_PEAK_VS_98H_HIGH_MIN_RATIO)
+    ]
+    net_ge_15_and_ema20_le_6 = [
+        ep
+        for ep in net_ge_15
+        if passes_pbu_ema20_distance_cap(ep.get("dist_below_1h_ema20_pct")) is True
+    ]
+    recorded = len(net_ge_15) + len(net_lt_15)
+    return {
+        "read_only": True,
+        "formula_spec": PBU_NET_PUMP_FORMULA_SPEC,
+        "min_net_pump_vs_72h_open_pct": float(PBU_NET_PUMP_VS_72H_OPEN_MIN_PCT),
+        "min_peak_vs_98h_high_ratio": float(PBU_PEAK_VS_98H_HIGH_MIN_RATIO),
+        "recorded_tier_a_count": recorded,
+        "untracked_legacy_tier_a_count": len(episodes) - recorded,
+        "tier_a_net_pump_ge_15": _summarize_cohort_m3a(net_ge_15),
+        "tier_a_net_pump_lt_15_dcb": _summarize_cohort_m3a(net_lt_15),
+        "tier_a_peak_vs_98h_ge_090": _summarize_cohort_m3a(peak98_ge_90),
+        "tier_a_net_pump_ge_15_and_ema20_le_6": _summarize_cohort_m3a(net_ge_15_and_ema20_le_6),
+    }
+
+
 def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     tier_a = [ep for ep in episodes if _is_tier_a_blowoff(ep)]
     tier_b = [ep for ep in episodes if _is_tier_b_blowoff(ep)]
@@ -396,6 +438,7 @@ def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "challenger_25r_exit_read_only": _summarize_challenger_25r_exit(tier_a),
         "breadth_challenger_read_only": _summarize_breadth_challenger(tier_a),
         "closed_4h_ema50_challenger_read_only": _summarize_closed_4h_ema50_challenger(tier_a),
+        "net_pump_challenger_read_only": _summarize_net_pump_challenger(tier_a),
         "ema20_dist_challenger_spec": {
             "formula_spec": PBU_EMA20_DIST_FORMULA_SPEC,
             "threshold_pct": float(PBU_EMA20_DIST_CAP_SHADOW_PCT),

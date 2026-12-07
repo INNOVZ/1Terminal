@@ -149,6 +149,16 @@ class PostBlowoffUnwindWatchStore:
             "peak_price": str(ep.peak_price),
             "hours_since_peak": ep.hours_since_peak,
             "pre_peak_pump_pct": str(ep.pre_peak_pump_pct),
+            "net_pump_vs_72h_open_pct": (
+                str(ep.net_pump_vs_72h_open_pct)
+                if ep.net_pump_vs_72h_open_pct is not None
+                else None
+            ),
+            "peak_vs_98h_high_ratio": (
+                str(ep.peak_vs_98h_high_ratio)
+                if ep.peak_vs_98h_high_ratio is not None
+                else None
+            ),
             "breakdown_rvol_12h": (
                 str(ep.breakdown_rvol_12h) if ep.breakdown_rvol_12h is not None else None
             ),
@@ -283,6 +293,16 @@ class PostBlowoffUnwindWatchStore:
             peak_price=Decimal(str(d.get("peak_price", "0"))),
             hours_since_peak=int(d.get("hours_since_peak", 0)),
             pre_peak_pump_pct=Decimal(str(d.get("pre_peak_pump_pct", "0"))),
+            net_pump_vs_72h_open_pct=(
+                Decimal(str(d["net_pump_vs_72h_open_pct"]))
+                if d.get("net_pump_vs_72h_open_pct") is not None
+                else None
+            ),
+            peak_vs_98h_high_ratio=(
+                Decimal(str(d["peak_vs_98h_high_ratio"]))
+                if d.get("peak_vs_98h_high_ratio") is not None
+                else None
+            ),
             breakdown_rvol_12h=(
                 Decimal(str(d["breakdown_rvol_12h"]))
                 if d.get("breakdown_rvol_12h") is not None

@@ -30,6 +30,11 @@ export interface PbuShadowEpisode {
   peak_price: number;
   hours_since_peak: number;
   pre_peak_pump_pct: number;
+  net_pump_vs_72h_open_pct?: number | null;
+  peak_vs_98h_high_ratio?: number | null;
+  true_net_pump_ge_15?: boolean | null;
+  dist_below_1h_ema20_pct?: number | null;
+  ema20_dist_le_6?: boolean | null;
   htf_pump_14d_pct?: number | null;
   htf_dd_14d_pct?: number | null;
   htf_pos_14d?: number | null;
@@ -124,6 +129,11 @@ export interface PbuWatchlistStage {
   risk_reward_ratio?: number | null;
   conviction_tier?: "tier_a" | "tier_b" | string | null;
   pre_peak_pump_pct?: number | null;
+  net_pump_vs_72h_open_pct?: number | null;
+  peak_vs_98h_high_ratio?: number | null;
+  true_net_pump_ge_15?: boolean | null;
+  dist_below_1h_ema20_pct?: number | null;
+  ema20_dist_le_6?: boolean | null;
   htf_pump_14d_pct?: number | null;
   htf_dd_14d_pct?: number | null;
   htf_pos_14d?: number | null;
@@ -141,7 +151,12 @@ export interface PbuWatchlistStage {
   gates_total?: number;
 }
 
+function isDeadCatBounceBelowNet72hPump(netPump72h?: number | null): boolean {
+  return typeof netPump72h === "number" && Number.isFinite(netPump72h) && netPump72h < 15;
+}
+
 export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
+  if (isDeadCatBounceBelowNet72hPump(episode.net_pump_vs_72h_open_pct)) return false;
   return episode.state === "watching" && episode.direction === "short"
     && episode.shadow_only === true && episode.coverage_complete === true
     && episode.radar_lane === "WATCHLIST";
@@ -156,6 +171,7 @@ export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
   if (stage.stage !== "exhaustion_staging") return false;
   if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
   if (!hasVerifiedPbuPriorPump(stage.pre_peak_pump_pct)) return false;
+  if (isDeadCatBounceBelowNet72hPump(stage.net_pump_vs_72h_open_pct)) return false;
   const isTierA =
     stage.conviction_tier === "tier_a" ||
     (stage.below_ema80 === true &&

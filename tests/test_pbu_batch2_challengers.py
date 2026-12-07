@@ -29,10 +29,17 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.post_blowoff_unwind_watch import (
     DEFAULT_PBU_POLICY,
+    PbuBreakdownSourceBar,
+    PbuBreakdownTrigger,
     PbuTrack,
     PbuWatchEpisode,
     PbuWatchState,
+    build_pbu_episode_checklist,
+    build_pbu_stage_checklist,
     compute_pbu_closed_4h_ema50_state,
+    evaluate_pbu_radar_graduation,
+    has_verified_pbu_net_pump,
+    is_actionable_pbu_watchlist_stage,
     passes_pbu_breadth_cap,
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
@@ -354,3 +361,155 @@ async def test_m3_scorecard_batch2_breadth_and_incremental_4h_ema50_slices() -> 
     inc = h4["incremental_over_ema20_dist_le_6"]
     assert inc["ema20_le_6_and_below_4h_ema50"]["resolved_count"] == 1
     assert inc["ema20_le_6_and_above_or_eq_4h_ema50"]["resolved_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dead_cat_bounce_filtered_from_watchlist_and_tracked_in_scorecard(tmp_path: Path) -> None:
+    assert has_verified_pbu_net_pump(Decimal("15.0")) is True
+    assert has_verified_pbu_net_pump(Decimal("45.5")) is True
+    assert has_verified_pbu_net_pump(Decimal("-39.7")) is False
+    assert has_verified_pbu_net_pump(Decimal("-69.3")) is False
+    assert has_verified_pbu_net_pump(None) is None
+
+    # Staged card: EVAA-like dead-cat bounce (+97.3% off crash wick, -69.3% vs 72h open) MUST be blocked from Watchlist.
+    base_stage = {
+        "symbol": "EVAAUSDT",
+        "stage": "exhaustion_staging",
+        "reason": "awaiting_ordered_ema20_retest",
+        "conviction_tier": "tier_a",
+        "pre_peak_pump_pct": 97.3,
+        "below_ema80": True,
+        "volume_decay_ratio": 0.37,
+        "rsi_1h": 37.8,
+        "drawdown_from_peak_pct": -28.7,
+        "rel_ret_6h_vs_btc": -6.2,
+        "last_price": 0.434,
+        "ema20_1h": 0.445,
+    }
+    assert is_actionable_pbu_watchlist_stage({**base_stage, "net_pump_vs_72h_open_pct": -69.3}) is False
+    assert is_actionable_pbu_watchlist_stage({**base_stage, "net_pump_vs_72h_open_pct": 42.0}) is True
+    # Legacy staged row (None) stays backward-compatible.
+    assert is_actionable_pbu_watchlist_stage(base_stage) is True
+
+    stage_checks = build_pbu_stage_checklist({**base_stage, "net_pump_vs_72h_open_pct": -69.3})
+    assert stage_checks[2]["passed"] is False
+    assert "Dead-cat bounce" in stage_checks[2]["detail"]
+
+    # Active episode: XPL-like dead-cat bounce (+20.9% off crash wick, -39.7% vs 72h open) -> SHADOW_ONLY lane.
+    t0 = datetime(2026, 12, 7, 13, 0, tzinfo=UTC)
+    trig = PbuBreakdownTrigger(
+        price=Decimal("0.0228"),
+        price_tick=Decimal("0.0001"),
+        retest_ema20=Decimal("0.0242"),
+        source_bars=(
+            PbuBreakdownSourceBar(
+                opened_at=t0 - timedelta(hours=1),
+                closed_at=t0,
+                open=Decimal("0.0240"),
+                high=Decimal("0.0245"),
+                low=Decimal("0.0228"),
+                close=Decimal("0.0230"),
+            ),
+        ),
+        frozen_at=t0,
+    )
+    ep_xpl = PbuWatchEpisode(
+        episode_id="ep-xpl-dcb",
+        symbol="XPLUSDT",
+        base_asset="XPL",
+        state=PbuWatchState.WATCHING,
+        enrolled_at=t0,
+        expires_at=t0 + timedelta(hours=24),
+        updated_at=t0,
+        entry_price=Decimal("0.0230"),
+        stop_price=Decimal("0.0259"),
+        target_price=Decimal("0.0172"),
+        atr_1h=Decimal("0.0008"),
+        risk_fraction=Decimal("0.126"),
+        range_48h_pct=Decimal("22.5"),
+        drawdown_from_peak_pct=Decimal("-17.1"),
+        pos_in_range_48h=Decimal("0.10"),
+        quote_volume_24h=Decimal("40000000"),
+        latest_price=Decimal("0.0230"),
+        track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+        pre_peak_pump_pct=Decimal("20.9"),
+        net_pump_vs_72h_open_pct=Decimal("-39.70"),
+        peak_vs_98h_high_ratio=Decimal("0.5600"),
+        conviction_tier="tier_a",
+        rel_ret_6h_vs_btc=Decimal("-0.3"),
+        below_ema80=True,
+        breakdown_trigger=trig,
+    )
+    lane, reason, _ = evaluate_pbu_radar_graduation(
+        ep_xpl, current_policy_version=DEFAULT_PBU_POLICY.version, now=t0 + timedelta(minutes=5)
+    )
+    assert lane == "SHADOW_ONLY"
+    assert reason == "dead_cat_bounce_below_net_72h_pump"
+    ep_checks = build_pbu_episode_checklist(
+        ep_xpl, current_policy_version=DEFAULT_PBU_POLICY.version, now=t0 + timedelta(minutes=5)
+    )
+    assert ep_checks[2]["passed"] is False
+    assert "Dead-cat bounce" in ep_checks[2]["detail"]
+
+    # SQLite roundtrip preserves net_pump_vs_72h_open_pct and peak_vs_98h_high_ratio cleanly.
+    store = PostBlowoffUnwindWatchStore(tmp_path / "pbu_dcb.sqlite")
+    store.save_cycle({"cycle_id": "dcb1", "evaluated_at": t0.isoformat(), "status": "ok"}, [ep_xpl])
+    loaded = store.get_episode("ep-xpl-dcb")
+    assert loaded is not None
+    assert loaded.net_pump_vs_72h_open_pct == Decimal("-39.70")
+    assert loaded.peak_vs_98h_high_ratio == Decimal("0.5600")
+
+    # Scorecard tracks true net pump (>=15%) vs DCB (<15%) without altering primary paired count.
+    rows = [
+        {
+            "episode_id": "np-1",
+            "symbol": "TRUEUSDT",
+            "policy_version": DEFAULT_PBU_POLICY.version,
+            "state": "target_reached",
+            "enrolled_at": t0.isoformat(),
+            "resolved_at": (t0 + timedelta(hours=5)).isoformat(),
+            "conviction_tier": "tier_a",
+            "pre_peak_pump_pct": 45.0,
+            "net_pump_vs_72h_open_pct": 32.0,
+            "peak_vs_98h_high_ratio": 1.0,
+            "dist_below_1h_ema20_pct": 3.5,
+            "rel_ret_6h_vs_btc": -4.0,
+            "hours_since_peak": 10,
+            "rsi_1h": 42.0,
+            "risk_pct": 10.0,
+            "realized_r": 1.98,
+            "be_simulated_r": 1.98,
+            "partial_t1_be_simulated_r": 1.50,
+            "partial_t1_075r_be_simulated_r": 1.56,
+        },
+        {
+            "episode_id": "np-2",
+            "symbol": "DCBUSDT",
+            "policy_version": DEFAULT_PBU_POLICY.version,
+            "state": "stop_breached",
+            "enrolled_at": (t0 + timedelta(hours=1)).isoformat(),
+            "resolved_at": (t0 + timedelta(hours=4)).isoformat(),
+            "conviction_tier": "tier_a",
+            "pre_peak_pump_pct": 21.0,
+            "net_pump_vs_72h_open_pct": -39.7,
+            "peak_vs_98h_high_ratio": 0.56,
+            "dist_below_1h_ema20_pct": 2.0,
+            "rel_ret_6h_vs_btc": -1.0,
+            "hours_since_peak": 47,
+            "rsi_1h": 38.0,
+            "risk_pct": 12.0,
+            "realized_r": -1.01,
+            "be_simulated_r": -1.01,
+            "partial_t1_be_simulated_r": -1.01,
+            "partial_t1_075r_be_simulated_r": -1.01,
+        },
+    ]
+    report = await build_m3_scorecard(rows, archive_dir=None)
+    m3a = report["m3a_exit_selection"]
+    assert m3a["primary"]["paired_measured_count"] == 2
+    np_sec = m3a["net_pump_challenger_read_only"]
+    assert np_sec["recorded_tier_a_count"] == 2
+    assert np_sec["tier_a_net_pump_ge_15"]["resolved_count"] == 1
+    assert np_sec["tier_a_net_pump_lt_15_dcb"]["resolved_count"] == 1
+    assert np_sec["tier_a_peak_vs_98h_ge_090"]["resolved_count"] == 1
+    assert np_sec["tier_a_net_pump_ge_15_and_ema20_le_6"]["resolved_count"] == 1

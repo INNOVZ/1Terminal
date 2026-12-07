@@ -79,6 +79,9 @@ TERMINAL_PBU_STATES = frozenset(
 
 PBU_EMA20_DIST_CAP_SHADOW_PCT = Decimal("6.0")
 PBU_EMA20_DIST_FORMULA_SPEC = "rejection_close_below_ema20_1h_99bar_pct_v1"
+PBU_NET_PUMP_VS_72H_OPEN_MIN_PCT = Decimal("15.0")
+PBU_PEAK_VS_98H_HIGH_MIN_RATIO = Decimal("0.90")
+PBU_NET_PUMP_FORMULA_SPEC = "h48_vs_open_72h_pct_v1"
 PBU_BREADTH_CHALLENGER_CAPS_PCT: tuple[Decimal, ...] = (
     Decimal("50.0"),
     Decimal("55.0"),
@@ -421,6 +424,8 @@ class PbuEvaluation:
     peak_price: Decimal | None = None
     hours_since_peak: int | None = None
     pre_peak_pump_pct: Decimal | None = None
+    net_pump_vs_72h_open_pct: Decimal | None = None
+    peak_vs_98h_high_ratio: Decimal | None = None
     range_48h_pct: Decimal | None = None
     drawdown_from_peak_pct: Decimal | None = None
     pos_in_range_48h: Decimal | None = None
@@ -472,6 +477,17 @@ class PbuEvaluation:
             "pre_peak_pump_pct": (
                 round(float(self.pre_peak_pump_pct), 2) if self.pre_peak_pump_pct is not None else None
             ),
+            "net_pump_vs_72h_open_pct": (
+                round(float(self.net_pump_vs_72h_open_pct), 2)
+                if self.net_pump_vs_72h_open_pct is not None
+                else None
+            ),
+            "peak_vs_98h_high_ratio": (
+                round(float(self.peak_vs_98h_high_ratio), 4)
+                if self.peak_vs_98h_high_ratio is not None
+                else None
+            ),
+            "true_net_pump_ge_15": has_verified_pbu_net_pump(self.net_pump_vs_72h_open_pct),
             "range_48h_pct": (
                 round(float(self.range_48h_pct), 2) if self.range_48h_pct is not None else None
             ),
@@ -669,6 +685,8 @@ class PbuWatchEpisode:
     peak_price: Decimal = ZERO
     hours_since_peak: int = 0
     pre_peak_pump_pct: Decimal = ZERO
+    net_pump_vs_72h_open_pct: Decimal | None = None
+    peak_vs_98h_high_ratio: Decimal | None = None
     breakdown_rvol_12h: Decimal | None = None
     volume_decay_ratio: Decimal | None = None
     rsi_1h: Decimal | None = None
@@ -751,6 +769,17 @@ class PbuWatchEpisode:
             "peak_price": float(self.peak_price),
             "hours_since_peak": self.hours_since_peak,
             "pre_peak_pump_pct": round(float(self.pre_peak_pump_pct), 2),
+            "net_pump_vs_72h_open_pct": (
+                round(float(self.net_pump_vs_72h_open_pct), 2)
+                if self.net_pump_vs_72h_open_pct is not None
+                else None
+            ),
+            "peak_vs_98h_high_ratio": (
+                round(float(self.peak_vs_98h_high_ratio), 4)
+                if self.peak_vs_98h_high_ratio is not None
+                else None
+            ),
+            "true_net_pump_ge_15": has_verified_pbu_net_pump(self.net_pump_vs_72h_open_pct),
             "breakdown_rvol_12h": (
                 round(float(self.breakdown_rvol_12h), 3)
                 if self.breakdown_rvol_12h is not None
@@ -1438,6 +1467,26 @@ def has_verified_pbu_prior_pump(pre_peak_pump_pct: Decimal | float | int | None)
     return pump.is_finite() and pump >= PBU_GRADUATION_MIN_PRIOR_PUMP_PCT
 
 
+def has_verified_pbu_net_pump(
+    net_pump_vs_72h_open_pct: Decimal | float | int | str | None,
+    *,
+    min_pct: Decimal = PBU_NET_PUMP_VS_72H_OPEN_MIN_PCT,
+) -> bool | None:
+    """Return True/False when `h48` vs 72h-open net pump is recorded, else None (legacy rows).
+
+    Distinguishes true top-gainer blow-off peaks from dead-cat bounces inside a deeper crash.
+    """
+    if net_pump_vs_72h_open_pct is None or isinstance(net_pump_vs_72h_open_pct, bool):
+        return None
+    try:
+        val = Decimal(str(net_pump_vs_72h_open_pct))
+    except Exception:
+        return None
+    if not val.is_finite():
+        return None
+    return val >= min_pct
+
+
 def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
     """Return True iff a staged PBU candidate is a Tier-A post-blowoff top gainer coiled near 1H EMA20."""
     if row.get("stage") != PbuFunnelStage.EXHAUSTION_STAGING.value:
@@ -1447,6 +1496,9 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
     # Require a recent blow-off pump. The legacy 14-day metric is display history.
     pump_val = row.get("pre_peak_pump_pct")
     if not has_verified_pbu_prior_pump(pump_val):
+        return False
+    # Block dead-cat bounces inside deeper crashes (h48 < open_72h * 1.15) from Watchlist.
+    if has_verified_pbu_net_pump(row.get("net_pump_vs_72h_open_pct")) is False:
         return False
     # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
     tier = row.get("conviction_tier")
@@ -1538,6 +1590,8 @@ def evaluate_pbu_radar_graduation(
         return "SHADOW_ONLY", "tier_b_shadow_only", rem_rr
     if not has_verified_pbu_prior_pump(episode.pre_peak_pump_pct):
         return "SHADOW_ONLY", "prior_pump_below_threshold", rem_rr
+    if has_verified_pbu_net_pump(episode.net_pump_vs_72h_open_pct) is False:
+        return "SHADOW_ONLY", "dead_cat_bounce_below_net_72h_pump", rem_rr
     if (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
@@ -1623,6 +1677,8 @@ def build_pbu_episode_checklist(
 
     is_tier_a = episode.conviction_tier == "tier_a"
     has_prior_pump = has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
+    net_pump_check = has_verified_pbu_net_pump(episode.net_pump_vs_72h_open_pct)
+    dead_cat_bounce = net_pump_check is False
     decay_txt = (
         f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
         if episode.volume_decay_ratio is not None
@@ -1633,16 +1689,21 @@ def build_pbu_episode_checklist(
         if episode.rel_ret_6h_vs_btc is not None
         else "6h vs BTC N/A"
     )
+    net_72h_txt = (
+        f" · 72h net {float(episode.net_pump_vs_72h_open_pct):+.1f}%"
+        if episode.net_pump_vs_72h_open_pct is not None
+        else ""
+    )
     pump_txt = (
-        f"Pump +{float(episode.pre_peak_pump_pct):.1f}% (14d +{float(episode.htf_pump_14d_pct):.1f}%)"
+        f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt} (14d +{float(episode.htf_pump_14d_pct):.1f}%)"
         if episode.htf_pump_14d_pct is not None
-        else f"Pump +{float(episode.pre_peak_pump_pct):.1f}%"
+        else f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt}"
     )
     rebound_vetoed = (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
     )
-    gate3_ok = is_tier_a and has_prior_pump and not rebound_vetoed
+    gate3_ok = is_tier_a and has_prior_pump and not dead_cat_bounce and not rebound_vetoed
     gate3 = {
         "title": "Tier-A Blow-Off & Rebound Guard",
         "passed": gate3_ok,
@@ -1650,7 +1711,11 @@ def build_pbu_episode_checklist(
         "detail": (
             f"Rebound veto (>= +3pp vs BTC) · {btc_txt} · {pump_txt} · {decay_txt}"
             if rebound_vetoed
-            else f"{'TIER A' if is_tier_a else 'TIER B (Shadow only)'} · {pump_txt} · {decay_txt} · {btc_txt}"
+            else (
+                f"Dead-cat bounce (72h net < +15%) · {pump_txt} · {decay_txt} · {btc_txt}"
+                if dead_cat_bounce
+                else f"{'TIER A' if is_tier_a else 'TIER B (Shadow only)'} · {pump_txt} · {decay_txt} · {btc_txt}"
+            )
         ),
     }
 
@@ -1737,18 +1802,22 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         )
     )
     has_pump = has_verified_pbu_prior_pump(pump_val)
+    net_pump_val = row.get("net_pump_vs_72h_open_pct")
+    dead_cat_bounce = has_verified_pbu_net_pump(net_pump_val) is False
     rebound_vetoed = isinstance(btc_val, (int, float)) and Decimal(str(btc_val)) >= PBU_GRADUATION_MAX_REL_6H_PP
     gate3_ok = (
         is_staging
         and is_tier_a
         and has_pump
+        and not dead_cat_bounce
         and not rebound_vetoed
         and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
     )
+    net_txt = f" · 72h net {net_pump_val:+.1f}%" if isinstance(net_pump_val, (int, float)) else ""
     pump_txt = (
-        f"Pump +{pump_val:.1f}% (14d +{htf_pump_val:.1f}%)"
+        f"Pump +{pump_val:.1f}%{net_txt} (14d +{htf_pump_val:.1f}%)"
         if isinstance(pump_val, (int, float)) and isinstance(htf_pump_val, (int, float))
-        else f"Pump +{pump_val:.1f}%"
+        else f"Pump +{pump_val:.1f}%{net_txt}"
         if isinstance(pump_val, (int, float))
         else "Pump N/A"
     )
@@ -1759,7 +1828,9 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         "passed": gate3_ok,
         "status": "passed" if gate3_ok else ("unknown" if row.get("reason") == "market_breadth_unavailable" else "failed"),
         "detail": (
-            f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {dec_txt} · {btc_txt}"
+            f"Dead-cat bounce (72h net < +15%) · {pump_txt} · {dec_txt} · {btc_txt}"
+            if dead_cat_bounce
+            else f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {dec_txt} · {btc_txt}"
         ),
     }
     has_proj = isinstance(proj_trigger, (int, float)) and proj_trigger > 0
@@ -1841,6 +1912,18 @@ def evaluate_pbu_candidate(
     pre_peak_pump_pct = (
         (h48 / pre_peak_low - Decimal("1")) * HUNDRED if pre_peak_low > ZERO else ZERO
     )
+    open_72h = bars[pre_start].open
+    net_pump_vs_72h_open_pct = (
+        ((h48 / open_72h - Decimal("1")) * HUNDRED).quantize(Decimal("0.01"))
+        if open_72h.is_finite() and open_72h > ZERO
+        else None
+    )
+    max_high_98h = max((c.high for c in bars), default=h48)
+    peak_vs_98h_high_ratio = (
+        (h48 / max_high_98h).quantize(Decimal("0.0001"))
+        if max_high_98h.is_finite() and max_high_98h > ZERO
+        else None
+    )
 
     range_48h_pct = (h48 / l48 - Decimal("1")) * HUNDRED
     drawdown_pct = (close_now / h48 - Decimal("1")) * HUNDRED
@@ -1912,6 +1995,8 @@ def evaluate_pbu_candidate(
         "peak_price": h48,
         "hours_since_peak": hours_since_peak,
         "pre_peak_pump_pct": pre_peak_pump_pct,
+        "net_pump_vs_72h_open_pct": net_pump_vs_72h_open_pct,
+        "peak_vs_98h_high_ratio": peak_vs_98h_high_ratio,
         "range_48h_pct": range_48h_pct,
         "drawdown_from_peak_pct": drawdown_pct,
         "pos_in_range_48h": pos_48h,
@@ -2268,6 +2353,8 @@ def create_pbu_episode(
         peak_price=evaluation.peak_price or ZERO,
         hours_since_peak=evaluation.hours_since_peak or 0,
         pre_peak_pump_pct=evaluation.pre_peak_pump_pct or ZERO,
+        net_pump_vs_72h_open_pct=evaluation.net_pump_vs_72h_open_pct,
+        peak_vs_98h_high_ratio=evaluation.peak_vs_98h_high_ratio,
         breakdown_rvol_12h=evaluation.breakdown_rvol_12h,
         volume_decay_ratio=evaluation.volume_decay_ratio,
         rsi_1h=evaluation.rsi_1h,
@@ -3710,6 +3797,23 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
                 if is_pbu_tier_a_blowoff(e)
                 and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is True
                 and e.below_closed_4h_ema50 is True
+            ]
+        ),
+        "tier_a_net_pump_ge_15": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and has_verified_pbu_net_pump(e.net_pump_vs_72h_open_pct) is True
+            ]
+        ),
+        "tier_a_net_pump_ge_15_and_ema20_le_6": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and has_verified_pbu_net_pump(e.net_pump_vs_72h_open_pct) is True
+                and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is True
             ]
         ),
         "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
