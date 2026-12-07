@@ -1,0 +1,356 @@
+"""Tests for PBU Batch 2 shadow challengers:
+
+1. Breadth counterfactuals (50% / 55% / 65% on identical decisions + logging candidates
+   blocked solely by `broad_market_rally_guard` that pass full retest & quote/bracket checks).
+2. Secondary shadow feature: strictly closed 4H EMA50 (`below_closed_4h_ema50`), including
+   incremental contribution measurement over the 1H EMA20 <= 6% distance cap.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
+from algotrader.config import Settings
+from algotrader.domain.models import (
+    AssetClass,
+    Candle,
+    Instrument,
+    InstrumentId,
+    MarketKind,
+    Quote,
+    Venue,
+)
+from algotrader.domain.post_blowoff_unwind_watch import (
+    DEFAULT_PBU_POLICY,
+    PbuTrack,
+    PbuWatchEpisode,
+    PbuWatchState,
+    compute_pbu_closed_4h_ema50_state,
+    passes_pbu_breadth_cap,
+)
+from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
+from scripts.research_pbu_m3_scorecard import build_m3_scorecard
+
+
+def _make_4h_series(
+    now: datetime,
+    *,
+    count: int = 60,
+    start_price: float = 120.0,
+    step: float = -0.2,
+    include_open_tail: bool = False,
+) -> list[Candle]:
+    last_close = now.replace(minute=0, second=0, microsecond=0)
+    last_close = last_close - timedelta(hours=last_close.hour % 4)
+    bars: list[Candle] = []
+    for i in range(count):
+        closed_at = last_close - timedelta(hours=4 * (count - 1 - i))
+        opened_at = closed_at - timedelta(hours=4)
+        px = Decimal(f"{start_price + step * i:.4f}")
+        bars.append(
+            Candle(
+                opened_at=opened_at,
+                closed_at=closed_at,
+                open=px,
+                high=px * Decimal("1.01"),
+                low=px * Decimal("0.99"),
+                close=px,
+                volume=Decimal("1000"),
+                quote_volume=Decimal("100000"),
+                closed=True,
+            )
+        )
+    if include_open_tail:
+        # Unclosed/future 4H bar MUST be ignored by strictly causal closed-4H EMA50 computation.
+        bars.append(
+            Candle(
+                opened_at=last_close,
+                closed_at=last_close + timedelta(hours=4),
+                open=Decimal("500"),
+                high=Decimal("500"),
+                low=Decimal("500"),
+                close=Decimal("500"),
+                volume=Decimal("1000"),
+                quote_volume=Decimal("100000"),
+                closed=False,
+            )
+        )
+    return bars
+
+
+def test_closed_4h_ema50_strictly_causal_and_validates_freshness() -> None:
+    now = datetime(2026, 12, 7, 4, 2, tzinfo=UTC)
+    bars = _make_4h_series(now, count=60, start_price=120.0, step=-0.2, include_open_tail=True)
+    # Closed 4H series ends around 108.2; EMA50 is around ~111.5.
+    ema50_a, below_a, reason_a = compute_pbu_closed_4h_ema50_state(
+        entry_price=Decimal("100.0"), candles_4h=bars, now=now
+    )
+    assert reason_a is None
+    assert ema50_a is not None
+    assert Decimal("105") < ema50_a < Decimal("120")  # Unclosed 500 bar ignored!
+    assert below_a is True
+
+    _, below_b, reason_b = compute_pbu_closed_4h_ema50_state(
+        entry_price=Decimal("130.0"), candles_4h=bars, now=now
+    )
+    assert reason_b is None
+    assert below_b is False
+
+    # Stale 4H series (> 4h05m old) returns explicit missing_reason rather than guessing.
+    stale_ema, stale_below, stale_reason = compute_pbu_closed_4h_ema50_state(
+        entry_price=Decimal("100.0"),
+        candles_4h=bars,
+        now=now + timedelta(hours=5),
+    )
+    assert stale_ema is None
+    assert stale_below is None
+    assert stale_reason == "stale_closed_4h_bars"
+
+    # Insufficient bars (< 50) returns explicit missing_reason.
+    short_ema, short_below, short_reason = compute_pbu_closed_4h_ema50_state(
+        entry_price=Decimal("100.0"), candles_4h=bars[:30], now=now
+    )
+    assert short_ema is None
+    assert short_below is None
+    assert short_reason == "insufficient_closed_4h_bars"
+
+
+def test_breadth_cap_helper_and_store_roundtrip_backward_compatibility(tmp_path: Path) -> None:
+    assert passes_pbu_breadth_cap(Decimal("49.99"), max_pct=Decimal("50.0")) is True
+    assert passes_pbu_breadth_cap(Decimal("50.00"), max_pct=Decimal("50.0")) is True
+    assert passes_pbu_breadth_cap(Decimal("50.01"), max_pct=Decimal("50.0")) is False
+    assert passes_pbu_breadth_cap(None, max_pct=Decimal("50.0")) is None
+
+    store = PostBlowoffUnwindWatchStore(tmp_path / "pbu_b2.sqlite")
+    t0 = datetime(2026, 12, 7, 4, 0, tzinfo=UTC)
+    ep = PbuWatchEpisode(
+        episode_id="ep-b2-1",
+        symbol="B2USDT",
+        base_asset="B2",
+        state=PbuWatchState.WATCHING,
+        enrolled_at=t0,
+        expires_at=t0 + timedelta(hours=24),
+        updated_at=t0,
+        entry_price=Decimal("100"),
+        stop_price=Decimal("110"),
+        target_price=Decimal("80"),
+        atr_1h=Decimal("3"),
+        risk_fraction=Decimal("0.10"),
+        range_48h_pct=Decimal("45"),
+        drawdown_from_peak_pct=Decimal("-20"),
+        pos_in_range_48h=Decimal("0.30"),
+        quote_volume_24h=Decimal("40000000"),
+        latest_price=Decimal("100"),
+        track=PbuTrack.HTF_DOWNTREND_FAILED_RETEST,
+        pre_peak_pump_pct=Decimal("55"),
+        conviction_tier="tier_a",
+        rel_ret_6h_vs_btc=Decimal("-4.0"),
+        dist_below_1h_ema20_pct=Decimal("3.2000"),
+        enrollment_market_breadth_24h_pct=Decimal("48.50"),
+        ema50_4h=Decimal("112.40"),
+        below_closed_4h_ema50=True,
+        closed_4h_ema50_missing_reason=None,
+    )
+    store.save_cycle({"cycle_id": "c1", "evaluated_at": t0.isoformat(), "status": "ok"}, [ep])
+    loaded = store.get_episode("ep-b2-1")
+    assert loaded is not None
+    assert loaded.enrollment_market_breadth_24h_pct == Decimal("48.50")
+    assert loaded.ema50_4h == Decimal("112.40")
+    assert loaded.below_closed_4h_ema50 is True
+    assert loaded.as_dict()["breadth_le_50"] is True
+    assert loaded.as_dict()["breadth_le_55"] is True
+
+    # Legacy JSON missing Batch 2 fields deserializes cleanly as None.
+    raw = json.loads(store._serialize_episode(loaded))
+    for k in (
+        "enrollment_market_breadth_24h_pct",
+        "ema50_4h",
+        "below_closed_4h_ema50",
+        "closed_4h_ema50_missing_reason",
+    ):
+        raw.pop(k, None)
+    legacy = store._deserialize_episode(json.dumps(raw))
+    assert legacy.enrollment_market_breadth_24h_pct is None
+    assert legacy.ema50_4h is None
+    assert legacy.below_closed_4h_ema50 is None
+
+
+@pytest.mark.asyncio
+async def test_service_logs_breadth_above_65_counterfactual_and_captures_4h_ema50(tmp_path: Path) -> None:
+    from tests.test_post_blowoff_unwind_watch import _blowoff_unwind_candles
+
+    t0 = datetime(2026, 12, 7, 4, 0, tzinfo=UTC)
+    c_qual = _blowoff_unwind_candles(t0, peak=1.60, low_base=1.00, final_close=1.12)
+    c_quiet = _blowoff_unwind_candles(t0, peak=1.05, low_base=1.00, final_close=1.04)
+    c_4h = _make_4h_series(t0, count=60, start_price=1.40, step=-0.002)
+
+    def _inst(sym: str) -> Instrument:
+        return Instrument(
+            id=InstrumentId(Venue.BINANCE_USDM, sym),
+            base_asset=sym.removesuffix("USDT"),
+            quote_asset="USDT",
+            asset_class=AssetClass.CRYPTO,
+            market_kind=MarketKind.FUTURES,
+            trading=True,
+            price_tick=Decimal("0.0001"),
+            quantity_step=Decimal("1"),
+            min_quantity=Decimal("1"),
+            min_notional=Decimal("5"),
+        )
+
+    def _q(sym: str, px: str, chg: str) -> Quote:
+        p = Decimal(px)
+        return Quote(
+            instrument_id=InstrumentId(Venue.BINANCE_USDM, sym),
+            bid=p,
+            ask=p * Decimal("1.0002"),
+            last=p,
+            quote_volume_24h=Decimal("45000000"),
+            price_change_pct_24h=Decimal(chg),
+            observed_at=t0,
+            received_at=t0,
+            exchange_observed_at=t0,
+            book_observed_at=t0,
+            ticker_observed_at=t0,
+        )
+
+    # Case 1: Broad market rally (80% breadth -> 4 of 5 quotes green) blocks BLURUSDT live,
+    # but logs it cleanly in `breadth_counterfactual_challenger.would_qualify_above_65_this_cycle`!
+    insts_rally = [_inst("BLURUSDT"), _inst("G1USDT"), _inst("G2USDT"), _inst("G3USDT"), _inst("G4USDT"), _inst("BTCUSDT")]
+    quotes_rally = [
+        _q("BLURUSDT", "1.1200", "-20"),
+        _q("G1USDT", "1.0", "5"),
+        _q("G2USDT", "1.0", "5"),
+        _q("G3USDT", "1.0", "5"),
+        _q("G4USDT", "1.0", "5"),
+        _q("BTCUSDT", "90000", "1"),
+    ]
+
+    class _Market:
+        def __init__(self, insts: list[Instrument], quotes: list[Quote]) -> None:
+            self._insts = insts
+            self._quotes = quotes
+
+        async def instruments(self) -> list[Instrument]:
+            return self._insts
+
+        async def quotes(self, instruments: list[Instrument]) -> list[Quote]:
+            return self._quotes
+
+        async def candles(self, instrument: Instrument, timeframe: str, limit: int) -> list[Candle]:
+            if timeframe == "4h":
+                return c_4h
+            if instrument.id.symbol == "BLURUSDT":
+                return c_qual
+            return c_quiet
+
+    store1 = PostBlowoffUnwindWatchStore(tmp_path / "rally.sqlite")
+    svc1 = PostBlowoffUnwindWatchService(store1, Settings(pbu_minute_outcomes_enabled=False))
+    cyc_rally = await svc1.run_cycle(_Market(insts_rally, quotes_rally), evaluated_at=t0, capture_4h_ema50=True)  # type: ignore[arg-type]
+
+    assert cyc_rally["enrolled_count"] == 0
+    assert cyc_rally["rejection_counts"].get("broad_market_rally_guard", 0) >= 1
+    cf = cyc_rally["breadth_counterfactual_challenger"]
+    assert cf["live_max_breadth_pct"] == 65.0
+    assert cf["would_qualify_above_65_count_this_cycle"] == 1
+    assert cf["would_qualify_above_65_this_cycle"][0]["symbol"] == "BLURUSDT"
+
+    # Case 2: Normal breadth (40% -> <= 50%) enrolls BLURUSDT and captures closed 4H EMA50 + enrollment breadth!
+    quotes_bear = [
+        _q("BLURUSDT", "1.1200", "-20"),
+        _q("G1USDT", "1.0", "-5"),
+        _q("G2USDT", "1.0", "-5"),
+        _q("G3USDT", "1.0", "5"),
+        _q("G4USDT", "1.0", "5"),
+        _q("BTCUSDT", "90000", "-1"),
+    ]
+    store2 = PostBlowoffUnwindWatchStore(tmp_path / "bear.sqlite")
+    svc2 = PostBlowoffUnwindWatchService(store2, Settings(pbu_minute_outcomes_enabled=False))
+    cyc_bear = await svc2.run_cycle(_Market(insts_rally, quotes_bear), evaluated_at=t0, capture_4h_ema50=True)  # type: ignore[arg-type]
+
+    assert cyc_bear["enrolled_count"] == 1
+    assert cyc_bear["breadth_counterfactual_challenger"]["enrolled_le_50_this_cycle"] == 1
+    assert cyc_bear["closed_4h_ema50_challenger"]["captured_this_cycle"] == 1
+    assert cyc_bear["closed_4h_ema50_challenger"]["below_4h_ema50_this_cycle"] == 1
+    ep = store2.active_episodes()[0]
+    assert ep.enrollment_market_breadth_24h_pct is not None
+    assert ep.enrollment_market_breadth_24h_pct <= Decimal("50.0")
+    assert ep.below_closed_4h_ema50 is True
+    assert ep.ema50_4h is not None
+
+
+@pytest.mark.asyncio
+async def test_m3_scorecard_batch2_breadth_and_incremental_4h_ema50_slices() -> None:
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+
+    def _ep(
+        idx: int,
+        *,
+        dist: float | None,
+        breadth: float | None,
+        below_4h: bool | None,
+        r: float,
+        miss_4h: str | None = None,
+    ) -> dict[str, Any]:
+        enr = t0 + timedelta(hours=idx)
+        return {
+            "episode_id": f"b2-{idx}",
+            "symbol": f"B{idx}USDT",
+            "policy_version": DEFAULT_PBU_POLICY.version,
+            "state": "target_reached" if r > 0 else "stop_breached",
+            "enrolled_at": enr.isoformat(),
+            "resolved_at": (enr + timedelta(hours=4)).isoformat(),
+            "conviction_tier": "tier_a",
+            "pre_peak_pump_pct": 55.0,
+            "rel_ret_6h_vs_btc": -4.0,
+            "hours_since_peak": 8,
+            "rsi_1h": 42.0,
+            "risk_pct": 10.0,
+            "dist_below_1h_ema20_pct": dist,
+            "enrollment_market_breadth_24h_pct": breadth,
+            "below_closed_4h_ema50": below_4h,
+            "closed_4h_ema50_missing_reason": miss_4h,
+            "realized_r": r,
+            "be_simulated_r": r,
+            "partial_t1_be_simulated_r": r,
+            "partial_t1_075r_be_simulated_r": r,
+        }
+
+    rows = [
+        _ep(1, dist=3.0, breadth=42.0, below_4h=True, r=1.98),
+        _ep(2, dist=4.5, breadth=53.0, below_4h=False, r=1.50),
+        _ep(3, dist=8.0, breadth=61.0, below_4h=False, r=-1.01),
+        _ep(4, dist=5.0, breadth=48.0, below_4h=None, r=1.00, miss_4h="stale_closed_4h_bars"),
+        # Untracked legacy episode (all Batch 2 fields None)
+        _ep(5, dist=None, breadth=None, below_4h=None, r=1.20),
+    ]
+    report = await build_m3_scorecard(rows, archive_dir=None)
+    m3a = report["m3a_exit_selection"]
+    # Baseline primary untouched (all 5 episodes).
+    assert m3a["primary"]["paired_measured_count"] == 5
+
+    br = m3a["breadth_challenger_read_only"]
+    assert br["recorded_tier_a_count"] == 4
+    assert br["untracked_legacy_tier_a_count"] == 1
+    assert br["breadth_le_50"]["resolved_count"] == 2
+    assert br["breadth_le_55"]["resolved_count"] == 3
+    assert br["breadth_le_65"]["resolved_count"] == 4
+    assert br["breadth_50_to_65_excluded_slice"]["resolved_count"] == 2
+
+    h4 = m3a["closed_4h_ema50_challenger_read_only"]
+    assert h4["recorded_tier_a_count"] == 3
+    assert h4["untracked_legacy_tier_a_count"] == 1
+    assert h4["missing_reason_counts"] == {"stale_closed_4h_bars": 1}
+    assert h4["standalone"]["below_closed_4h_ema50"]["resolved_count"] == 1
+    assert h4["standalone"]["above_or_eq_closed_4h_ema50"]["resolved_count"] == 2
+    # Incremental lift strictly inside EMA20 <= 6% cohort: row 1 (True) vs row 2 (False); row 4 missing.
+    inc = h4["incremental_over_ema20_dist_le_6"]
+    assert inc["ema20_le_6_and_below_4h_ema50"]["resolved_count"] == 1
+    assert inc["ema20_le_6_and_above_or_eq_4h_ema50"]["resolved_count"] == 1

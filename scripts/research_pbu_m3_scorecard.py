@@ -21,11 +21,14 @@ from typing import Any
 
 from algotrader.domain.post_blowoff_unwind_watch import (
     DEFAULT_PBU_POLICY,
+    PBU_BREADTH_CHALLENGER_CAPS_PCT,
+    PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
     PBU_EMA20_DIST_CAP_SHADOW_PCT,
     PBU_EMA20_DIST_FORMULA_SPEC,
     PBU_PARTIAL_25R_COMPLETE_STATES,
     compute_pbu_conviction_score_raw_fields,
     has_verified_pbu_prior_pump,
+    passes_pbu_breadth_cap,
     passes_pbu_ema20_distance_cap,
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
@@ -260,6 +263,80 @@ def _summarize_challenger_25r_exit(episodes: Sequence[Mapping[str, Any]]) -> dic
     }
 
 
+def _summarize_breadth_challenger(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Read-only comparison of 50% / 55% / 65% breadth caps on identical recorded decisions."""
+    recorded = [
+        ep for ep in episodes if _as_float(ep.get("enrollment_market_breadth_24h_pct")) is not None
+    ]
+    le_50 = [
+        ep
+        for ep in recorded
+        if passes_pbu_breadth_cap(ep.get("enrollment_market_breadth_24h_pct"), max_pct=Decimal("50.0"))
+        is True
+    ]
+    le_55 = [
+        ep
+        for ep in recorded
+        if passes_pbu_breadth_cap(ep.get("enrollment_market_breadth_24h_pct"), max_pct=Decimal("55.0"))
+        is True
+    ]
+    le_65 = [
+        ep
+        for ep in recorded
+        if passes_pbu_breadth_cap(ep.get("enrollment_market_breadth_24h_pct"), max_pct=Decimal("65.0"))
+        is True
+    ]
+    slice_50_to_65 = [
+        ep
+        for ep in recorded
+        if passes_pbu_breadth_cap(ep.get("enrollment_market_breadth_24h_pct"), max_pct=Decimal("50.0"))
+        is False
+        and passes_pbu_breadth_cap(ep.get("enrollment_market_breadth_24h_pct"), max_pct=Decimal("65.0"))
+        is True
+    ]
+    return {
+        "read_only": True,
+        "challenger_caps_pct": [float(c) for c in PBU_BREADTH_CHALLENGER_CAPS_PCT],
+        "recorded_tier_a_count": len(recorded),
+        "untracked_legacy_tier_a_count": len(episodes) - len(recorded),
+        "breadth_le_50": _summarize_cohort_m3a(le_50),
+        "breadth_le_55": _summarize_cohort_m3a(le_55),
+        "breadth_le_65": _summarize_cohort_m3a(le_65),
+        "breadth_50_to_65_excluded_slice": _summarize_cohort_m3a(slice_50_to_65),
+    }
+
+
+def _summarize_closed_4h_ema50_challenger(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Read-only secondary shadow feature: standalone and incremental lift over EMA20<=6% cap."""
+    below = [ep for ep in episodes if ep.get("below_closed_4h_ema50") is True]
+    above = [ep for ep in episodes if ep.get("below_closed_4h_ema50") is False]
+    missing_reasons = Counter(
+        str(ep["closed_4h_ema50_missing_reason"])
+        for ep in episodes
+        if ep.get("below_closed_4h_ema50") is None and ep.get("closed_4h_ema50_missing_reason")
+    )
+    ema20_le_6 = [
+        ep for ep in episodes if passes_pbu_ema20_distance_cap(ep.get("dist_below_1h_ema20_pct")) is True
+    ]
+    ema20_le_6_below_4h = [ep for ep in ema20_le_6 if ep.get("below_closed_4h_ema50") is True]
+    ema20_le_6_above_4h = [ep for ep in ema20_le_6 if ep.get("below_closed_4h_ema50") is False]
+    return {
+        "read_only": True,
+        "formula_spec": PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
+        "recorded_tier_a_count": len(below) + len(above),
+        "untracked_legacy_tier_a_count": len(episodes) - (len(below) + len(above)) - sum(missing_reasons.values()),
+        "missing_reason_counts": dict(sorted(missing_reasons.items())),
+        "standalone": {
+            "below_closed_4h_ema50": _summarize_cohort_m3a(below),
+            "above_or_eq_closed_4h_ema50": _summarize_cohort_m3a(above),
+        },
+        "incremental_over_ema20_dist_le_6": {
+            "ema20_le_6_and_below_4h_ema50": _summarize_cohort_m3a(ema20_le_6_below_4h),
+            "ema20_le_6_and_above_or_eq_4h_ema50": _summarize_cohort_m3a(ema20_le_6_above_4h),
+        },
+    }
+
+
 def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     tier_a = [ep for ep in episodes if _is_tier_a_blowoff(ep)]
     tier_b = [ep for ep in episodes if _is_tier_b_blowoff(ep)]
@@ -317,6 +394,8 @@ def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "gate_passed": gate_passed,
         "status": "passed" if gate_passed else ("pending_sample" if paired_n < M3A_MIN_PAIRED else "failed_thresholds"),
         "challenger_25r_exit_read_only": _summarize_challenger_25r_exit(tier_a),
+        "breadth_challenger_read_only": _summarize_breadth_challenger(tier_a),
+        "closed_4h_ema50_challenger_read_only": _summarize_closed_4h_ema50_challenger(tier_a),
         "ema20_dist_challenger_spec": {
             "formula_spec": PBU_EMA20_DIST_FORMULA_SPEC,
             "threshold_pct": float(PBU_EMA20_DIST_CAP_SHADOW_PCT),

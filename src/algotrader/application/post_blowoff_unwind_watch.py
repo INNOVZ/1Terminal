@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -27,6 +28,8 @@ from algotrader.domain.pbu_outcome_minutes import (
 from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
+    PBU_BREADTH_CHALLENGER_CAPS_PCT,
+    PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
     PBU_EMA20_DIST_CAP_SHADOW_PCT,
     PBU_EMA20_DIST_FORMULA_SPEC,
     PBU_GRADUATION_MIN_PRIOR_PUMP_PCT,
@@ -42,6 +45,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     build_pbu_episode_checklist,
     build_pbu_stage_checklist,
     compute_market_breadth_24h_pct,
+    compute_pbu_closed_4h_ema50_state,
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
@@ -50,6 +54,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     is_actionable_pbu_watchlist_stage,
     is_pbu_priority_evaluation,
     is_pbu_tier_a_blowoff,
+    passes_pbu_breadth_cap,
     passes_pbu_ema20_distance_cap,
     plan_pbu_stage0_instruments,
     summarize_pbu_episodes,
@@ -62,6 +67,9 @@ MAX_PENDING_25R_EXTRA_FETCHES = 4
 MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE = 4
 ENROLLMENT_DERIVATIVES_TIMEOUT_SECONDS = 3.0
 ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS = 3.5
+MAX_ENROLLMENT_4H_EMA50_PER_CYCLE = 4
+ENROLLMENT_4H_EMA50_TIMEOUT_SECONDS = 3.0
+ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS = 3.5
 MINUTE_REPAIR_GRACE = timedelta(hours=3)
 
 
@@ -213,18 +221,44 @@ class PostBlowoffUnwindWatchService:
             missing_reason=",".join(missing_parts) if missing_parts else None,
         )
 
+    async def _capture_enrollment_4h_ema50(
+        self,
+        market: MarketDataPort,
+        instrument: Instrument,
+        entry_price: Decimal,
+        now: datetime,
+    ) -> tuple[Decimal | None, bool | None, str | None]:
+        try:
+            bars_4h = list(
+                await asyncio.wait_for(
+                    market.candles(instrument, "4h", 99),
+                    timeout=ENROLLMENT_4H_EMA50_TIMEOUT_SECONDS,
+                )
+            )
+        except Exception as exc:
+            return None, None, f"fetch_error:{type(exc).__name__}"
+        return compute_pbu_closed_4h_ema50_state(
+            entry_price=entry_price,
+            candles_4h=bars_4h,
+            now=now,
+        )
+
     async def run_cycle(
         self,
         market: MarketDataPort,
         *,
         evaluated_at: datetime | None = None,
         derivatives_port: DerivativesDataPort | None = None,
+        capture_4h_ema50: bool | None = None,
     ) -> dict[str, Any]:
         timestamp = evaluated_at or datetime.now(UTC)
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("evaluated_at must be timezone-aware")
         now = timestamp.astimezone(UTC)
         cancel_event = threading.Event()
+        effective_capture_4h = (
+            derivatives_port is not None if capture_4h_ema50 is None else bool(capture_4h_ema50)
+        )
         try:
             return await self._run_cycle(
                 market,
@@ -232,6 +266,7 @@ class PostBlowoffUnwindWatchService:
                 replay=evaluated_at is not None,
                 cancel_event=cancel_event,
                 derivatives_port=derivatives_port,
+                capture_4h_ema50=effective_capture_4h,
             )
         except asyncio.CancelledError:
             cancel_event.set()
@@ -261,6 +296,7 @@ class PostBlowoffUnwindWatchService:
         replay: bool,
         cancel_event: threading.Event,
         derivatives_port: DerivativesDataPort | None = None,
+        capture_4h_ema50: bool = False,
     ) -> dict[str, Any]:
         instruments = list(await market.instruments())
         quotes_list = list(await market.quotes(instruments))
@@ -514,10 +550,19 @@ class PostBlowoffUnwindWatchService:
         f3_would_admit_this_cycle = 0
         ema20_dist_le_6_this_cycle = 0
         ema20_dist_gt_6_this_cycle = 0
+        breadth_cf_would_qualify_above_65: list[dict[str, Any]] = []
+        enrolled_breadth_le_50 = 0
+        enrolled_breadth_50_to_55 = 0
+        enrolled_breadth_55_to_65 = 0
+        cf_no_breadth_policy = replace(self.policy, max_market_breadth_24h_pct=Decimal("100.0"))
         qualified_new: list[tuple[bool, Instrument, PbuEvaluation, Sequence[Candle]]] = []
         enrolled_this_cycle = 0
         evaluated_new = 0
         enrollment_derivatives_captured = 0
+        enrollment_4h_ema50_captured = 0
+        enrollment_4h_ema50_below = 0
+        enrollment_4h_ema50_above_or_eq = 0
+        enrollment_4h_ema50_missing = 0
 
         # 2. Evaluate Stage-0 selected symbols across the Watchlist -> Confirmed Short funnel.
         for inst in selected:
@@ -546,6 +591,54 @@ class PostBlowoffUnwindWatchService:
             )
             if not ev.qualified:
                 rejection_counts[ev.reason] += 1
+                if ev.reason == "broad_market_rally_guard" and quote is not None:
+                    cf_ev = evaluate_pbu_candidate(
+                        sym,
+                        bars,
+                        now=now,
+                        quote=quote,
+                        tick_size=inst.price_tick,
+                        policy=cf_no_breadth_policy,
+                        market_breadth_24h_pct=market_breadth_24h_pct,
+                        btc_ret_6h_pct=btc_ret_6h_pct,
+                    )
+                    if cf_ev.qualified and cf_ev.bracket is not None:
+                        breadth_cf_would_qualify_above_65.append(
+                            {
+                                "symbol": sym,
+                                "base_asset": inst.base_asset,
+                                "track": cf_ev.track.value if cf_ev.track is not None else None,
+                                "conviction_tier": cf_ev.conviction_tier,
+                                "is_tier_a_blowoff": is_pbu_priority_evaluation(cf_ev),
+                                "pre_peak_pump_pct": (
+                                    round(float(cf_ev.pre_peak_pump_pct), 2)
+                                    if cf_ev.pre_peak_pump_pct is not None
+                                    else None
+                                ),
+                                "rel_ret_6h_vs_btc": (
+                                    round(float(cf_ev.rel_ret_6h_vs_btc), 2)
+                                    if cf_ev.rel_ret_6h_vs_btc is not None
+                                    else None
+                                ),
+                                "dist_below_1h_ema20_pct": (
+                                    round(float(cf_ev.dist_below_1h_ema20_pct), 2)
+                                    if cf_ev.dist_below_1h_ema20_pct is not None
+                                    else None
+                                ),
+                                "ema20_dist_le_6": passes_pbu_ema20_distance_cap(
+                                    cf_ev.dist_below_1h_ema20_pct
+                                ),
+                                "market_breadth_24h_pct": (
+                                    float(market_breadth_24h_pct)
+                                    if market_breadth_24h_pct is not None
+                                    else None
+                                ),
+                                "entry_price": float(cf_ev.bracket.entry_price),
+                                "stop_price": float(cf_ev.bracket.stop_price),
+                                "target_price": float(cf_ev.bracket.target_price),
+                                "risk_pct": round(float(cf_ev.bracket.risk_fraction * 100), 2),
+                            }
+                        )
                 if quote is not None:
                     if ev.stage is PbuFunnelStage.EXHAUSTION_STAGING:
                         staging_candidates.append(
@@ -567,6 +660,8 @@ class PostBlowoffUnwindWatchService:
         non_priority_active = sum(1 for ep in active_after if not is_pbu_tier_a_blowoff(ep))
         deriv_fetches_used = 0
         pending_deriv_slots: list[tuple[int, int, Instrument]] = []
+        ema50_4h_fetches_used = 0
+        pending_4h_slots: list[tuple[int, int, Instrument, Decimal]] = []
         for is_priority, inst, ev, cand_bars in qualified_new:
             sym = inst.id.symbol
             if sym in active_symbols_after or inst.base_asset in active_bases_after:
@@ -640,6 +735,16 @@ class PostBlowoffUnwindWatchService:
                             missing_reason="enrollment_derivatives_budget_exhausted",
                         ),
                     )
+            if capture_4h_ema50:
+                if ema50_4h_fetches_used < MAX_ENROLLMENT_4H_EMA50_PER_CYCLE:
+                    ema50_4h_fetches_used += 1
+                    pending_4h_slots.append((u_idx, a_idx, inst, new_ep.entry_price))
+                else:
+                    new_ep = replace(
+                        new_ep,
+                        closed_4h_ema50_missing_reason="enrollment_4h_ema50_budget_exhausted",
+                    )
+                    enrollment_4h_ema50_missing += 1
             updated_episodes.append(new_ep)
             active_after.append(new_ep)
             if not is_priority:
@@ -668,6 +773,18 @@ class PostBlowoffUnwindWatchService:
                 ema20_dist_le_6_this_cycle += 1
             elif ema20_cap_pass is False:
                 ema20_dist_gt_6_this_cycle += 1
+            b50 = passes_pbu_breadth_cap(
+                new_ep.enrollment_market_breadth_24h_pct, max_pct=Decimal("50.0")
+            )
+            b55 = passes_pbu_breadth_cap(
+                new_ep.enrollment_market_breadth_24h_pct, max_pct=Decimal("55.0")
+            )
+            if b50 is True:
+                enrolled_breadth_le_50 += 1
+            elif b55 is True:
+                enrolled_breadth_50_to_55 += 1
+            elif b55 is False:
+                enrolled_breadth_55_to_65 += 1
 
         # Fetch bounded enrollment derivatives concurrently under one shared wall-clock deadline
         # so slow upstream responses never starve the 25s cycle deadline or SQLite save.
@@ -705,6 +822,58 @@ class PostBlowoffUnwindWatchService:
                 updated_episodes[u_idx] = replace(updated_episodes[u_idx], enrollment_derivatives=deriv)
                 active_after[a_idx] = replace(active_after[a_idx], enrollment_derivatives=deriv)
                 enrollment_derivatives_captured += 1
+
+        # Capture strictly closed 4H EMA50 concurrently for newly enrolled episodes only (shadow feature).
+        if pending_4h_slots:
+            task_4h_map: dict[
+                asyncio.Task[tuple[Decimal | None, bool | None, str | None]],
+                tuple[int, int],
+            ] = {
+                asyncio.create_task(
+                    self._capture_enrollment_4h_ema50(market, slot_inst, slot_entry, now)
+                ): (u_idx, a_idx)
+                for u_idx, a_idx, slot_inst, slot_entry in pending_4h_slots
+            }
+            done_4h, pending_4h = await asyncio.wait(
+                task_4h_map.keys(),
+                timeout=ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS,
+            )
+            for task_4h in pending_4h:
+                task_4h.cancel()
+            if pending_4h:
+                await asyncio.gather(*pending_4h, return_exceptions=True)
+            for task_4h, (u_idx, a_idx) in task_4h_map.items():
+                ema50_4h_val: Decimal | None
+                below_4h: bool | None
+                miss_reason: str | None
+                if task_4h in done_4h and not task_4h.cancelled():
+                    exc_4h = task_4h.exception()
+                    if exc_4h is not None:
+                        ema50_4h_val, below_4h, miss_reason = None, None, f"fetch_error:{type(exc_4h).__name__}"
+                    else:
+                        ema50_4h_val, below_4h, miss_reason = task_4h.result()
+                else:
+                    ema50_4h_val, below_4h, miss_reason = None, None, "shared_timeout_exceeded"
+                updated_episodes[u_idx] = replace(
+                    updated_episodes[u_idx],
+                    ema50_4h=ema50_4h_val,
+                    below_closed_4h_ema50=below_4h,
+                    closed_4h_ema50_missing_reason=miss_reason,
+                )
+                active_after[a_idx] = replace(
+                    active_after[a_idx],
+                    ema50_4h=ema50_4h_val,
+                    below_closed_4h_ema50=below_4h,
+                    closed_4h_ema50_missing_reason=miss_reason,
+                )
+                if below_4h is True:
+                    enrollment_4h_ema50_captured += 1
+                    enrollment_4h_ema50_below += 1
+                elif below_4h is False:
+                    enrollment_4h_ema50_captured += 1
+                    enrollment_4h_ema50_above_or_eq += 1
+                else:
+                    enrollment_4h_ema50_missing += 1
 
         # Prioritize BTC-relative weak coins at the top of Watchlist views.
         def _rel_weak_key(item: dict[str, Any]) -> tuple[int, float, str]:
@@ -758,6 +927,24 @@ class PostBlowoffUnwindWatchService:
                 "shadow_only": True,
                 "enrolled_le_6_this_cycle": ema20_dist_le_6_this_cycle,
                 "enrolled_gt_6_this_cycle": ema20_dist_gt_6_this_cycle,
+            },
+            "breadth_counterfactual_challenger": {
+                "shadow_only": True,
+                "live_max_breadth_pct": float(self.policy.max_market_breadth_24h_pct),
+                "challenger_caps_pct": [float(c) for c in PBU_BREADTH_CHALLENGER_CAPS_PCT],
+                "enrolled_le_50_this_cycle": enrolled_breadth_le_50,
+                "enrolled_50_to_55_this_cycle": enrolled_breadth_50_to_55,
+                "enrolled_55_to_65_this_cycle": enrolled_breadth_55_to_65,
+                "would_qualify_above_65_count_this_cycle": len(breadth_cf_would_qualify_above_65),
+                "would_qualify_above_65_this_cycle": breadth_cf_would_qualify_above_65[:20],
+            },
+            "closed_4h_ema50_challenger": {
+                "formula_spec": PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
+                "shadow_only": True,
+                "captured_this_cycle": enrollment_4h_ema50_captured,
+                "below_4h_ema50_this_cycle": enrollment_4h_ema50_below,
+                "above_or_eq_4h_ema50_this_cycle": enrollment_4h_ema50_above_or_eq,
+                "missing_this_cycle": enrollment_4h_ema50_missing,
             },
             "pending_25r_runners_checked": pending_25r_checked,
             "pending_25r_runners_completed": pending_25r_completed,

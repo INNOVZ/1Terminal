@@ -169,6 +169,14 @@ class PostBlowoffUnwindWatchStore:
             "dist_below_1h_ema20_pct": (
                 str(ep.dist_below_1h_ema20_pct) if ep.dist_below_1h_ema20_pct is not None else None
             ),
+            "enrollment_market_breadth_24h_pct": (
+                str(ep.enrollment_market_breadth_24h_pct)
+                if ep.enrollment_market_breadth_24h_pct is not None
+                else None
+            ),
+            "ema50_4h": str(ep.ema50_4h) if ep.ema50_4h is not None else None,
+            "below_closed_4h_ema50": ep.below_closed_4h_ema50,
+            "closed_4h_ema50_missing_reason": ep.closed_4h_ema50_missing_reason,
             "prior_staging_cycles": ep.prior_staging_cycles,
             "be_stop_armed": ep.be_stop_armed,
             "be_simulated_r": (
@@ -307,6 +315,22 @@ class PostBlowoffUnwindWatchStore:
             dist_below_1h_ema20_pct=(
                 Decimal(str(d["dist_below_1h_ema20_pct"]))
                 if d.get("dist_below_1h_ema20_pct") is not None
+                else None
+            ),
+            enrollment_market_breadth_24h_pct=(
+                Decimal(str(d["enrollment_market_breadth_24h_pct"]))
+                if d.get("enrollment_market_breadth_24h_pct") is not None
+                else None
+            ),
+            ema50_4h=(Decimal(str(d["ema50_4h"])) if d.get("ema50_4h") is not None else None),
+            below_closed_4h_ema50=(
+                bool(d["below_closed_4h_ema50"])
+                if d.get("below_closed_4h_ema50") is not None
+                else None
+            ),
+            closed_4h_ema50_missing_reason=(
+                str(d["closed_4h_ema50_missing_reason"])
+                if d.get("closed_4h_ema50_missing_reason") is not None
                 else None
             ),
             prior_staging_cycles=int(d.get("prior_staging_cycles", 0)),

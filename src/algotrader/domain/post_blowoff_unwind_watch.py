@@ -79,6 +79,12 @@ TERMINAL_PBU_STATES = frozenset(
 
 PBU_EMA20_DIST_CAP_SHADOW_PCT = Decimal("6.0")
 PBU_EMA20_DIST_FORMULA_SPEC = "rejection_close_below_ema20_1h_99bar_pct_v1"
+PBU_BREADTH_CHALLENGER_CAPS_PCT: tuple[Decimal, ...] = (
+    Decimal("50.0"),
+    Decimal("55.0"),
+    Decimal("65.0"),
+)
+PBU_CLOSED_4H_EMA50_FORMULA_SPEC = "entry_below_closed_4h_ema50_99bar_v1"
 PBU_PARTIAL_25R_COMPLETE_STATES = frozenset(
     {"target_25r", "be_stop", "stop_breached", "expired_24h"}
 )
@@ -119,6 +125,70 @@ def passes_pbu_ema20_distance_cap(
     if not val.is_finite():
         return None
     return val <= max_pct
+
+
+def passes_pbu_breadth_cap(
+    market_breadth_24h_pct: Decimal | float | str | None,
+    *,
+    max_pct: Decimal,
+) -> bool | None:
+    """Return True/False when enrollment 24h market breadth is recorded, else None."""
+    if market_breadth_24h_pct is None or isinstance(market_breadth_24h_pct, bool):
+        return None
+    try:
+        val = Decimal(str(market_breadth_24h_pct))
+    except Exception:
+        return None
+    if not val.is_finite():
+        return None
+    return val <= max_pct
+
+
+def compute_pbu_closed_4h_ema50_state(
+    *,
+    entry_price: Decimal,
+    candles_4h: Sequence[Candle],
+    now: datetime,
+    period: int = 50,
+) -> tuple[Decimal | None, bool | None, str | None]:
+    """Evaluate strictly closed 4H EMA50 (`closed_at <= now`) relative to frozen entry price."""
+    if not entry_price.is_finite() or entry_price <= ZERO:
+        return None, None, "invalid_entry_price"
+    ref_now = now.astimezone(UTC)
+    by_open: dict[datetime, Candle] = {}
+    for bar in candles_4h:
+        if (
+            not bar.closed
+            or bar.opened_at.tzinfo is None
+            or bar.closed_at.tzinfo is None
+            or not bar.close.is_finite()
+            or bar.close <= ZERO
+        ):
+            continue
+        opened = bar.opened_at.astimezone(UTC)
+        closed = bar.closed_at.astimezone(UTC)
+        if closed > ref_now:
+            continue
+        if abs((closed - opened).total_seconds() - 14400) > 2:
+            continue
+        by_open[opened] = bar
+    valid_4h = [by_open[ts] for ts in sorted(by_open)]
+    if len(valid_4h) < period:
+        return None, None, "insufficient_closed_4h_bars"
+    # Verify the latest closed 4H bar is fresh (within one 4H period + 5m grace) and tail is contiguous.
+    last_closed = valid_4h[-1].closed_at.astimezone(UTC)
+    if not (timedelta(0) <= (ref_now - last_closed) <= timedelta(hours=4, minutes=5)):
+        return None, None, "stale_closed_4h_bars"
+    tail = valid_4h[-period:]
+    for prev_bar, cur_bar in zip(tail, tail[1:], strict=False):
+        gap_s = (cur_bar.opened_at.astimezone(UTC) - prev_bar.opened_at.astimezone(UTC)).total_seconds()
+        if abs(gap_s - 14400) > 2:
+            return None, None, "non_contiguous_4h_bars"
+    ema50_series = ema([c.close for c in valid_4h], period)
+    ema50_val = ema50_series[-1]
+    if not ema50_val.is_finite() or ema50_val <= ZERO:
+        return None, None, "invalid_4h_ema50"
+    return ema50_val, bool(entry_price < ema50_val), None
 
 
 def has_complete_pbu_25r_outcome(episode: PbuWatchEpisode) -> bool:
@@ -359,6 +429,7 @@ class PbuEvaluation:
     sma_24h: Decimal | None = None
     ema20_1h: Decimal | None = None
     dist_below_1h_ema20_pct: Decimal | None = None
+    market_breadth_24h_pct: Decimal | None = None
     ema50_1h: Decimal | None = None
     ema80_1h: Decimal | None = None
     peak_avwap: Decimal | None = None
@@ -444,6 +515,11 @@ class PbuEvaluation:
                 else None
             ),
             "ema20_dist_le_6": passes_pbu_ema20_distance_cap(self.dist_below_1h_ema20_pct),
+            "market_breadth_24h_pct": (
+                round(float(self.market_breadth_24h_pct), 2)
+                if self.market_breadth_24h_pct is not None
+                else None
+            ),
             "ema50_1h": float(self.ema50_1h) if self.ema50_1h is not None else None,
             "vwap_24h": float(self.vwap_24h) if self.vwap_24h is not None else None,
             "below_ema80": (
@@ -603,6 +679,10 @@ class PbuWatchEpisode:
     rel_ret_6h_vs_btc: Decimal | None = None
     below_ema80: bool | None = None
     dist_below_1h_ema20_pct: Decimal | None = None
+    enrollment_market_breadth_24h_pct: Decimal | None = None
+    ema50_4h: Decimal | None = None
+    below_closed_4h_ema50: bool | None = None
+    closed_4h_ema50_missing_reason: str | None = None
     prior_staging_cycles: int = 0
     be_stop_armed: bool = False
     be_simulated_r: Decimal | None = None
@@ -707,6 +787,20 @@ class PbuWatchEpisode:
                 else None
             ),
             "ema20_dist_le_6": passes_pbu_ema20_distance_cap(self.dist_below_1h_ema20_pct),
+            "enrollment_market_breadth_24h_pct": (
+                round(float(self.enrollment_market_breadth_24h_pct), 2)
+                if self.enrollment_market_breadth_24h_pct is not None
+                else None
+            ),
+            "breadth_le_50": passes_pbu_breadth_cap(
+                self.enrollment_market_breadth_24h_pct, max_pct=Decimal("50.0")
+            ),
+            "breadth_le_55": passes_pbu_breadth_cap(
+                self.enrollment_market_breadth_24h_pct, max_pct=Decimal("55.0")
+            ),
+            "ema50_4h": float(self.ema50_4h) if self.ema50_4h is not None else None,
+            "below_closed_4h_ema50": self.below_closed_4h_ema50,
+            "closed_4h_ema50_missing_reason": self.closed_4h_ema50_missing_reason,
             "prior_staging_cycles": self.prior_staging_cycles,
             "be_stop_armed": self.be_stop_armed,
             "be_simulated_r": (
@@ -1826,6 +1920,11 @@ def evaluate_pbu_candidate(
         "sma_24h": sma_24h,
         "ema20_1h": ema20_1h,
         "dist_below_1h_ema20_pct": compute_pbu_rejection_ema20_distance_pct(close_now, ema20_1h),
+        "market_breadth_24h_pct": (
+            market_breadth_24h_pct.quantize(Decimal("0.01"))
+            if market_breadth_24h_pct is not None and market_breadth_24h_pct.is_finite()
+            else None
+        ),
         "ema50_1h": ema50_1h,
         "ema80_1h": ema80_1h,
         "peak_avwap": peak_avwap,
@@ -2186,6 +2285,7 @@ def create_pbu_episode(
         rel_ret_6h_vs_btc=evaluation.rel_ret_6h_vs_btc,
         below_ema80=below_ema80,
         dist_below_1h_ema20_pct=evaluation.dist_below_1h_ema20_pct,
+        enrollment_market_breadth_24h_pct=evaluation.market_breadth_24h_pct,
         partial_t1_075r_t2_25r_state="pending",
         prior_staging_cycles=max(0, int(prior_staging_cycles)),
         current_return_pct=ZERO,
@@ -3576,6 +3676,40 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
                 for e in episodes
                 if is_pbu_tier_a_blowoff(e)
                 and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is False
+            ]
+        ),
+        "tier_a_breadth_le_50": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and passes_pbu_breadth_cap(e.enrollment_market_breadth_24h_pct, max_pct=Decimal("50.0"))
+                is True
+            ]
+        ),
+        "tier_a_breadth_le_55": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and passes_pbu_breadth_cap(e.enrollment_market_breadth_24h_pct, max_pct=Decimal("55.0"))
+                is True
+            ]
+        ),
+        "tier_a_below_closed_4h_ema50": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e) and e.below_closed_4h_ema50 is True
+            ]
+        ),
+        "tier_a_ema20_dist_le_6_and_below_4h_ema50": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is True
+                and e.below_closed_4h_ema50 is True
             ]
         ),
         "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
