@@ -513,3 +513,49 @@ async def test_dead_cat_bounce_filtered_from_watchlist_and_tracked_in_scorecard(
     assert np_sec["tier_a_net_pump_lt_15_dcb"]["resolved_count"] == 1
     assert np_sec["tier_a_peak_vs_98h_ge_090"]["resolved_count"] == 1
     assert np_sec["tier_a_net_pump_ge_15_and_ema20_le_6"]["resolved_count"] == 1
+
+
+def test_net_72h_pump_and_98h_peak_ratio_require_full_contiguous_lookback() -> None:
+    from algotrader.domain.post_blowoff_unwind_watch import evaluate_pbu_candidate
+    from tests.test_post_blowoff_unwind_watch import _blowoff_unwind_candles
+
+    t0 = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+    q = Quote(
+        instrument_id=InstrumentId(Venue.BINANCE_USDM, "NEWUSDT"),
+        bid=Decimal("1.1200"),
+        ask=Decimal("1.1202"),
+        last=Decimal("1.1200"),
+        quote_volume_24h=Decimal("45000000"),
+        price_change_pct_24h=Decimal("-18.0"),
+        observed_at=t0,
+        received_at=t0,
+        exchange_observed_at=t0,
+        book_observed_at=t0,
+        ticker_observed_at=t0,
+    )
+    # 60 closed 1H bars (< 72h, < 98h): both labeled metrics MUST stay None (unknown).
+    c60 = _blowoff_unwind_candles(t0, peak=1.60, low_base=1.00, final_close=1.12, bars_count=60)
+    ev60 = evaluate_pbu_candidate(
+        "NEWUSDT", c60, now=t0, quote=q, tick_size=Decimal("0.0001"),
+        market_breadth_24h_pct=Decimal("45.0"), btc_ret_6h_pct=Decimal("-1.0"),
+    )
+    assert ev60.net_pump_vs_72h_open_pct is None
+    assert ev60.peak_vs_98h_high_ratio is None
+
+    # 80 closed 1H bars (>= 72h, < 98h): net_72h populated, 98h ratio stays None.
+    c80 = _blowoff_unwind_candles(t0, peak=1.60, low_base=1.00, final_close=1.12, bars_count=80)
+    ev80 = evaluate_pbu_candidate(
+        "NEWUSDT", c80, now=t0, quote=q, tick_size=Decimal("0.0001"),
+        market_breadth_24h_pct=Decimal("45.0"), btc_ret_6h_pct=Decimal("-1.0"),
+    )
+    assert ev80.net_pump_vs_72h_open_pct is not None
+    assert ev80.peak_vs_98h_high_ratio is None
+
+    # 98 closed 1H bars (full coverage): BOTH metrics populated.
+    c98 = _blowoff_unwind_candles(t0, peak=1.60, low_base=1.00, final_close=1.12, bars_count=98)
+    ev98 = evaluate_pbu_candidate(
+        "NEWUSDT", c98, now=t0, quote=q, tick_size=Decimal("0.0001"),
+        market_breadth_24h_pct=Decimal("45.0"), btc_ret_6h_pct=Decimal("-1.0"),
+    )
+    assert ev98.net_pump_vs_72h_open_pct is not None
+    assert ev98.peak_vs_98h_high_ratio is not None

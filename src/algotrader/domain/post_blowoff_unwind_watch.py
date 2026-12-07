@@ -1912,18 +1912,22 @@ def evaluate_pbu_candidate(
     pre_peak_pump_pct = (
         (h48 / pre_peak_low - Decimal("1")) * HUNDRED if pre_peak_low > ZERO else ZERO
     )
-    open_72h = bars[pre_start].open
-    net_pump_vs_72h_open_pct = (
-        ((h48 / open_72h - Decimal("1")) * HUNDRED).quantize(Decimal("0.01"))
-        if open_72h.is_finite() and open_72h > ZERO
-        else None
-    )
-    max_high_98h = max((c.high for c in bars), default=h48)
-    peak_vs_98h_high_ratio = (
-        (h48 / max_high_98h).quantize(Decimal("0.0001"))
-        if max_high_98h.is_finite() and max_high_98h > ZERO
-        else None
-    )
+    # Require full contiguous 72h / 98h history before populating labeled net-72h and 98h-ratio
+    # metrics; shorter or gapped history stays explicitly `None` (unknown) rather than mislabeled.
+    net_pump_vs_72h_open_pct: Decimal | None = None
+    if len(bars) >= 72:
+        span_72h_s = (bars[-1].opened_at - bars[-72].opened_at).total_seconds()
+        open_72h = bars[-72].open
+        if abs(span_72h_s - 71 * 3600) <= 2 and open_72h.is_finite() and open_72h > ZERO:
+            net_pump_vs_72h_open_pct = ((h48 / open_72h - Decimal("1")) * HUNDRED).quantize(
+                Decimal("0.01")
+            )
+    peak_vs_98h_high_ratio: Decimal | None = None
+    if len(bars) >= 98:
+        span_98h_s = (bars[-1].opened_at - bars[-98].opened_at).total_seconds()
+        max_high_98h = max((c.high for c in bars[-98:]), default=h48)
+        if abs(span_98h_s - 97 * 3600) <= 2 and max_high_98h.is_finite() and max_high_98h > ZERO:
+            peak_vs_98h_high_ratio = (h48 / max_high_98h).quantize(Decimal("0.0001"))
 
     range_48h_pct = (h48 / l48 - Decimal("1")) * HUNDRED
     drawdown_pct = (close_now / h48 - Decimal("1")) * HUNDRED
