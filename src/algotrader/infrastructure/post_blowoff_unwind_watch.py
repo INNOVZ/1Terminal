@@ -166,6 +166,9 @@ class PostBlowoffUnwindWatchStore:
                 str(ep.rel_ret_6h_vs_btc) if ep.rel_ret_6h_vs_btc is not None else None
             ),
             "below_ema80": ep.below_ema80,
+            "dist_below_1h_ema20_pct": (
+                str(ep.dist_below_1h_ema20_pct) if ep.dist_below_1h_ema20_pct is not None else None
+            ),
             "prior_staging_cycles": ep.prior_staging_cycles,
             "be_stop_armed": ep.be_stop_armed,
             "be_simulated_r": (
@@ -179,6 +182,18 @@ class PostBlowoffUnwindWatchStore:
             "partial_t1_075r_be_simulated_r": (
                 str(ep.partial_t1_075r_be_simulated_r)
                 if ep.partial_t1_075r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_t2_25r_armed": ep.partial_t1_075r_t2_25r_armed,
+            "partial_t1_075r_t2_25r_be_simulated_r": (
+                str(ep.partial_t1_075r_t2_25r_be_simulated_r)
+                if ep.partial_t1_075r_t2_25r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_t2_25r_state": ep.partial_t1_075r_t2_25r_state,
+            "partial_t1_075r_t2_25r_resolved_at": (
+                ep.partial_t1_075r_t2_25r_resolved_at.isoformat()
+                if ep.partial_t1_075r_t2_25r_resolved_at is not None
                 else None
             ),
             "current_return_pct": str(ep.current_return_pct),
@@ -289,6 +304,11 @@ class PostBlowoffUnwindWatchStore:
                 else None
             ),
             below_ema80=bool(d["below_ema80"]) if d.get("below_ema80") is not None else None,
+            dist_below_1h_ema20_pct=(
+                Decimal(str(d["dist_below_1h_ema20_pct"]))
+                if d.get("dist_below_1h_ema20_pct") is not None
+                else None
+            ),
             prior_staging_cycles=int(d.get("prior_staging_cycles", 0)),
             be_stop_armed=bool(d.get("be_stop_armed", False)),
             be_simulated_r=(
@@ -304,6 +324,22 @@ class PostBlowoffUnwindWatchStore:
             partial_t1_075r_be_simulated_r=(
                 Decimal(str(d["partial_t1_075r_be_simulated_r"]))
                 if d.get("partial_t1_075r_be_simulated_r") is not None
+                else None
+            ),
+            partial_t1_075r_t2_25r_armed=bool(d.get("partial_t1_075r_t2_25r_armed", False)),
+            partial_t1_075r_t2_25r_be_simulated_r=(
+                Decimal(str(d["partial_t1_075r_t2_25r_be_simulated_r"]))
+                if d.get("partial_t1_075r_t2_25r_be_simulated_r") is not None
+                else None
+            ),
+            partial_t1_075r_t2_25r_state=(
+                str(d["partial_t1_075r_t2_25r_state"])
+                if d.get("partial_t1_075r_t2_25r_state") is not None
+                else None
+            ),
+            partial_t1_075r_t2_25r_resolved_at=(
+                datetime.fromisoformat(d["partial_t1_075r_t2_25r_resolved_at"]).astimezone(UTC)
+                if d.get("partial_t1_075r_t2_25r_resolved_at")
                 else None
             ),
             current_return_pct=Decimal(str(d.get("current_return_pct", "0"))),
@@ -406,6 +442,30 @@ class PostBlowoffUnwindWatchStore:
                 (PbuWatchState.WATCHING.value,),
             ).fetchall()
         return [self._deserialize_episode(row["payload"]) for row in rows]
+
+    def pending_25r_runner_episodes(self, *, limit: int = 8) -> list[PbuWatchEpisode]:
+        """Return baseline TARGET_REACHED episodes whose independent 2.5R runner path is still pending."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload FROM pbu_shadow_episodes
+                WHERE state = ?
+                ORDER BY updated_at DESC
+                LIMIT 64
+                """,
+                (PbuWatchState.TARGET_REACHED.value,),
+            ).fetchall()
+        pending: list[PbuWatchEpisode] = []
+        for row in rows:
+            ep = self._deserialize_episode(row["payload"])
+            if (
+                ep.partial_t1_075r_t2_25r_state == "pending"
+                and ep.partial_t1_075r_t2_25r_be_simulated_r is None
+            ):
+                pending.append(ep)
+                if len(pending) >= limit:
+                    break
+        return pending
 
     def get_episode(self, episode_id: str) -> PbuWatchEpisode | None:
         with self._lock, self._connect() as conn:

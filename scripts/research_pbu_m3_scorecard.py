@@ -21,8 +21,12 @@ from typing import Any
 
 from algotrader.domain.post_blowoff_unwind_watch import (
     DEFAULT_PBU_POLICY,
+    PBU_EMA20_DIST_CAP_SHADOW_PCT,
+    PBU_EMA20_DIST_FORMULA_SPEC,
+    PBU_PARTIAL_25R_COMPLETE_STATES,
     compute_pbu_conviction_score_raw_fields,
     has_verified_pbu_prior_pump,
+    passes_pbu_ema20_distance_cap,
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.scan_archive import LocalScanArchive
@@ -118,16 +122,25 @@ def _raw_score(ep: Mapping[str, Any]) -> int:
     )
 
 
-def _resolved_sort_key(ep: Mapping[str, Any]) -> tuple[str, str, str]:
+def _resolved_sort_key(
+    ep: Mapping[str, Any],
+    *,
+    resolved_at_field: str = "resolved_at",
+) -> tuple[str, str, str]:
     return (
-        str(ep.get("resolved_at") or ""),
+        str(ep.get(resolved_at_field) or ep.get("resolved_at") or ""),
         str(ep.get("enrolled_at") or ""),
         str(ep.get("episode_id") or ""),
     )
 
 
-def _summarize_exit_series(episodes: Sequence[Mapping[str, Any]], field: str) -> dict[str, Any]:
-    ordered = sorted(episodes, key=_resolved_sort_key)
+def _summarize_exit_series(
+    episodes: Sequence[Mapping[str, Any]],
+    field: str,
+    *,
+    resolved_at_field: str = "resolved_at",
+) -> dict[str, Any]:
+    ordered = sorted(episodes, key=lambda ep: _resolved_sort_key(ep, resolved_at_field=resolved_at_field))
     values = [val for ep in ordered if (val := _as_float(ep.get(field))) is not None]
     n = len(values)
     if n == 0:
@@ -200,6 +213,53 @@ def _summarize_cohort_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, An
     }
 
 
+def _is_complete_25r_episode(ep: Mapping[str, Any]) -> bool:
+    return (
+        str(ep.get("partial_t1_075r_t2_25r_state") or "") in PBU_PARTIAL_25R_COMPLETE_STATES
+        and _as_float(ep.get("partial_t1_075r_t2_25r_be_simulated_r")) is not None
+    )
+
+
+def _summarize_challenger_25r_exit(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Read-only paired comparison of 24h / 33%@0.75R+BE -> 2.5R strictly on complete-path episodes."""
+    resolved = [ep for ep in episodes if _episode_state(ep) in RESOLVED_STATUSES]
+    complete = [ep for ep in resolved if _is_complete_25r_episode(ep)]
+    paired = [
+        ep
+        for ep in complete
+        if _as_float(ep.get("realized_r")) is not None
+        and _as_float(ep.get("partial_t1_075r_be_simulated_r")) is not None
+    ]
+    return {
+        "arm": "partial33_t1_075r_be_t2_25r",
+        "horizon_hours": 24,
+        "target_r": 2.5,
+        "read_only": True,
+        "resolved_cohort_count": len(resolved),
+        "complete_path_count": len(complete),
+        "pending_runner_count": sum(
+            1 for ep in resolved if ep.get("partial_t1_075r_t2_25r_state") == "pending"
+        ),
+        "incomplete_path_count": sum(
+            1 for ep in resolved if ep.get("partial_t1_075r_t2_25r_state") == "incomplete"
+        ),
+        "untracked_legacy_count": sum(
+            1 for ep in resolved if ep.get("partial_t1_075r_t2_25r_state") is None
+        ),
+        "paired_complete_count": len(paired),
+        "paired_episode_ids": [str(ep.get("episode_id") or "") for ep in sorted(paired, key=_resolved_sort_key)],
+        "paired_arms": {
+            "baseline": _summarize_exit_series(paired, "realized_r"),
+            "partial33_t1_075r_be": _summarize_exit_series(paired, "partial_t1_075r_be_simulated_r"),
+            "partial33_t1_075r_be_t2_25r": _summarize_exit_series(
+                paired,
+                "partial_t1_075r_t2_25r_be_simulated_r",
+                resolved_at_field="partial_t1_075r_t2_25r_resolved_at",
+            ),
+        },
+    }
+
+
 def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     tier_a = [ep for ep in episodes if _is_tier_a_blowoff(ep)]
     tier_b = [ep for ep in episodes if _is_tier_b_blowoff(ep)]
@@ -211,6 +271,14 @@ def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     macd_lt_0 = [
         ep for ep in tier_a
         if (macd_h := _as_float(ep.get("macd_hist_1h"))) is not None and macd_h < 0.0
+    ]
+    ema20_dist_le_6 = [
+        ep for ep in tier_a
+        if passes_pbu_ema20_distance_cap(ep.get("dist_below_1h_ema20_pct")) is True
+    ]
+    ema20_dist_gt_6 = [
+        ep for ep in tier_a
+        if passes_pbu_ema20_distance_cap(ep.get("dist_below_1h_ema20_pct")) is False
     ]
 
     primary = _summarize_cohort_m3a(tier_a)
@@ -248,11 +316,20 @@ def _evaluate_m3a(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "recommended_arm": recommended_arm,
         "gate_passed": gate_passed,
         "status": "passed" if gate_passed else ("pending_sample" if paired_n < M3A_MIN_PAIRED else "failed_thresholds"),
+        "challenger_25r_exit_read_only": _summarize_challenger_25r_exit(tier_a),
+        "ema20_dist_challenger_spec": {
+            "formula_spec": PBU_EMA20_DIST_FORMULA_SPEC,
+            "threshold_pct": float(PBU_EMA20_DIST_CAP_SHADOW_PCT),
+            "recorded_tier_a_count": len(ema20_dist_le_6) + len(ema20_dist_gt_6),
+            "untracked_legacy_tier_a_count": len(tier_a) - (len(ema20_dist_le_6) + len(ema20_dist_gt_6)),
+        },
         "parallel_challengers_read_only": {
             "score_ge_75_raw": _summarize_cohort_m3a(score_ge_75),
             "tier_b_blowoff": _summarize_cohort_m3a(tier_b),
             "tier_a_rvol_12h_lt_1_2": _summarize_cohort_m3a(rvol_lt_12),
             "tier_a_macd_hist_1h_lt_0": _summarize_cohort_m3a(macd_lt_0),
+            "tier_a_ema20_dist_le_6": _summarize_cohort_m3a(ema20_dist_le_6),
+            "tier_a_ema20_dist_gt_6": _summarize_cohort_m3a(ema20_dist_gt_6),
         },
     }
 

@@ -27,6 +27,8 @@ from algotrader.domain.pbu_outcome_minutes import (
 from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
+    PBU_EMA20_DIST_CAP_SHADOW_PCT,
+    PBU_EMA20_DIST_FORMULA_SPEC,
     PBU_GRADUATION_MIN_PRIOR_PUMP_PCT,
     PBU_PRIOR_PUMP_WINDOW_SPEC,
     PbuEnrollmentDerivatives,
@@ -35,6 +37,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     PbuWatchEpisode,
     PbuWatchPolicy,
     PbuWatchState,
+    advance_pbu_25r_runner,
     advance_pbu_episode,
     build_pbu_episode_checklist,
     build_pbu_stage_checklist,
@@ -42,10 +45,12 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
+    has_complete_pbu_25r_outcome,
     has_verified_pbu_prior_pump,
     is_actionable_pbu_watchlist_stage,
     is_pbu_priority_evaluation,
     is_pbu_tier_a_blowoff,
+    passes_pbu_ema20_distance_cap,
     plan_pbu_stage0_instruments,
     summarize_pbu_episodes,
 )
@@ -53,6 +58,7 @@ from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwin
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
 
 MAX_MINUTE_WINDOWS_PER_CYCLE = 8
+MAX_PENDING_25R_EXTRA_FETCHES = 4
 MAX_ENROLLMENT_DERIVATIVES_PER_CYCLE = 4
 ENROLLMENT_DERIVATIVES_TIMEOUT_SECONDS = 3.0
 ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS = 3.5
@@ -100,9 +106,18 @@ class PostBlowoffUnwindWatchService:
         active: Sequence[PbuWatchEpisode],
         instruments: dict[str, Instrument],
         hourly: dict[str, list[Candle]],
+        pending_25r: Sequence[PbuWatchEpisode] = (),
     ) -> tuple[dict[str, PbuOutcomeMinutes], dict[str, int]]:
         windows: list[tuple[PbuWatchEpisode, str, datetime, datetime]] = []
-        for ep in sorted(active, key=lambda item: (item.expires_at, item.symbol, item.episode_id)):
+        ordered_candidates = (
+            *sorted(active, key=lambda item: (item.expires_at, item.symbol, item.episode_id)),
+            *sorted(pending_25r, key=lambda item: (item.expires_at, item.symbol, item.episode_id)),
+        )
+        seen_episode_ids: set[str] = set()
+        for ep in ordered_candidates:
+            if ep.episode_id in seen_episode_ids:
+                continue
+            seen_episode_ids.add(ep.episode_id)
             if ep.symbol not in instruments or now >= ep.expires_at + MINUTE_REPAIR_GRACE:
                 continue
             entry_hour = hour_floor(ep.enrolled_at)
@@ -265,6 +280,7 @@ class PostBlowoffUnwindWatchService:
 
         def _load_store_state() -> tuple[
             list[PbuWatchEpisode],
+            list[PbuWatchEpisode],
             dict[str, datetime],
             tuple[str, ...],
             dict[str, dict[str, Any]],
@@ -272,6 +288,7 @@ class PostBlowoffUnwindWatchService:
         ]:
             return (
                 self.store.active_episodes(),
+                self.store.pending_25r_runner_episodes(),
                 self.store.latest_enrolled_by_symbol(),
                 self._active_top_gainer_handoff_symbols(),
                 self.store.recent_staging_records(now=now, max_age_hours=24),
@@ -280,6 +297,7 @@ class PostBlowoffUnwindWatchService:
 
         (
             active,
+            pending_25r_runners,
             latest_enrolled,
             handoff_symbols,
             prior_staging,
@@ -316,6 +334,17 @@ class PostBlowoffUnwindWatchService:
         ][:fresh_budget]
         to_fetch = {**active_refreshes, **{inst.id.symbol: inst for inst in fresh_selection}}
         selected = tuple(inst for inst in stage0_plan.instruments if inst.id.symbol in to_fetch)
+        # Fetch bounded 1H klines for resolved TARGET_REACHED episodes whose independent 2.5R runner
+        # is still pending (strictly outside Stage-0 selection so fresh gainer slots are never displaced).
+        extra_25r_fetches = 0
+        for runner_ep in pending_25r_runners:
+            if (
+                runner_ep.symbol in inst_by_symbol
+                and runner_ep.symbol not in to_fetch
+                and extra_25r_fetches < MAX_PENDING_25R_EXTRA_FETCHES
+            ):
+                to_fetch[runner_ep.symbol] = inst_by_symbol[runner_ep.symbol]
+                extra_25r_fetches += 1
         if "BTCUSDT" in inst_by_symbol and to_fetch:
             to_fetch["BTCUSDT"] = inst_by_symbol["BTCUSDT"]
 
@@ -337,7 +366,14 @@ class PostBlowoffUnwindWatchService:
         minute_enabled = self.settings.pbu_minute_outcomes_enabled
         rebound_capture = minute_enabled and self.settings.pbu_rebound_research_enabled
         minute_inputs, minute_counts = (
-            await self._load_outcome_minutes(market, now, active, inst_by_symbol, candles_by_symbol)
+            await self._load_outcome_minutes(
+                market,
+                now,
+                active,
+                inst_by_symbol,
+                candles_by_symbol,
+                pending_25r=pending_25r_runners,
+            )
             if minute_enabled else ({}, {})
         )
         evidence_observed_at = now if replay else max(now, datetime.now(UTC))
@@ -404,11 +440,63 @@ class PostBlowoffUnwindWatchService:
                 deferred_minute_expiries += 1
             if minute_enabled and ep.rebound_evidence is not None and advanced.state is not PbuWatchState.WATCHING:
                 advanced = replace(advanced, outcome_measurement_version=MINUTE_OUTCOME_VERSION)
+            if (
+                advanced.state is PbuWatchState.TARGET_REACHED
+                and advanced.partial_t1_075r_t2_25r_state == "pending"
+                and advanced.partial_t1_075r_t2_25r_be_simulated_r is None
+            ):
+                advanced = advance_pbu_25r_runner(
+                    advanced,
+                    now=now,
+                    quote=quotes_by_symbol.get(ep.symbol),
+                    closed_1h_bars=candles_by_symbol.get(ep.symbol, ()),
+                    policy=self.policy,
+                    outcome_minutes=minute_inputs.get(ep.episode_id, PbuOutcomeMinutes()) if minute_enabled else None,
+                )
+                if (
+                    minute_enabled
+                    and advanced.partial_t1_075r_t2_25r_state == "incomplete"
+                    and now < advanced.expires_at + MINUTE_REPAIR_GRACE
+                ):
+                    advanced = replace(advanced, partial_t1_075r_t2_25r_state="pending")
             updated_episodes.append(advanced)
             if advanced.state is PbuWatchState.WATCHING:
                 active_after.append(advanced)
             else:
                 resolved_this_cycle += 1
+
+        # 1b. Continue independent 2.5R runner paths for already-resolved TARGET_REACHED episodes.
+        pending_25r_checked = 0
+        pending_25r_completed = 0
+        for runner_ep in pending_25r_runners:
+            pending_25r_checked += 1
+            progressed = advance_pbu_25r_runner(
+                runner_ep,
+                now=now,
+                quote=quotes_by_symbol.get(runner_ep.symbol),
+                closed_1h_bars=candles_by_symbol.get(runner_ep.symbol, ()),
+                policy=self.policy,
+                outcome_minutes=(
+                    minute_inputs.get(runner_ep.episode_id, PbuOutcomeMinutes())
+                    if minute_enabled
+                    else None
+                ),
+            )
+            if (
+                minute_enabled
+                and progressed.partial_t1_075r_t2_25r_state == "incomplete"
+                and now < runner_ep.expires_at + MINUTE_REPAIR_GRACE
+            ):
+                progressed = replace(
+                    runner_ep,
+                    entry_minute_bars=progressed.entry_minute_bars,
+                    partial_t1_075r_t2_25r_armed=progressed.partial_t1_075r_t2_25r_armed,
+                    partial_t1_075r_t2_25r_state="pending",
+                )
+            if progressed != runner_ep:
+                updated_episodes.append(progressed)
+                if has_complete_pbu_25r_outcome(progressed):
+                    pending_25r_completed += 1
 
         active_symbols_after = {ep.symbol for ep in active_after}
         active_bases_after = {ep.base_asset for ep in active_after}
@@ -424,6 +512,8 @@ class PostBlowoffUnwindWatchService:
         capacity_blocked_candidates: list[dict[str, Any]] = []
         f3_would_block_this_cycle: list[dict[str, Any]] = []
         f3_would_admit_this_cycle = 0
+        ema20_dist_le_6_this_cycle = 0
+        ema20_dist_gt_6_this_cycle = 0
         qualified_new: list[tuple[bool, Instrument, PbuEvaluation, Sequence[Candle]]] = []
         enrolled_this_cycle = 0
         evaluated_new = 0
@@ -573,6 +663,11 @@ class PostBlowoffUnwindWatchService:
                         "pre_peak_pump_pct": round(float(new_ep.pre_peak_pump_pct), 2),
                     }
                 )
+            ema20_cap_pass = passes_pbu_ema20_distance_cap(new_ep.dist_below_1h_ema20_pct)
+            if ema20_cap_pass is True:
+                ema20_dist_le_6_this_cycle += 1
+            elif ema20_cap_pass is False:
+                ema20_dist_gt_6_this_cycle += 1
 
         # Fetch bounded enrollment derivatives concurrently under one shared wall-clock deadline
         # so slow upstream responses never starve the 25s cycle deadline or SQLite save.
@@ -657,6 +752,15 @@ class PostBlowoffUnwindWatchService:
                 "would_block_count_this_cycle": len(f3_would_block_this_cycle),
                 "would_block_this_cycle": f3_would_block_this_cycle[:20],
             },
+            "ema20_dist_challenger": {
+                "formula_spec": PBU_EMA20_DIST_FORMULA_SPEC,
+                "threshold_pct": float(PBU_EMA20_DIST_CAP_SHADOW_PCT),
+                "shadow_only": True,
+                "enrolled_le_6_this_cycle": ema20_dist_le_6_this_cycle,
+                "enrolled_gt_6_this_cycle": ema20_dist_gt_6_this_cycle,
+            },
+            "pending_25r_runners_checked": pending_25r_checked,
+            "pending_25r_runners_completed": pending_25r_completed,
             "evaluated_new": evaluated_new,
             "enrolled_count": enrolled_this_cycle,
             "enrolled_by_track": dict(sorted(enrolled_by_track.items())),

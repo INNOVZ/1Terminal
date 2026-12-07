@@ -15,7 +15,7 @@ long/buy or upper-range distribution screening rules.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -77,6 +77,57 @@ TERMINAL_PBU_STATES = frozenset(
     }
 )
 
+PBU_EMA20_DIST_CAP_SHADOW_PCT = Decimal("6.0")
+PBU_EMA20_DIST_FORMULA_SPEC = "rejection_close_below_ema20_1h_99bar_pct_v1"
+PBU_PARTIAL_25R_COMPLETE_STATES = frozenset(
+    {"target_25r", "be_stop", "stop_breached", "expired_24h"}
+)
+
+
+def compute_pbu_rejection_ema20_distance_pct(
+    rejection_close: Decimal | None,
+    ema20_1h: Decimal | None,
+) -> Decimal | None:
+    """Signed % distance of the last closed 1H rejection close below Atlas's 99-bar 1H EMA20.
+
+    Positive when `rejection_close < ema20_1h`: `(ema20_1h - rejection_close) / ema20_1h * 100`.
+    """
+    if (
+        rejection_close is None
+        or ema20_1h is None
+        or not rejection_close.is_finite()
+        or not ema20_1h.is_finite()
+        or rejection_close <= ZERO
+        or ema20_1h <= ZERO
+    ):
+        return None
+    return ((ema20_1h - rejection_close) / ema20_1h * HUNDRED).quantize(Decimal("0.0001"))
+
+
+def passes_pbu_ema20_distance_cap(
+    dist_below_1h_ema20_pct: Decimal | float | str | None,
+    *,
+    max_pct: Decimal = PBU_EMA20_DIST_CAP_SHADOW_PCT,
+) -> bool | None:
+    """Return True/False when rejection-bar EMA20 distance is recorded, else None."""
+    if dist_below_1h_ema20_pct is None or isinstance(dist_below_1h_ema20_pct, bool):
+        return None
+    try:
+        val = Decimal(str(dist_below_1h_ema20_pct))
+    except Exception:
+        return None
+    if not val.is_finite():
+        return None
+    return val <= max_pct
+
+
+def has_complete_pbu_25r_outcome(episode: PbuWatchEpisode) -> bool:
+    """True iff the independent 24h / 33%@0.75R + BE -> 2.5R arm completed its own causal path."""
+    return (
+        episode.partial_t1_075r_t2_25r_be_simulated_r is not None
+        and episode.partial_t1_075r_t2_25r_state in PBU_PARTIAL_25R_COMPLETE_STATES
+    )
+
 
 @dataclass(frozen=True)
 class PbuWatchPolicy:
@@ -104,6 +155,7 @@ class PbuWatchPolicy:
     partial_t1_trigger_r: Decimal = Decimal("1.0")
     partial_t1_075r_trigger_r: Decimal = Decimal("0.75")
     partial_t1_075r_fraction: Decimal = Decimal("0.33")
+    partial_t1_075r_t2_25r_target_r: Decimal = Decimal("2.5")
     # Prior gainer / blow-off regime thresholds (Stage 0 early watch & legacy v2 tracks)
     min_prior_pump_pct: Decimal = Decimal("25.0")
     min_range_48h_pct: Decimal = Decimal("40.0")
@@ -180,6 +232,8 @@ class PbuWatchPolicy:
             raise ValueError("target_rr_multiple must be positive")
         if self.partial_t1_075r_trigger_r <= ZERO or not (ZERO < self.partial_t1_075r_fraction < Decimal("1")):
             raise ValueError("invalid partial_t1_075r parameters")
+        if self.partial_t1_075r_t2_25r_target_r <= self.partial_t1_075r_trigger_r:
+            raise ValueError("partial_t1_075r_t2_25r_target_r must exceed partial_t1_075r_trigger_r")
         if self.horizon_hours < 1 or self.cooldown_hours < 1:
             raise ValueError("horizon_hours and cooldown_hours must be positive")
         if self.max_active_watches < 1 or self.max_candidates_per_cycle < 1:
@@ -304,6 +358,7 @@ class PbuEvaluation:
     ret_4h_pct: Decimal | None = None
     sma_24h: Decimal | None = None
     ema20_1h: Decimal | None = None
+    dist_below_1h_ema20_pct: Decimal | None = None
     ema50_1h: Decimal | None = None
     ema80_1h: Decimal | None = None
     peak_avwap: Decimal | None = None
@@ -383,6 +438,12 @@ class PbuEvaluation:
                 else None
             ),
             "ema20_1h": float(self.ema20_1h) if self.ema20_1h is not None else None,
+            "dist_below_1h_ema20_pct": (
+                round(float(self.dist_below_1h_ema20_pct), 2)
+                if self.dist_below_1h_ema20_pct is not None
+                else None
+            ),
+            "ema20_dist_le_6": passes_pbu_ema20_distance_cap(self.dist_below_1h_ema20_pct),
             "ema50_1h": float(self.ema50_1h) if self.ema50_1h is not None else None,
             "vwap_24h": float(self.vwap_24h) if self.vwap_24h is not None else None,
             "below_ema80": (
@@ -541,6 +602,7 @@ class PbuWatchEpisode:
     conviction_score_raw: int | None = None
     rel_ret_6h_vs_btc: Decimal | None = None
     below_ema80: bool | None = None
+    dist_below_1h_ema20_pct: Decimal | None = None
     prior_staging_cycles: int = 0
     be_stop_armed: bool = False
     be_simulated_r: Decimal | None = None
@@ -548,6 +610,10 @@ class PbuWatchEpisode:
     partial_t1_be_simulated_r: Decimal | None = None
     partial_t1_075r_armed: bool = False
     partial_t1_075r_be_simulated_r: Decimal | None = None
+    partial_t1_075r_t2_25r_armed: bool = False
+    partial_t1_075r_t2_25r_be_simulated_r: Decimal | None = None
+    partial_t1_075r_t2_25r_state: str | None = None
+    partial_t1_075r_t2_25r_resolved_at: datetime | None = None
     current_return_pct: Decimal = ZERO
     peak_mfe_pct: Decimal = ZERO
     worst_mae_pct: Decimal = ZERO
@@ -635,6 +701,12 @@ class PbuWatchEpisode:
                 else None
             ),
             "below_ema80": self.below_ema80,
+            "dist_below_1h_ema20_pct": (
+                round(float(self.dist_below_1h_ema20_pct), 2)
+                if self.dist_below_1h_ema20_pct is not None
+                else None
+            ),
+            "ema20_dist_le_6": passes_pbu_ema20_distance_cap(self.dist_below_1h_ema20_pct),
             "prior_staging_cycles": self.prior_staging_cycles,
             "be_stop_armed": self.be_stop_armed,
             "be_simulated_r": (
@@ -650,6 +722,18 @@ class PbuWatchEpisode:
             "partial_t1_075r_be_simulated_r": (
                 round(float(self.partial_t1_075r_be_simulated_r), 3)
                 if self.partial_t1_075r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_t2_25r_armed": self.partial_t1_075r_t2_25r_armed,
+            "partial_t1_075r_t2_25r_be_simulated_r": (
+                round(float(self.partial_t1_075r_t2_25r_be_simulated_r), 3)
+                if self.partial_t1_075r_t2_25r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_t2_25r_state": self.partial_t1_075r_t2_25r_state,
+            "partial_t1_075r_t2_25r_resolved_at": (
+                self.partial_t1_075r_t2_25r_resolved_at.isoformat()
+                if self.partial_t1_075r_t2_25r_resolved_at is not None
                 else None
             ),
             "range_48h_pct": round(float(self.range_48h_pct), 2),
@@ -1741,6 +1825,7 @@ def evaluate_pbu_candidate(
         "ret_4h_pct": ret_4h_pct,
         "sma_24h": sma_24h,
         "ema20_1h": ema20_1h,
+        "dist_below_1h_ema20_pct": compute_pbu_rejection_ema20_distance_pct(close_now, ema20_1h),
         "ema50_1h": ema50_1h,
         "ema80_1h": ema80_1h,
         "peak_avwap": peak_avwap,
@@ -2100,6 +2185,8 @@ def create_pbu_episode(
         ),
         rel_ret_6h_vs_btc=evaluation.rel_ret_6h_vs_btc,
         below_ema80=below_ema80,
+        dist_below_1h_ema20_pct=evaluation.dist_below_1h_ema20_pct,
+        partial_t1_075r_t2_25r_state="pending",
         prior_staging_cycles=max(0, int(prior_staging_cycles)),
         current_return_pct=ZERO,
         peak_mfe_pct=ZERO,
@@ -2343,6 +2430,18 @@ def advance_pbu_episode(
             friction_fraction=policy.friction_fraction,
         )
         return (t1_075_frac * t1_075_leg_r + t1_075_rest_frac * rest_r).quantize(Decimal("0.001"))
+
+    t2_25r_price = episode.entry_price * (
+        Decimal("1") - episode.risk_fraction * policy.partial_t1_075r_t2_25r_target_r
+    )
+    r25_sim: Decimal | None = episode.partial_t1_075r_t2_25r_be_simulated_r
+    r25_armed = episode.partial_t1_075r_t2_25r_armed if r25_sim is not None else False
+    r25_state: str | None = (
+        episode.partial_t1_075r_t2_25r_state if r25_sim is not None else "pending"
+    )
+    r25_resolved_at: datetime | None = (
+        episode.partial_t1_075r_t2_25r_resolved_at if r25_sim is not None else None
+    )
     trigger = episode.breakdown_trigger
     previous_close: Decimal | None = None
     if trigger and trigger.rule_version == BREAKDOWN_RULE_VERSION and not episode.breakdown_observation:
@@ -2423,7 +2522,7 @@ def advance_pbu_episode(
                 elif bar.low <= episode.target_price:
                     partial_t1_be_simulated_r = _blended_partial_r(episode.target_price)
 
-        # Strictly causal 33% T1 (0.75R) partial + BE on remaining 67% shadow telemetry.
+        # Strictly causal 33% T1 (0.75R) partial + BE on remaining 67% -> 2.0R shadow telemetry.
         if partial_t1_075r_be_simulated_r is None and episode.entry_price > ZERO and episode.risk_fraction > ZERO:
             if not partial_t1_075r_armed:
                 if bar.high >= episode.stop_price:
@@ -2445,6 +2544,21 @@ def advance_pbu_episode(
                     partial_t1_075r_be_simulated_r = _blended_partial_075_r(episode.target_price)
 
         bar_ts = bar.closed_at.astimezone(UTC)
+        # Strictly causal 33% T1 (0.75R) partial + BE -> 2.5R paired challenger (independent path).
+        if r25_sim is None and episode.entry_price > ZERO and episode.risk_fraction > ZERO:
+            r25_armed, r25_sim, r25_state, r25_resolved_at = _step_partial_075r_25r_bar(
+                bar=bar,
+                bar_ts=bar_ts,
+                armed=r25_armed,
+                entry=episode.entry_price,
+                stop_price=episode.stop_price,
+                be_stop_px=be_stop_px,
+                t1_075_price=t1_075_price,
+                t2_25r_price=t2_25r_price,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+                blended_partial_075_r=_blended_partial_075_r,
+            )
         hit_stop = bar.high >= episode.stop_price
         hit_target = bar.low <= episode.target_price
         if source == "hourly" and trigger and previous_close is not None and episode.breakdown_observation is None:
@@ -2503,6 +2617,14 @@ def advance_pbu_episode(
                     if partial_t1_075r_be_simulated_r is not None
                     else res_r
                 ),
+                partial_t1_075r_t2_25r_armed=r25_armed,
+                partial_t1_075r_t2_25r_be_simulated_r=r25_sim if r25_sim is not None else res_r,
+                partial_t1_075r_t2_25r_state=(
+                    r25_state if r25_sim is not None else "stop_breached"
+                ),
+                partial_t1_075r_t2_25r_resolved_at=(
+                    r25_resolved_at if r25_sim is not None else bar_ts
+                ),
                 evaluation_count=episode.evaluation_count + 1,
             )
         if hit_target:
@@ -2543,6 +2665,14 @@ def advance_pbu_episode(
                     if partial_t1_075r_be_simulated_r is not None
                     else _blended_partial_075_r(episode.target_price)
                 ),
+                # Independent 2.5R runner path: never settle prematurely at 2.0R; remain "pending"
+                # until 2.5R target, BE stop, or 24h expiry completes via `advance_pbu_25r_runner`.
+                partial_t1_075r_t2_25r_armed=r25_armed or True,
+                partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
+                partial_t1_075r_t2_25r_state=(
+                    r25_state if r25_sim is not None else "pending"
+                ),
+                partial_t1_075r_t2_25r_resolved_at=r25_resolved_at if r25_sim is not None else None,
                 evaluation_count=episode.evaluation_count + 1,
             )
 
@@ -2603,6 +2733,10 @@ def advance_pbu_episode(
                 and latest_price >= be_stop_px
             ):
                 partial_t1_075r_be_simulated_r = _blended_partial_075_r(be_stop_px)
+            if r25_sim is None and r25_armed and latest_price >= be_stop_px:
+                r25_sim = _blended_partial_075_r(be_stop_px)
+                r25_state = "be_stop"
+                r25_resolved_at = ref_now
             if latest_price >= episode.stop_price:
                 res_r = _realized_r(
                     entry=episode.entry_price,
@@ -2637,6 +2771,14 @@ def advance_pbu_episode(
                         if partial_t1_075r_be_simulated_r is not None
                         else res_r
                     ),
+                    partial_t1_075r_t2_25r_armed=r25_armed,
+                    partial_t1_075r_t2_25r_be_simulated_r=r25_sim if r25_sim is not None else res_r,
+                    partial_t1_075r_t2_25r_state=(
+                        r25_state if r25_sim is not None else "stop_breached"
+                    ),
+                    partial_t1_075r_t2_25r_resolved_at=(
+                        r25_resolved_at if r25_sim is not None else ref_now
+                    ),
                     evaluation_count=episode.evaluation_count + 1,
                 )
             if latest_price <= episode.target_price:
@@ -2652,6 +2794,15 @@ def advance_pbu_episode(
                 if partial_t1_075r_be_simulated_r is None:
                     partial_t1_075r_armed = True
                     partial_t1_075r_be_simulated_r = _blended_partial_075_r(latest_price)
+                if r25_sim is None:
+                    r25_armed = True
+                    if latest_price <= t2_25r_price:
+                        r25_sim = _blended_partial_075_r(latest_price)
+                        r25_state = "target_25r"
+                        r25_resolved_at = ref_now
+                    else:
+                        r25_state = "pending"
+                        r25_resolved_at = None
                 return replace(
                     episode,
                     state=PbuWatchState.TARGET_REACHED,
@@ -2673,6 +2824,10 @@ def advance_pbu_episode(
                     partial_t1_be_simulated_r=partial_t1_be_simulated_r,
                     partial_t1_075r_armed=partial_t1_075r_armed,
                     partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+                    partial_t1_075r_t2_25r_armed=r25_armed,
+                    partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
+                    partial_t1_075r_t2_25r_state=r25_state,
+                    partial_t1_075r_t2_25r_resolved_at=r25_resolved_at,
                     evaluation_count=episode.evaluation_count + 1,
                 )
 
@@ -2730,6 +2885,10 @@ def advance_pbu_episode(
                 partial_t1_be_simulated_r=None,
                 partial_t1_075r_armed=partial_t1_075r_armed,
                 partial_t1_075r_be_simulated_r=None,
+                partial_t1_075r_t2_25r_armed=r25_armed,
+                partial_t1_075r_t2_25r_be_simulated_r=None,
+                partial_t1_075r_t2_25r_state="incomplete",
+                partial_t1_075r_t2_25r_resolved_at=None,
                 evaluation_count=episode.evaluation_count + 1,
             )
         if expiry_sample is not None:
@@ -2764,6 +2923,14 @@ def advance_pbu_episode(
                 partial_t1_075r_be_simulated_r = _blended_partial_075_r(rest_px)
             else:
                 partial_t1_075r_be_simulated_r = res_r
+        if r25_sim is None:
+            if r25_armed:
+                rest_px = be_stop_px if exit_px >= be_stop_px else exit_px
+                r25_sim = _blended_partial_075_r(rest_px)
+            else:
+                r25_sim = res_r
+            r25_state = "expired_24h"
+            r25_resolved_at = episode.expires_at
         return replace(
             episode,
             state=PbuWatchState.EXPIRED_24H,
@@ -2788,6 +2955,10 @@ def advance_pbu_episode(
             partial_t1_be_simulated_r=partial_t1_be_simulated_r,
             partial_t1_075r_armed=partial_t1_075r_armed,
             partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+            partial_t1_075r_t2_25r_armed=r25_armed,
+            partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
+            partial_t1_075r_t2_25r_state=r25_state,
+            partial_t1_075r_t2_25r_resolved_at=r25_resolved_at,
             evaluation_count=episode.evaluation_count + 1,
         )
 
@@ -2807,7 +2978,373 @@ def advance_pbu_episode(
         partial_t1_be_simulated_r=partial_t1_be_simulated_r,
         partial_t1_075r_armed=partial_t1_075r_armed,
         partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+        partial_t1_075r_t2_25r_armed=r25_armed,
+        partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
+        partial_t1_075r_t2_25r_state=r25_state,
+        partial_t1_075r_t2_25r_resolved_at=r25_resolved_at,
         evaluation_count=episode.evaluation_count + 1,
+    )
+
+
+def _step_partial_075r_25r_bar(
+    *,
+    bar: Candle,
+    bar_ts: datetime,
+    armed: bool,
+    entry: Decimal,
+    stop_price: Decimal,
+    be_stop_px: Decimal,
+    t1_075_price: Decimal,
+    t2_25r_price: Decimal,
+    risk_fraction: Decimal,
+    friction_fraction: Decimal,
+    blended_partial_075_r: Callable[[Decimal], Decimal],
+) -> tuple[bool, Decimal | None, str | None, datetime | None]:
+    """Strictly causal single-bar transition for 33% @ +0.75R + BE -> 2.5R (stop checked first)."""
+    if not armed:
+        if bar.high >= stop_price:
+            return (
+                False,
+                _realized_r(
+                    entry=entry,
+                    exit_price=stop_price,
+                    risk_fraction=risk_fraction,
+                    friction_fraction=friction_fraction,
+                ),
+                "stop_breached",
+                bar_ts,
+            )
+        if bar.low <= t2_25r_price:
+            return (True, blended_partial_075_r(t2_25r_price), "target_25r", bar_ts)
+        if bar.low <= t1_075_price:
+            return (True, None, "pending", None)
+        return (False, None, "pending", None)
+    if bar.high >= be_stop_px:
+        return (True, blended_partial_075_r(be_stop_px), "be_stop", bar_ts)
+    if bar.low <= t2_25r_price:
+        return (True, blended_partial_075_r(t2_25r_price), "target_25r", bar_ts)
+    return (True, None, "pending", None)
+
+
+def advance_pbu_25r_runner(
+    episode: PbuWatchEpisode,
+    *,
+    now: datetime,
+    quote: Quote | None,
+    closed_1h_bars: Sequence[Candle] = (),
+    policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
+    outcome_minutes: PbuOutcomeMinutes | None = None,
+) -> PbuWatchEpisode:
+    """Continue the independent 24h / 33%@0.75R + BE -> 2.5R runner after a baseline 2.0R hit.
+
+    Never mutates the baseline episode state, resolved_at, realized_r, or existing M3a arms.
+    Counts the 2.5R outcome only when its own full causal path completes cleanly.
+    """
+    if (
+        episode.state is not PbuWatchState.TARGET_REACHED
+        or episode.partial_t1_075r_t2_25r_state != "pending"
+        or episode.partial_t1_075r_t2_25r_be_simulated_r is not None
+        or episode.entry_price <= ZERO
+        or episode.risk_fraction <= ZERO
+    ):
+        return episode
+
+    ref_now = now.astimezone(UTC)
+    enrolled_utc = episode.enrolled_at.astimezone(UTC)
+    expires_utc = episode.expires_at.astimezone(UTC)
+    cutoff = min(ref_now, expires_utc)
+
+    if enrolled_utc.minute == 0 and enrolled_utc.second == 0 and enrolled_utc.microsecond == 0:
+        expected_first_open = enrolled_utc
+    else:
+        expected_first_open = enrolled_utc.replace(minute=0, second=0, microsecond=0) + timedelta(
+            hours=1
+        )
+
+    valid_closed = sorted(
+        (
+            c
+            for c in closed_1h_bars
+            if c.closed
+            and c.opened_at.tzinfo is not None
+            and c.closed_at.tzinfo is not None
+            and c.high.is_finite()
+            and c.low.is_finite()
+            and c.close.is_finite()
+            and c.low > ZERO
+            and abs((c.closed_at - c.opened_at).total_seconds() - 3600) <= 2
+        ),
+        key=lambda c: c.closed_at,
+    )
+
+    be_stop_px = episode.entry_price * (Decimal("1") - policy.friction_fraction)
+    t1_075_price = episode.entry_price * (
+        Decimal("1") - episode.risk_fraction * policy.partial_t1_075r_trigger_r
+    )
+    t2_25r_price = episode.entry_price * (
+        Decimal("1") - episode.risk_fraction * policy.partial_t1_075r_t2_25r_target_r
+    )
+    t1_075_leg_r = _realized_r(
+        entry=episode.entry_price,
+        exit_price=t1_075_price,
+        risk_fraction=episode.risk_fraction,
+        friction_fraction=policy.friction_fraction,
+    )
+    t1_075_frac = policy.partial_t1_075r_fraction
+    t1_075_rest_frac = Decimal("1") - t1_075_frac
+
+    def _blended_partial_075_r(rest_exit_px: Decimal) -> Decimal:
+        rest_r = _realized_r(
+            entry=episode.entry_price,
+            exit_price=rest_exit_px,
+            risk_fraction=episode.risk_fraction,
+            friction_fraction=policy.friction_fraction,
+        )
+        return (t1_075_frac * t1_075_leg_r + t1_075_rest_frac * rest_r).quantize(Decimal("0.001"))
+
+    def _touched_25r(bar: Candle) -> bool:
+        return bar.high >= episode.stop_price or bar.low <= episode.target_price
+
+    coverage_complete = True
+    entry_minutes: tuple[Candle, ...] = ()
+    expiry_minutes: tuple[Candle, ...] = ()
+    expiry_sample: Candle | None = None
+    repaired_entry_minutes: tuple[Candle, ...] = episode.entry_minute_bars
+
+    if enrolled_utc < expected_first_open and cutoff >= expected_first_open:
+        span_open = expected_first_open - timedelta(hours=1)
+        spanning_bar = next(
+            (
+                bar
+                for bar in valid_closed
+                if abs((bar.opened_at.astimezone(UTC) - span_open).total_seconds()) <= 2
+            ),
+            None,
+        )
+        if outcome_minutes is not None and (
+            episode.entry_minute_bars or spanning_bar is None or _touched_25r(spanning_bar)
+        ):
+            minute_bars = closed_minute_window(
+                episode.entry_minute_bars or outcome_minutes.entry,
+                minute_floor(enrolled_utc),
+                expected_first_open,
+                ref_now,
+            )
+            if minute_bars and minute_bars[0].opened_at < enrolled_utc and _touched_25r(minute_bars[0]):
+                coverage_complete = False
+            elif minute_bars:
+                entry_minutes = tuple(bar for bar in minute_bars if bar.opened_at >= enrolled_utc)
+                repaired_entry_minutes = minute_bars
+            else:
+                coverage_complete = False
+        elif spanning_bar is None or _touched_25r(spanning_bar):
+            coverage_complete = False
+
+    entry_coverage_complete = coverage_complete
+    raw_post_bars = [
+        c
+        for c in valid_closed
+        if c.opened_at.astimezone(UTC) >= expected_first_open
+        and c.closed_at.astimezone(UTC) <= cutoff
+    ]
+    post_bars: list[Candle] = []
+    if cutoff >= expected_first_open + timedelta(hours=1) - timedelta(seconds=2):
+        if (
+            not raw_post_bars
+            or abs((raw_post_bars[0].opened_at.astimezone(UTC) - expected_first_open).total_seconds()) > 2
+        ):
+            coverage_complete = False
+        else:
+            post_bars.append(raw_post_bars[0])
+            for prev_bar, cur_bar in zip(raw_post_bars, raw_post_bars[1:], strict=False):
+                gap_s = (
+                    cur_bar.opened_at.astimezone(UTC) - prev_bar.opened_at.astimezone(UTC)
+                ).total_seconds()
+                if abs(gap_s - 3600) > 2:
+                    coverage_complete = False
+                    break
+                post_bars.append(cur_bar)
+
+    expiry_hour = hour_floor(expires_utc)
+    if outcome_minutes is not None and ref_now >= expires_utc > expiry_hour:
+        minute_end = minute_floor(expires_utc)
+        if minute_end < expires_utc:
+            minute_end += MINUTE
+        tail = closed_minute_window(outcome_minutes.expiry, expiry_hour, minute_end, ref_now)
+        if tail:
+            expiry_minutes = tuple(bar for bar in tail if bar.closed_at <= expires_utc)
+            if len(expiry_minutes) < len(tail) and (
+                tail[-1].high >= be_stop_px or tail[-1].low <= t2_25r_price
+            ):
+                coverage_complete = False
+            elif expiry_minutes:
+                expiry_sample = expiry_minutes[-1]
+            elif post_bars and post_bars[-1].opened_at == expiry_hour - HOUR:
+                expiry_sample = post_bars[-1]
+
+    r25_armed = False
+    r25_sim: Decimal | None = None
+    r25_state: str | None = "pending"
+    r25_resolved_at: datetime | None = None
+    latest_price = episode.latest_price
+
+    outcome_path = [
+        *((bar, "entry_minute") for bar in entry_minutes),
+        *((bar, "hourly") for bar in post_bars),
+        *((bar, "expiry_minute") for bar in expiry_minutes),
+    ]
+    for bar, source in outcome_path:
+        latest_price = bar.close
+        bar_coverage_ok = entry_coverage_complete if source == "entry_minute" else coverage_complete
+        if source == "expiry_minute" and (
+            not post_bars or post_bars[-1].opened_at != expiry_hour - HOUR
+        ):
+            continue
+        if not bar_coverage_ok:
+            continue
+        bar_ts = bar.closed_at.astimezone(UTC)
+        r25_armed, r25_sim, r25_state, r25_resolved_at = _step_partial_075r_25r_bar(
+            bar=bar,
+            bar_ts=bar_ts,
+            armed=r25_armed,
+            entry=episode.entry_price,
+            stop_price=episode.stop_price,
+            be_stop_px=be_stop_px,
+            t1_075_price=t1_075_price,
+            t2_25r_price=t2_25r_price,
+            risk_fraction=episode.risk_fraction,
+            friction_fraction=policy.friction_fraction,
+            blended_partial_075_r=_blended_partial_075_r,
+        )
+        if r25_sim is not None:
+            return replace(
+                episode,
+                entry_minute_bars=repaired_entry_minutes,
+                partial_t1_075r_t2_25r_armed=r25_armed,
+                partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
+                partial_t1_075r_t2_25r_state=r25_state,
+                partial_t1_075r_t2_25r_resolved_at=r25_resolved_at,
+            )
+
+    last_bar_close = post_bars[-1].closed_at.astimezone(UTC) if post_bars else None
+    latest_closed_boundary = cutoff.replace(minute=0, second=0, microsecond=0)
+    bars_current_to_now = (
+        latest_closed_boundary <= expected_first_open
+        or (
+            last_bar_close is not None
+            and abs((latest_closed_boundary - last_bar_close).total_seconds()) <= 2
+        )
+    )
+    quote_obs_utc = (
+        quote.observed_at.astimezone(UTC)
+        if quote is not None and quote.observed_at.tzinfo is not None
+        else None
+    )
+    fresh_quote_ok = (
+        quote is not None
+        and quote_obs_utc is not None
+        and enrolled_utc <= quote_obs_utc <= expires_utc
+        and quote.is_valid_book
+        and quote.last.is_finite()
+        and quote.last > ZERO
+        and quote.is_fresh_at(
+            ref_now,
+            max_age_seconds=policy.quote_max_age_seconds,
+            max_future_seconds=policy.quote_max_future_seconds,
+        )
+    )
+
+    if (
+        fresh_quote_ok
+        and quote is not None
+        and outcome_minutes is None
+        and ref_now < expires_utc
+        and coverage_complete
+        and bars_current_to_now
+    ):
+        q_px = quote.last
+        effective_armed = r25_armed or episode.partial_t1_075r_t2_25r_armed
+        if effective_armed and q_px >= be_stop_px:
+            return replace(
+                episode,
+                entry_minute_bars=repaired_entry_minutes,
+                partial_t1_075r_t2_25r_armed=True,
+                partial_t1_075r_t2_25r_be_simulated_r=_blended_partial_075_r(be_stop_px),
+                partial_t1_075r_t2_25r_state="be_stop",
+                partial_t1_075r_t2_25r_resolved_at=ref_now,
+            )
+        if q_px <= t2_25r_price:
+            return replace(
+                episode,
+                entry_minute_bars=repaired_entry_minutes,
+                partial_t1_075r_t2_25r_armed=True,
+                partial_t1_075r_t2_25r_be_simulated_r=_blended_partial_075_r(q_px),
+                partial_t1_075r_t2_25r_state="target_25r",
+                partial_t1_075r_t2_25r_resolved_at=ref_now,
+            )
+
+    if ref_now >= expires_utc:
+        has_fresh_bar_endpoint = (
+            last_bar_close is not None
+            and abs((expires_utc - last_bar_close).total_seconds()) <= 2
+        )
+        expiry_quote_ok = (
+            quote is not None
+            and quote_obs_utc is not None
+            and enrolled_utc <= quote_obs_utc <= expires_utc
+            and quote.is_valid_book
+            and quote.last.is_finite()
+            and quote.last > ZERO
+            and quote.is_fresh_at(
+                expires_utc,
+                max_age_seconds=policy.quote_max_age_seconds,
+                max_future_seconds=0,
+            )
+        )
+        if outcome_minutes is not None and expires_utc > expiry_hour:
+            has_endpoint = expiry_sample is not None
+        else:
+            has_endpoint = has_fresh_bar_endpoint or (expiry_quote_ok and bars_current_to_now)
+        if not coverage_complete or not has_endpoint or not bars_current_to_now:
+            return replace(
+                episode,
+                entry_minute_bars=repaired_entry_minutes,
+                partial_t1_075r_t2_25r_armed=r25_armed or episode.partial_t1_075r_t2_25r_armed,
+                partial_t1_075r_t2_25r_be_simulated_r=None,
+                partial_t1_075r_t2_25r_state="incomplete",
+                partial_t1_075r_t2_25r_resolved_at=None,
+            )
+        if expiry_sample is not None:
+            exit_px = expiry_sample.close
+        elif has_fresh_bar_endpoint:
+            exit_px = post_bars[-1].close
+        else:
+            exit_px = quote.last if expiry_quote_ok and quote else latest_price
+        effective_armed = r25_armed or episode.partial_t1_075r_t2_25r_armed
+        if effective_armed:
+            rest_px = be_stop_px if exit_px >= be_stop_px else exit_px
+            final_r = _blended_partial_075_r(rest_px)
+        else:
+            final_r = _realized_r(
+                entry=episode.entry_price,
+                exit_price=exit_px,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+            )
+        return replace(
+            episode,
+            entry_minute_bars=repaired_entry_minutes,
+            partial_t1_075r_t2_25r_armed=effective_armed,
+            partial_t1_075r_t2_25r_be_simulated_r=final_r,
+            partial_t1_075r_t2_25r_state="expired_24h",
+            partial_t1_075r_t2_25r_resolved_at=expires_utc,
+        )
+
+    return replace(
+        episode,
+        entry_minute_bars=repaired_entry_minutes,
+        partial_t1_075r_t2_25r_armed=r25_armed or episode.partial_t1_075r_t2_25r_armed,
+        partial_t1_075r_t2_25r_state="pending",
     )
 
 
@@ -2982,6 +3519,18 @@ def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
         "be_075r": _summarize_r_overlay(measured, "be_simulated_r"),
         "partial50_t1_be": _summarize_r_overlay(measured, "partial_t1_be_simulated_r"),
         "partial33_t1_075r_be": _summarize_r_overlay(measured, "partial_t1_075r_be_simulated_r"),
+        "partial33_t1_075r_be_t2_25r": {
+            **_summarize_r_overlay(
+                [e for e in resolved if has_complete_pbu_25r_outcome(e)],
+                "partial_t1_075r_t2_25r_be_simulated_r",
+            ),
+            "pending_count": sum(
+                1 for e in resolved if e.partial_t1_075r_t2_25r_state == "pending"
+            ),
+            "incomplete_count": sum(
+                1 for e in resolved if e.partial_t1_075r_t2_25r_state == "incomplete"
+            ),
+        },
         "paired_exits": _summarize_paired_exits(measured),
     }
 
@@ -3012,6 +3561,22 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         ),
         "prior_pump_lt_20": _summarize_subset(
             [e for e in episodes if not has_verified_pbu_prior_pump(e.pre_peak_pump_pct)]
+        ),
+        "tier_a_ema20_dist_le_6": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is True
+            ]
+        ),
+        "tier_a_ema20_dist_gt_6": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_tier_a_blowoff(e)
+                and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is False
+            ]
         ),
         "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
     }
