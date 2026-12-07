@@ -487,9 +487,9 @@ class PostBlowoffUnwindWatchStore:
                 and ep.partial_t1_075r_t2_25r_be_simulated_r is None
             ):
                 pending.append(ep)
-                if len(pending) >= limit:
-                    break
-        return pending
+        # Prioritize soonest-expiring pending runners so oldest runners are never starved by newer hits.
+        pending.sort(key=lambda ep: (ep.expires_at, ep.enrolled_at, ep.episode_id))
+        return pending[:limit]
 
     def get_episode(self, episode_id: str) -> PbuWatchEpisode | None:
         with self._lock, self._connect() as conn:

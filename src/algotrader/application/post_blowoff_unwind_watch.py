@@ -505,6 +505,9 @@ class PostBlowoffUnwindWatchService:
         pending_25r_checked = 0
         pending_25r_completed = 0
         for runner_ep in pending_25r_runners:
+            # Never mark a deferred or transiently unfetched runner "incomplete" while still inside grace.
+            if runner_ep.symbol not in candles_by_symbol and now < runner_ep.expires_at + MINUTE_REPAIR_GRACE:
+                continue
             pending_25r_checked += 1
             progressed = advance_pbu_25r_runner(
                 runner_ep,
@@ -786,33 +789,61 @@ class PostBlowoffUnwindWatchService:
             elif b55 is False:
                 enrolled_breadth_55_to_65 += 1
 
-        # Fetch bounded enrollment derivatives concurrently under one shared wall-clock deadline
-        # so slow upstream responses never starve the 25s cycle deadline or SQLite save.
-        if derivatives_port is not None and pending_deriv_slots:
-            task_map: dict[asyncio.Task[PbuEnrollmentDerivatives], tuple[int, int]] = {
+        # Fetch bounded enrollment derivatives and closed 4H EMA50 concurrently under ONE shared
+        # 3.5s wall-clock deadline so neither enrichment can compound latency inside the 25s /tick cap.
+        task_deriv_map: dict[asyncio.Task[PbuEnrollmentDerivatives], tuple[int, int]] = (
+            {
                 asyncio.create_task(
                     self._capture_enrollment_derivatives(derivatives_port, slot_inst, now)
                 ): (u_idx, a_idx)
                 for u_idx, a_idx, slot_inst in pending_deriv_slots
             }
-            done_tasks, pending_tasks = await asyncio.wait(
-                task_map.keys(),
-                timeout=ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS,
+            if derivatives_port is not None and pending_deriv_slots
+            else {}
+        )
+        task_4h_map: dict[
+            asyncio.Task[tuple[Decimal | None, bool | None, str | None]],
+            tuple[int, int],
+        ] = (
+            {
+                asyncio.create_task(
+                    self._capture_enrollment_4h_ema50(market, slot_inst, slot_entry, now)
+                ): (u_idx, a_idx)
+                for u_idx, a_idx, slot_inst, slot_entry in pending_4h_slots
+            }
+            if pending_4h_slots
+            else {}
+        )
+        all_enrichment_tasks: set[asyncio.Task[Any]] = set(task_deriv_map) | set(task_4h_map)
+        if all_enrichment_tasks:
+            if task_deriv_map and task_4h_map:
+                shared_timeout = min(
+                    ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS,
+                    ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS,
+                )
+            elif task_deriv_map:
+                shared_timeout = ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS
+            else:
+                shared_timeout = ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS
+            done_enrich, pending_enrich = await asyncio.wait(
+                all_enrichment_tasks,
+                timeout=shared_timeout,
             )
-            for task in pending_tasks:
-                task.cancel()
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
-            for task, (u_idx, a_idx) in task_map.items():
-                if task in done_tasks and not task.cancelled():
-                    exc = task.exception()
+            for pending_task in pending_enrich:
+                pending_task.cancel()
+            if pending_enrich:
+                await asyncio.gather(*pending_enrich, return_exceptions=True)
+
+            for deriv_task, (u_idx, a_idx) in task_deriv_map.items():
+                if deriv_task in done_enrich and not deriv_task.cancelled():
+                    exc = deriv_task.exception()
                     deriv = (
                         PbuEnrollmentDerivatives(
                             captured_at=now,
                             missing_reason=f"fetch_error:{type(exc).__name__}",
                         )
                         if exc is not None
-                        else task.result()
+                        else deriv_task.result()
                     )
                 else:
                     deriv = PbuEnrollmentDerivatives(
@@ -823,30 +854,11 @@ class PostBlowoffUnwindWatchService:
                 active_after[a_idx] = replace(active_after[a_idx], enrollment_derivatives=deriv)
                 enrollment_derivatives_captured += 1
 
-        # Capture strictly closed 4H EMA50 concurrently for newly enrolled episodes only (shadow feature).
-        if pending_4h_slots:
-            task_4h_map: dict[
-                asyncio.Task[tuple[Decimal | None, bool | None, str | None]],
-                tuple[int, int],
-            ] = {
-                asyncio.create_task(
-                    self._capture_enrollment_4h_ema50(market, slot_inst, slot_entry, now)
-                ): (u_idx, a_idx)
-                for u_idx, a_idx, slot_inst, slot_entry in pending_4h_slots
-            }
-            done_4h, pending_4h = await asyncio.wait(
-                task_4h_map.keys(),
-                timeout=ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS,
-            )
-            for task_4h in pending_4h:
-                task_4h.cancel()
-            if pending_4h:
-                await asyncio.gather(*pending_4h, return_exceptions=True)
             for task_4h, (u_idx, a_idx) in task_4h_map.items():
                 ema50_4h_val: Decimal | None
                 below_4h: bool | None
                 miss_reason: str | None
-                if task_4h in done_4h and not task_4h.cancelled():
+                if task_4h in done_enrich and not task_4h.cancelled():
                     exc_4h = task_4h.exception()
                     if exc_4h is not None:
                         ema50_4h_val, below_4h, miss_reason = None, None, f"fetch_error:{type(exc_4h).__name__}"

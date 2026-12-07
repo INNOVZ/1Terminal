@@ -381,3 +381,56 @@ async def test_m3_scorecard_batch1_challenger_slices_and_complete_path_gating() 
     dom = summarize_pbu_episodes([_episode(symbol="A", dist_ema20=Decimal("4.0")), _episode(symbol="B", dist_ema20=Decimal("8.0"))])
     assert dom["by_quality"]["tier_a_ema20_dist_le_6"]["total_episodes"] == 1
     assert dom["by_quality"]["tier_a_ema20_dist_gt_6"]["total_episodes"] == 1
+
+
+@pytest.mark.asyncio
+async def test_deferred_or_unfetched_pending_25r_runner_stays_pending_during_grace(tmp_path: Path) -> None:
+    store = PostBlowoffUnwindWatchStore(tmp_path / "pbu_defer.sqlite")
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+    ep = _episode(symbol="DEFERUSDT", enrolled_at=t0, entry="100", risk_fraction="0.10")
+    b1 = _bar(t0, "100", "102", "90", "91")
+    b2 = _bar(t0 + timedelta(hours=1), "91", "95", "79", "82")
+    res = advance_pbu_episode(
+        ep, now=t0 + timedelta(hours=2), quote=None, closed_1h_bars=[b1, b2], policy=DEFAULT_PBU_POLICY
+    )
+    store.save_cycle(
+        {"cycle_id": "seed", "evaluated_at": (t0 + timedelta(hours=2)).isoformat(), "status": "ok"},
+        [res],
+    )
+
+    inst = Instrument(
+        id=InstrumentId(Venue.BINANCE_USDM, "DEFERUSDT"),
+        base_asset="DEFER",
+        quote_asset="USDT",
+        asset_class=AssetClass.CRYPTO,
+        market_kind=MarketKind.FUTURES,
+        trading=True,
+        price_tick=Decimal("0.01"),
+        quantity_step=Decimal("1"),
+        min_quantity=Decimal("1"),
+        min_notional=Decimal("5"),
+    )
+
+    class _FailingCandleMarket:
+        async def instruments(self) -> list[Instrument]:
+            return [inst]
+
+        async def quotes(self, instruments: list[Instrument]) -> list[Quote]:
+            return [_quote("DEFERUSDT", "82", t0 + timedelta(hours=24))]
+
+        async def candles(self, instrument: Instrument, timeframe: str, limit: int) -> list[Candle]:
+            raise RuntimeError("transient_binance_timeout")
+
+    svc = PostBlowoffUnwindWatchService(store, Settings(pbu_minute_outcomes_enabled=False))
+    # Exactly at expiry (within MINUTE_REPAIR_GRACE): transient fetch failure MUST keep runner pending.
+    await svc.run_cycle(_FailingCandleMarket(), evaluated_at=t0 + timedelta(hours=24))  # type: ignore[arg-type]
+    after_transient = store.get_episode(res.episode_id)
+    assert after_transient is not None
+    assert after_transient.partial_t1_075r_t2_25r_state == "pending"
+
+    # Past MINUTE_REPAIR_GRACE (expires_at + 4h): unrecoverable gap cleanly resolves to "incomplete".
+    await svc.run_cycle(_FailingCandleMarket(), evaluated_at=t0 + timedelta(hours=28))  # type: ignore[arg-type]
+    after_grace = store.get_episode(res.episode_id)
+    assert after_grace is not None
+    assert after_grace.partial_t1_075r_t2_25r_state == "incomplete"
+    assert after_grace.partial_t1_075r_t2_25r_be_simulated_r is None
