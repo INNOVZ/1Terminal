@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { Suspense, useEffect, useState, useMemo, useCallback, useRef } from "react";
 import dynamic from "next/dynamic";
+import { useRouter, useSearchParams } from "next/navigation";
 import { AccountScope } from "../lib/accountScope";
+import { parseWatchlistTab, watchlistTabHref } from "../lib/candidateNotifications";
 import type { User } from "@supabase/supabase-js";
 import {
   BookmarkCheck,
@@ -108,17 +110,10 @@ function rowToWatchlistItem(row: UserWatchlistRow): WatchlistItem {
   };
 }
 
-export default function WatchlistPage() {
-  const [workspaceTab, setWorkspaceTab] = useState<"auto" | "shadow" | "personal">("auto");
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const tabParam = new URLSearchParams(window.location.search).get("tab");
-    if (tabParam !== "shadow" && tabParam !== "personal") return;
-    const timer = setTimeout(() => {
-      setWorkspaceTab(tabParam);
-    }, 0);
-    return () => clearTimeout(timer);
-  }, []);
+function WatchlistPageContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const workspaceTab = parseWatchlistTab(searchParams?.get("tab") ?? null);
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [items, setItems] = useState<WatchlistItem[]>([]);
@@ -716,7 +711,7 @@ export default function WatchlistPage() {
       >
         <button
           type="button"
-          onClick={() => setWorkspaceTab("auto")}
+          onClick={() => router.replace(watchlistTabHref("auto"), { scroll: false })}
           style={{
             padding: "8px 14px",
             borderRadius: "8px",
@@ -732,7 +727,7 @@ export default function WatchlistPage() {
         </button>
         <button
           type="button"
-          onClick={() => setWorkspaceTab("shadow")}
+          onClick={() => router.replace(watchlistTabHref("shadow"), { scroll: false })}
           style={{
             padding: "8px 14px",
             borderRadius: "8px",
@@ -748,7 +743,7 @@ export default function WatchlistPage() {
         </button>
         <button
           type="button"
-          onClick={() => setWorkspaceTab("personal")}
+          onClick={() => router.replace(watchlistTabHref("personal"), { scroll: false })}
           style={{
             padding: "8px 14px",
             borderRadius: "8px",
@@ -1169,5 +1164,13 @@ export default function WatchlistPage() {
         />
       )}
     </div>
+  );
+}
+
+export default function WatchlistPage() {
+  return (
+    <Suspense fallback={null}>
+      <WatchlistPageContent />
+    </Suspense>
   );
 }

@@ -14,6 +14,7 @@ import {
 import { formatCandidatePrice } from "../../components/CandidateSidebar";
 
 import { pbuEpisodeHref, type PbuShadowEpisode } from "../../lib/pbuEpisode";
+import { emitCandidateSnapshot } from "../../lib/candidateNotificationRuntime";
 
 export interface PbuStageCandidate {
   symbol: string;
@@ -163,11 +164,13 @@ export default function ShadowShortWatchSection() {
   const fetchPbu = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLoading(true);
     try {
+      const requestStartedAtMs = Date.now();
       const res = await fetch("/api/screener/pbu-watch", { cache: "no-store" });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const payload = (await res.json()) as PbuWatchPayload;
+      emitCandidateSnapshot("pbu", payload, requestStartedAtMs);
       setData(payload);
       setError(null);
     } catch (err) {

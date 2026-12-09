@@ -13,6 +13,7 @@ import {
   Pin,
 } from "lucide-react";
 import { formatCandidatePrice } from "../../components/CandidateSidebar";
+import { emitCandidateSnapshot } from "../../lib/candidateNotificationRuntime";
 import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsights";
 
 export interface AutoWatchEpisode {
@@ -179,11 +180,13 @@ export default function AutoWatchlistSection({
     async () => {
       try {
         setErrorMsg(null);
+        const requestStartedAtMs = Date.now();
         const res = await fetch(`/api/watchlist/auto?days=${days}`, { cache: "no-store" });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
         const payload = (await res.json()) as AutoWatchPayload;
+        emitCandidateSnapshot("watchlist", payload, requestStartedAtMs);
         setData(payload);
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : "Failed to load 48h auto-watchlist");

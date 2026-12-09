@@ -29,6 +29,8 @@ import {
 import { formatCandidatePrice } from "./components/CandidateSidebar";
 import { operatorRequestHeaders } from "./lib/operatorClient";
 import { isWithheldStatus, screenerPublication } from "./lib/screenerPublication";
+import { emitCandidateSnapshot } from "./lib/candidateNotificationRuntime";
+import { preserveWatchlistSelectionOnRadarClear } from "./lib/candidateNotifications";
 import { getSupabaseClient, type UserWatchlistRow } from "./lib/supabaseClient";
 import { AccountScope, type AccountTicket } from "./lib/accountScope";
 
@@ -310,10 +312,13 @@ function RadarPageContent() {
   const searchParams = useSearchParams();
   const symbolParam = searchParams ? searchParams.get("symbol") : null;
   const pbuEpisodeId = searchParams?.get("pbuEpisode") || null;
+  const watchlistEpisodeParam = searchParams?.get("watchlistEpisode") || null;
   const openShorts = searchParams?.get("shorts") === "1";
 
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [autoWatchlist, setAutoWatchlist] = useState<SidebarWatchlistEpisode[]>([]);
+  const [autoWatchlistCompletedSeq, setAutoWatchlistCompletedSeq] = useState(0);
+  const autoWatchlistLoaded = autoWatchlistCompletedSeq > 0;
   const [pbuWatchlistStages, setPbuWatchlistStages] = useState<PbuWatchlistStage[]>([]);
   const [shadowShorts, setShadowShorts] = useState<PbuShadowEpisode[]>([]);
   const [shadowHistory, setShadowHistory] = useState<PbuShadowEpisode[]>([]);
@@ -522,10 +527,23 @@ function RadarPageContent() {
   const handleCandleChange = useCallback((c: Candle) => setActiveCandle(c), []);
 
   const selectedSymbolRef = useRef<string>("");
+  const activeWatchlistSelectedRef = useRef(false);
+  useEffect(() => {
+    activeWatchlistSelectedRef.current = activeOpportunity?.radar_status === "WATCHLIST_48H";
+  }, [activeOpportunity]);
   const appliedSymbolParamRef = useRef<string | null>(null);
+  const appliedWatchlistEpisodeRef = useRef<string | null>(null);
+  const autoWatchlistNextSeqRef = useRef(0);
+  const autoWatchlistCompletedSeqRef = useRef(0);
+  const watchlistEpisodeStateRef = useRef<{
+    param: string | null;
+    minFreshSeq: number;
+    refreshTriggered: boolean;
+  }>({ param: null, minFreshSeq: 0, refreshTriggered: false });
 
   const handleSelectOpportunity = useCallback((opp: Opportunity) => {
     selectedSymbolRef.current = opp.symbol.toUpperCase();
+    activeWatchlistSelectedRef.current = opp.radar_status === "WATCHLIST_48H";
     const existingCandles =
       opp.candles && opp.candles.length > 0
         ? opp.candles
@@ -633,6 +651,7 @@ function RadarPageContent() {
 
     setSelectedPbuStageSymbol(null);
     setInspectedView(null);
+    activeWatchlistSelectedRef.current = true;
     setActiveOpportunity(watchlistOpp);
 
     void fetch(`/api/chart/${encodeURIComponent(ep.symbol)}`)
@@ -784,8 +803,10 @@ function RadarPageContent() {
       if (!incoming || !incoming.opportunities) return;
       if (incoming.opportunities.length === 0) {
         setOpportunities([]);
-        setActiveOpportunity(null);
-        setActiveCandle(null);
+        setActiveOpportunity(preserveWatchlistSelectionOnRadarClear);
+        if (!activeWatchlistSelectedRef.current) {
+          setActiveCandle(null);
+        }
         return;
       }
       const enriched: Opportunity[] = incoming.opportunities.map((o: Opportunity) => ({
@@ -936,6 +957,7 @@ function RadarPageContent() {
 
       const controller = new AbortController();
       const requestTimeout = setTimeout(() => controller.abort(), 25000);
+      const requestStartedAtMs = Date.now();
       const res = await fetch(url, {
         cache: "no-store",
         credentials: "same-origin",
@@ -947,6 +969,7 @@ function RadarPageContent() {
       let data: ScreenerResponse | null = null;
       if (res && res.ok) {
         data = (await res.json()) as ScreenerResponse;
+        emitCandidateSnapshot("radar", data, requestStartedAtMs);
       } else if (isLiveRefresh && res && !res.ok) {
         setIsScanning(false);
         setScanSource(null);
@@ -981,8 +1004,10 @@ function RadarPageContent() {
         setDataStatus(publication.status);
         setStatusDetail(publication.detail);
         setOpportunities([]);
-        setActiveOpportunity(null);
-        setActiveCandle(null);
+        setActiveOpportunity(preserveWatchlistSelectionOnRadarClear);
+        if (!activeWatchlistSelectedRef.current) {
+          setActiveCandle(null);
+        }
       }
 
       // If backend reports an active background scan:
@@ -1056,8 +1081,10 @@ function RadarPageContent() {
             : "Live scan unavailable; prior qualifications withheld.");
         setStatusDetail(detail);
         setOpportunities([]);
-        setActiveOpportunity(null);
-        setActiveCandle(null);
+        setActiveOpportunity(preserveWatchlistSelectionOnRadarClear);
+        if (!activeWatchlistSelectedRef.current) {
+          setActiveCandle(null);
+        }
         if (notifyCompletion) {
           scheduleTransientNotification(
             resolvedStatus === "stale"
@@ -1161,7 +1188,15 @@ function RadarPageContent() {
   // When 0 live 5/5 Radar candidates exist, keep the Pre-Breakout Radar page alive
   // using staged Pre-Breakout Watchlist coils instead of dead-ending on an empty screen.
   useEffect(() => {
-    if (loading || isScanning || isWithheldStatus(dataStatus) || symbolParam || pbuEpisodeId || inspectedView) {
+    if (
+      loading ||
+      isScanning ||
+      isWithheldStatus(dataStatus) ||
+      symbolParam ||
+      pbuEpisodeId ||
+      watchlistEpisodeParam ||
+      inspectedView
+    ) {
       return;
     }
     if (opportunities.length > 0 || autoWatchlist.length === 0) {
@@ -1184,6 +1219,7 @@ function RadarPageContent() {
     dataStatus,
     symbolParam,
     pbuEpisodeId,
+    watchlistEpisodeParam,
     inspectedView,
     opportunities.length,
     autoWatchlist,
@@ -1191,17 +1227,94 @@ function RadarPageContent() {
     handleSelectWatchlistEpisode,
   ]);
 
+  const fetchAutoWatchlist = useCallback(async () => {
+    const seq = ++autoWatchlistNextSeqRef.current;
+    try {
+      const requestStartedAtMs = Date.now();
+      const res = await fetch("/api/watchlist/auto?days=7", { cache: "no-store" }).catch(() => null);
+      if (!res || !res.ok) return;
+      const payload = (await res.json()) as { watchlist?: SidebarWatchlistEpisode[] };
+      emitCandidateSnapshot("watchlist", payload, requestStartedAtMs);
+      if (Array.isArray(payload.watchlist) && seq >= autoWatchlistCompletedSeqRef.current) {
+        autoWatchlistCompletedSeqRef.current = seq;
+        setAutoWatchlist(payload.watchlist);
+        setAutoWatchlistCompletedSeq(seq);
+      }
+    } catch {}
+  }, []);
+
   useEffect(() => {
-    const fetchAutoWatchlist = async () => {
-      try {
-        const res = await fetch("/api/watchlist/auto?days=7", { cache: "no-store" }).catch(() => null);
-        if (!res || !res.ok) return;
-        const payload = (await res.json()) as { watchlist?: SidebarWatchlistEpisode[] };
-        if (Array.isArray(payload.watchlist)) {
-          setAutoWatchlist(payload.watchlist);
+    if (!watchlistEpisodeParam) {
+      appliedWatchlistEpisodeRef.current = null;
+      watchlistEpisodeStateRef.current = {
+        param: null,
+        minFreshSeq: 0,
+        refreshTriggered: false,
+      };
+      return;
+    }
+
+    if (watchlistEpisodeStateRef.current.param !== watchlistEpisodeParam) {
+      watchlistEpisodeStateRef.current = {
+        param: watchlistEpisodeParam,
+        minFreshSeq: autoWatchlistNextSeqRef.current + 1,
+        refreshTriggered: false,
+      };
+    }
+
+    if (!autoWatchlistLoaded) {
+      if (
+        autoWatchlistNextSeqRef.current > 0 &&
+        !watchlistEpisodeStateRef.current.refreshTriggered
+      ) {
+        watchlistEpisodeStateRef.current.refreshTriggered = true;
+        void fetchAutoWatchlist();
+      }
+      return;
+    }
+    if (appliedWatchlistEpisodeRef.current === watchlistEpisodeParam) {
+      return;
+    }
+
+    const matched = autoWatchlist.find(
+      (ep) => ep.episode_id === watchlistEpisodeParam,
+    );
+    if (matched) {
+      const timer = setTimeout(() => {
+        appliedWatchlistEpisodeRef.current = watchlistEpisodeParam;
+        setSelectedPbuStageSymbol(null);
+        handleSelectWatchlistEpisode(matched);
+        if (pbuEpisodeId) {
+          router.replace(`/?watchlistEpisode=${encodeURIComponent(watchlistEpisodeParam)}`, {
+            scroll: false,
+          });
         }
-      } catch {}
-    };
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+
+    if (autoWatchlistCompletedSeq < watchlistEpisodeStateRef.current.minFreshSeq) {
+      if (!watchlistEpisodeStateRef.current.refreshTriggered) {
+        watchlistEpisodeStateRef.current.refreshTriggered = true;
+        void fetchAutoWatchlist();
+      }
+      return;
+    }
+
+    appliedWatchlistEpisodeRef.current = watchlistEpisodeParam;
+    router.replace("/watchlist", { scroll: false });
+  }, [
+    watchlistEpisodeParam,
+    autoWatchlistLoaded,
+    autoWatchlistCompletedSeq,
+    autoWatchlist,
+    fetchAutoWatchlist,
+    handleSelectWatchlistEpisode,
+    pbuEpisodeId,
+    router,
+  ]);
+
+  useEffect(() => {
     const fetchUniverse = async () => {
       try {
         const res = await fetch("/api/screener/universe", { cache: "no-store" }).catch(() => null);
@@ -1214,12 +1327,14 @@ function RadarPageContent() {
     };
     const fetchShadowShorts = async () => {
       try {
+        const requestStartedAtMs = Date.now();
         const res = await fetch("/api/screener/pbu-watch", { cache: "no-store" }).catch(() => null);
         if (!res || !res.ok) return;
         const payload = (await res.json()) as {
           enabled?: boolean; active?: PbuShadowEpisode[]; resolved?: PbuShadowEpisode[];
           watchlist_stages?: PbuWatchlistStage[];
         };
+        emitCandidateSnapshot("pbu", payload, requestStartedAtMs);
         setPbuWatchlistStages(payload.enabled === true && Array.isArray(payload.watchlist_stages)
           ? payload.watchlist_stages.filter((row) => /^[A-Z0-9]{2,24}$/.test(row.symbol)
             && (row.stage === "early_watch" || row.stage === "exhaustion_staging")
@@ -1261,7 +1376,7 @@ function RadarPageContent() {
         notificationTimerRef.current = null;
       }
     };
-  }, [fetchScreener]);
+  }, [fetchScreener, fetchAutoWatchlist]);
 
   // Dynamically react ONLY when URL symbol param itself changes (never fight manual sidebar clicks)
   useEffect(() => {
@@ -1367,7 +1482,7 @@ function RadarPageContent() {
       window.removeEventListener("atlas:trigger-rescan", handleTriggerRescan);
       window.removeEventListener("atlas:operator-auth-required", handleOperatorAuthRequired);
     };
-  }, [fetchScreener]);
+  }, [fetchScreener, fetchAutoWatchlist]);
 
   // --------------------------------------------------------------------------
   // Real-time Multi-Ticker Streaming & Snapshot for ALL candidate & watchlist tokens
@@ -2332,20 +2447,25 @@ function RadarPageContent() {
               universeTokens={universeTokens}
               activeSymbol={pbuEpisodeId || activePbuStage ? "" : inspectedView?.symbol ?? activeOpportunity?.symbol ?? ""}
               onSelect={(opp) => {
-                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                if (pbuEpisodeId || watchlistEpisodeParam) router.replace("/", { scroll: false });
                 handleSelectOpportunity(opp);
               }}
               onSelectWatchlist={(episode) => {
-                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                if (
+                  pbuEpisodeId ||
+                  (watchlistEpisodeParam && watchlistEpisodeParam !== episode.episode_id)
+                ) {
+                  router.replace("/", { scroll: false });
+                }
                 handleSelectWatchlistEpisode(episode);
               }}
               onSelectPbuStage={(stage) => {
-                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                if (pbuEpisodeId || watchlistEpisodeParam) router.replace("/", { scroll: false });
                 setInspectedView(null);
                 setSelectedPbuStageSymbol(stage.symbol);
               }}
               onInspectSymbol={(symbol) => {
-                if (pbuEpisodeId) router.replace("/", { scroll: false });
+                if (pbuEpisodeId || watchlistEpisodeParam) router.replace("/", { scroll: false });
                 void handleInspectUniverseSymbol(symbol);
               }}
               livePrices={livePrices}

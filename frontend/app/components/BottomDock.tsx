@@ -15,6 +15,7 @@ import { memo, useEffect, useState, useRef, useCallback } from "react";
 import type { User } from "@supabase/supabase-js";
 import { getSupabaseClient } from "../lib/supabaseClient";
 import SupabaseAuthPanel from "../watchlist/components/SupabaseAuthPanel";
+import NotificationBellControl from "./NotificationBellControl";
 
 interface BottomDockProps {
   watchlistCount?: number;
@@ -176,6 +177,8 @@ function BottomDock({ watchlistCount: initialCount = 0 }: BottomDockProps) {
           </Link>
 
           <div className="dock-separator" />
+
+          <NotificationBellControl />
 
           {/* User Account / Login Menu Item in Bottom Dock */}
           <div ref={menuRef} style={{ position: "relative" }}>
