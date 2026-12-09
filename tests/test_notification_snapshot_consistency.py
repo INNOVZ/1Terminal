@@ -268,3 +268,390 @@ def test_pbu_service_snapshot_uses_read_snapshot_state(
     assert [item["symbol"] for item in snap["active"]] == ["OLDUSDT"]
     assert [item["symbol"] for item in snap["persisted_staging"]] == ["STAGEOLDUSDT"]
 
+
+def _watchlist_candidate(symbol: str, *, now: datetime) -> dict[str, Any]:
+    titles = (
+        "Trend Baseline",
+        "Anti-Chasing Validated",
+        "Value Acceptance",
+        "Volatility Compression",
+        "Smart Money Absorption",
+    )
+    return {
+        "symbol": symbol,
+        "direction": "long",
+        "setup_label": "VCP_COMPRESSION_LONG",
+        "execution_mode": "RETEST_ACCUMULATION",
+        "score": "88.5",
+        "tick_size": "0.01",
+        "current_price": "100",
+        "suggested_entry": "98",
+        "breakout_trigger": "104",
+        "suggested_stop": "92",
+        "suggested_targets": ["112", "125"],
+        "poc_price": "99",
+        "vah_price": "105",
+        "val_price": "95",
+        "evaluated_at": now.isoformat(),
+        "first_seen_at": now.isoformat(),
+        "radar_status_label": "FRESH COIL",
+        "kinetic_reason": "5/5 base coiled; awaiting kinetic trigger",
+        "checklist": [
+            {"title": title, "passed": True, "status": "passed", "detail": f"{title} intact"}
+            for title in titles
+        ],
+        "radar_signal": {
+            "version": 1,
+            "episode_id": f"ep-{symbol}-{int(now.timestamp())}",
+            "published_at": now.isoformat(),
+            "price": "100",
+            "quote_observed_at": now.isoformat(),
+        },
+    }
+
+
+def _setup_auto_watchlist_portal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    now: datetime,
+    cache: dict[str, Any],
+    screener_task: Any = None,
+    cache_fresh_for_watchlist: bool = True,
+) -> tuple[Any, Settings, Any]:
+    from types import SimpleNamespace
+
+    from algotrader.api import portal
+    from algotrader.application.auto_watchlist_service import AutoWatchlistService
+
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "auto_watchlist.sqlite3",
+        screener_cron_enabled=False,
+    )
+    svc = AutoWatchlistService(settings.state_db_path)
+    assert (
+        svc.enroll_pre_ignition_coil(
+            _watchlist_candidate("RADARUSDT", now=now),
+            published_at=now,
+            scan_id="seed-1",
+        )
+        is not None
+    )
+    assert (
+        svc.enroll_pre_ignition_coil(
+            _watchlist_candidate("COILUSDT", now=now),
+            published_at=now,
+            scan_id="seed-1",
+        )
+        is not None
+    )
+    if cache_fresh_for_watchlist:
+        svc._last_refresh_at = now
+
+    runtime = SimpleNamespace(settings=settings, futures_market=None, _closed=False)
+    monkeypatch.setattr(portal, "_shared_runtime", runtime)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    monkeypatch.setattr(portal, "_get_auto_watchlist_service", lambda _runtime=None: svc)
+    monkeypatch.setattr(portal, "_screener_cache", cache)
+    monkeypatch.setattr(portal, "_cache_timestamp", now)
+    monkeypatch.setattr(portal, "_screener_task", screener_task)
+    monkeypatch.setattr(portal, "_is_refreshing", False)
+    return portal, settings, svc
+
+
+@pytest.mark.asyncio
+async def test_auto_watchlist_reports_current_radar_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from algotrader.api import portal
+    from algotrader.domain.screener_policy import screening_policy_version_for
+
+    now = datetime.now(UTC)
+    ts = now.isoformat()
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "seed_settings.sqlite3",
+        screener_cron_enabled=False,
+    )
+    cache = {
+        "timestamp": ts,
+        "scan_id": "scan-current-1",
+        "data_status": "current",
+        "stale": False,
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "screening_policy_version": screening_policy_version_for(settings),
+        "opportunities": [{"symbol": "RADARUSDT"}],
+        "qualifying_count": 1,
+    }
+    portal_mod, _, _ = _setup_auto_watchlist_portal(
+        tmp_path,
+        monkeypatch,
+        now=now,
+        cache=cache,
+        screener_task=None,
+    )
+
+    payload = await portal_mod.get_auto_watchlist()
+
+    assert payload["radar_publication"] == {
+        "status": "current",
+        "timestamp": ts,
+        "revision": "scan-current-1",
+    }
+    assert [item["symbol"] for item in payload["watchlist"]] == ["COILUSDT"]
+    assert [item["symbol"] for item in payload["on_radar"]] == ["RADARUSDT"]
+
+    # When scan_id is absent, revision falls back to timestamp
+    cache_no_scan_id = {k: v for k, v in cache.items() if k != "scan_id"}
+    monkeypatch.setattr(portal_mod, "_screener_cache", cache_no_scan_id)
+    payload_no_scan_id = await portal_mod.get_auto_watchlist()
+    assert payload_no_scan_id["radar_publication"] == {
+        "status": "current",
+        "timestamp": ts,
+        "revision": ts,
+    }
+
+
+@pytest.mark.asyncio
+async def test_auto_watchlist_reports_withheld_radar_publication_on_failed_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from algotrader.api import portal
+    from algotrader.domain.screener_policy import screening_policy_version_for
+
+    now = datetime.now(UTC)
+    ts = now.isoformat()
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "seed_settings.sqlite3",
+        screener_cron_enabled=False,
+    )
+    cache = {
+        "timestamp": ts,
+        "scan_id": "scan-failed-1",
+        "data_status": "scan_failed",
+        "stale": True,
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "screening_policy_version": screening_policy_version_for(settings),
+        "opportunities": [],
+        "qualifying_count": 0,
+    }
+    portal_mod, _, _ = _setup_auto_watchlist_portal(
+        tmp_path,
+        monkeypatch,
+        now=now,
+        cache=cache,
+        screener_task=None,
+    )
+
+    payload = await portal_mod.get_auto_watchlist()
+
+    assert "refresh_warning" not in payload
+    assert payload["radar_publication"] == {
+        "status": "scan_failed",
+        "timestamp": ts,
+        "revision": "scan-failed-1",
+    }
+    assert {item["symbol"] for item in payload["watchlist"]} == {"RADARUSDT", "COILUSDT"}
+
+
+@pytest.mark.asyncio
+async def test_auto_watchlist_reports_progress_during_manual_scan_on_current_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from algotrader.api import portal
+    from algotrader.domain.screener_policy import screening_policy_version_for
+
+    now = datetime.now(UTC)
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "seed_settings.sqlite3",
+        screener_cron_enabled=False,
+    )
+    cache = {
+        "timestamp": now.isoformat(),
+        "scan_id": "scan-current-2",
+        "data_status": "current",
+        "stale": False,
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "screening_policy_version": screening_policy_version_for(settings),
+        "opportunities": [{"symbol": "RADARUSDT"}],
+        "qualifying_count": 1,
+    }
+    running_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        portal_mod, _, _ = _setup_auto_watchlist_portal(
+            tmp_path,
+            monkeypatch,
+            now=now,
+            cache=cache,
+            screener_task=running_task,
+        )
+        payload = await portal_mod.get_auto_watchlist()
+        assert payload["radar_publication"] == {
+            "status": "progress",
+            "timestamp": None,
+            "revision": None,
+        }
+        assert [item["symbol"] for item in payload["watchlist"]] == ["COILUSDT"]
+    finally:
+        running_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "withheld_status",
+    ["scan_failed", "stale", "startup_revalidation_required"],
+)
+async def test_auto_watchlist_withheld_status_takes_precedence_over_manual_scan_and_live_endpoint_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withheld_status: str
+) -> None:
+    import asyncio
+
+    from algotrader.api import portal
+    from algotrader.domain.screener_policy import screening_policy_version_for
+
+    now = datetime.now(UTC)
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "seed_settings.sqlite3",
+        screener_cron_enabled=False,
+    )
+    stale_ts = (now - timedelta(days=2)).isoformat()
+    cache: dict[str, Any] = {
+        "timestamp": stale_ts if withheld_status == "stale" else now.isoformat(),
+        "data_status": "current" if withheld_status == "stale" else withheld_status,
+        "stale": withheld_status != "stale",
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "screening_policy_version": screening_policy_version_for(settings),
+        "opportunities": [],
+        "qualifying_count": 0,
+    }
+    if withheld_status != "stale":
+        cache["scan_id"] = f"scan-{withheld_status}"
+
+    running_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        portal_mod, _, _ = _setup_auto_watchlist_portal(
+            tmp_path,
+            monkeypatch,
+            now=now,
+            cache=cache,
+            screener_task=running_task,
+        )
+        auto_payload = await portal_mod.get_auto_watchlist()
+        live_payload = await portal_mod.get_live_screener()
+
+        assert auto_payload["radar_publication"]["status"] == withheld_status
+        assert auto_payload["radar_publication"]["status"] != "progress"
+        if withheld_status == "stale":
+            assert auto_payload["radar_publication"] == {
+                "status": "stale",
+                "timestamp": stale_ts,
+                "revision": stale_ts,
+            }
+        else:
+            assert auto_payload["radar_publication"] == {
+                "status": withheld_status,
+                "timestamp": now.isoformat(),
+                "revision": f"scan-{withheld_status}",
+            }
+
+        assert live_payload["is_scanning"] is True
+        assert live_payload["opportunities"] == []
+        if withheld_status == "startup_revalidation_required":
+            assert live_payload["data_status"] == "startup_revalidation_required"
+            assert live_payload["stale"] is True
+            assert live_payload["scan_source"] == "scheduled"
+        else:
+            assert live_payload["scan_source"] == "manual_or_init"
+    finally:
+        running_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running_task
+
+
+@pytest.mark.asyncio
+async def test_auto_watchlist_attaches_radar_publication_on_refresh_and_exception_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from algotrader.api import portal
+    from algotrader.domain.screener_policy import screening_policy_version_for
+
+    now = datetime.now(UTC)
+    ts = now.isoformat()
+    settings = Settings(
+        _env_file=None,
+        state_db_path=tmp_path / "seed_settings.sqlite3",
+        screener_cron_enabled=False,
+    )
+    cache = {
+        "timestamp": ts,
+        "scan_id": "scan-refresh-1",
+        "data_status": "current",
+        "stale": False,
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "screening_policy_version": screening_policy_version_for(settings),
+        "opportunities": [{"symbol": "RADARUSDT"}],
+        "qualifying_count": 1,
+    }
+    portal_mod, active_settings, svc = _setup_auto_watchlist_portal(
+        tmp_path,
+        monkeypatch,
+        now=now,
+        cache=cache,
+        screener_task=None,
+        cache_fresh_for_watchlist=False,
+    )
+
+    # 1. Post-refresh return path
+    refreshed_runtime = SimpleNamespace(
+        settings=active_settings,
+        futures_market=SimpleNamespace(instruments=AsyncMock(return_value=[])),
+    )
+    monkeypatch.setattr(portal_mod, "_cached_instruments", None)
+    monkeypatch.setattr(portal_mod, "get_portal_runtime", AsyncMock(return_value=refreshed_runtime))
+    refresh_payload = await portal_mod.get_auto_watchlist()
+    assert "refresh_warning" not in refresh_payload
+    assert refresh_payload["radar_publication"] == {
+        "status": "current",
+        "timestamp": ts,
+        "revision": "scan-refresh-1",
+    }
+    assert [item["symbol"] for item in refresh_payload["watchlist"]] == ["COILUSDT"]
+
+    # 2. Exception fallback return path
+    svc._last_refresh_at = None
+    monkeypatch.setattr(
+        portal_mod,
+        "get_portal_runtime",
+        AsyncMock(side_effect=RuntimeError("venue offline")),
+    )
+    fallback_payload = await portal_mod.get_auto_watchlist()
+    assert fallback_payload["refresh_warning"] == "RuntimeError: venue offline"
+    assert fallback_payload["radar_publication"] == {
+        "status": "current",
+        "timestamp": ts,
+        "revision": "scan-refresh-1",
+    }
+    assert [item["symbol"] for item in fallback_payload["watchlist"]] == ["COILUSDT"]
+
+    # 3. Empty cache when idle reports needs_refresh
+    svc._last_refresh_at = now
+    monkeypatch.setattr(portal_mod, "_screener_cache", {})
+    needs_refresh_payload = await portal_mod.get_auto_watchlist()
+    assert needs_refresh_payload["radar_publication"] == {
+        "status": "needs_refresh",
+        "timestamp": None,
+        "revision": None,
+    }
+
+

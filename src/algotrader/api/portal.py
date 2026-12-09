@@ -99,6 +99,29 @@ def _live_radar_symbols_from_cache() -> list[str]:
     ]
 
 
+def _watchlist_radar_publication(settings: Settings) -> dict[str, str | None]:
+    """Summarize live Radar publication state without altering Watchlist membership."""
+    pub_status, projected = _project_public_screener_state(settings)
+    is_manual_scanning = _screener_task is not None and not _screener_task.done()
+    if (
+        is_manual_scanning
+        and pub_status not in WITHHELD_SCREENER_STATUSES
+        and pub_status != "stale"
+    ):
+        return {"status": "progress", "timestamp": None, "revision": None}
+    raw_ts = projected.get("timestamp") if isinstance(projected, dict) else None
+    raw_rev = (
+        (projected.get("scan_id") or projected.get("timestamp"))
+        if isinstance(projected, dict)
+        else None
+    )
+    return {
+        "status": pub_status,
+        "timestamp": str(raw_ts) if raw_ts else None,
+        "revision": str(raw_rev) if raw_rev else None,
+    }
+
+
 def _get_auto_watchlist_service(runtime: Runtime | None = None) -> AutoWatchlistService:
     global _auto_watchlist_service, _auto_watchlist_backfilled
     settings = runtime.settings if runtime is not None else load_settings()
@@ -2024,15 +2047,26 @@ async def get_auto_watchlist(
     active_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
     rec_enabled = getattr(active_settings, "early_recovery_enabled", False) is True
     auto_watch = _get_auto_watchlist_service()
-    live_syms = _live_radar_symbols_from_cache()
-    if not refresh and not auto_watch.refresh_due():
-        return auto_watch.build_response(
+
+    def _build_payload(refresh_warning: str | None = None) -> dict[str, Any]:
+        live_syms = _live_radar_symbols_from_cache()
+        radar_pub = _watchlist_radar_publication(active_settings)
+        payload = auto_watch.build_response(
             days=bounded_days,
             live_radar_symbols=live_syms,
             early_recovery_enabled=rec_enabled,
         )
+        if refresh_warning is not None:
+            payload["refresh_warning"] = refresh_warning
+        payload["radar_publication"] = radar_pub
+        return payload
+
+    if not refresh and not auto_watch.refresh_due():
+        return _build_payload()
     try:
         runtime = await get_portal_runtime()
+        if isinstance(getattr(runtime, "settings", None), Settings):
+            active_settings = runtime.settings
         rec_enabled = getattr(runtime.settings, "early_recovery_enabled", False) is True
         auto_watch = _get_auto_watchlist_service(runtime)
         futures = runtime.futures_market
@@ -2047,21 +2081,11 @@ async def get_auto_watchlist(
                 ),
                 timeout=12.0,
             )
-        return auto_watch.build_response(
-            days=bounded_days,
-            live_radar_symbols=_live_radar_symbols_from_cache(),
-            early_recovery_enabled=rec_enabled,
-        )
+        return _build_payload()
     except HTTPException:
         raise
     except Exception as exc:
-        payload = auto_watch.build_response(
-            days=bounded_days,
-            live_radar_symbols=_live_radar_symbols_from_cache(),
-            early_recovery_enabled=rec_enabled,
-        )
-        payload["refresh_warning"] = f"{type(exc).__name__}: {exc}"
-        return payload
+        return _build_payload(refresh_warning=f"{type(exc).__name__}: {exc}")
 
 
 @portal_router.get("/watchlist")
