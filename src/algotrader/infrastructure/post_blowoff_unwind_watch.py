@@ -479,13 +479,64 @@ class PostBlowoffUnwindWatchStore:
             episodes.append(episode)
         return episodes
 
+    def _read_active_episodes(self, conn: sqlite3.Connection) -> list[PbuWatchEpisode]:
+        rows = conn.execute(
+            "SELECT payload FROM pbu_shadow_episodes WHERE state = ? ORDER BY updated_at DESC",
+            (PbuWatchState.WATCHING.value,),
+        ).fetchall()
+        return [self._deserialize_episode(row["payload"]) for row in rows]
+
+    def _read_recent_episodes(self, conn: sqlite3.Connection, limit: int) -> list[PbuWatchEpisode]:
+        rows = conn.execute(
+            "SELECT payload FROM pbu_shadow_episodes ORDER BY updated_at DESC LIMIT ?",
+            (max(1, limit),),
+        ).fetchall()
+        return [self._deserialize_episode(row["payload"]) for row in rows]
+
+    @staticmethod
+    def _read_latest_cycle(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT payload FROM pbu_shadow_cycles ORDER BY evaluated_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["payload"])  # type: ignore[no-any-return]
+
+    @staticmethod
+    def _read_recent_staging_records(
+        conn: sqlite3.Connection,
+        *,
+        now: datetime | None = None,
+        max_age_hours: int = 24,
+    ) -> dict[str, dict[str, Any]]:
+        ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+        rows = conn.execute(
+            """
+            SELECT symbol, stage, reason, first_staged_at, last_staged_at, cycles_staged, payload
+            FROM pbu_shadow_staging
+            ORDER BY last_staged_at DESC
+            """
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        max_age_s = max(1, max_age_hours) * 3600.0
+        for row in rows:
+            last_dt = datetime.fromisoformat(str(row["last_staged_at"])).astimezone(UTC)
+            age_s = (ref_now - last_dt).total_seconds()
+            if 0.0 <= age_s <= max_age_s:
+                out[str(row["symbol"])] = {
+                    "symbol": str(row["symbol"]),
+                    "stage": str(row["stage"]),
+                    "reason": str(row["reason"]),
+                    "first_staged_at": str(row["first_staged_at"]),
+                    "last_staged_at": str(row["last_staged_at"]),
+                    "cycles_staged": int(row["cycles_staged"]),
+                    "snapshot": json.loads(row["payload"]),
+                }
+        return out
+
     def active_episodes(self) -> list[PbuWatchEpisode]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT payload FROM pbu_shadow_episodes WHERE state = ? ORDER BY updated_at DESC",
-                (PbuWatchState.WATCHING.value,),
-            ).fetchall()
-        return [self._deserialize_episode(row["payload"]) for row in rows]
+            return self._read_active_episodes(conn)
 
     def pending_25r_runner_episodes(self, *, limit: int = 8) -> list[PbuWatchEpisode]:
         """Return baseline TARGET_REACHED episodes whose independent 2.5R runner path is still pending."""
@@ -535,50 +586,54 @@ class PostBlowoffUnwindWatchStore:
 
     def list_episodes(self, limit: int = 100) -> list[PbuWatchEpisode]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT payload FROM pbu_shadow_episodes ORDER BY updated_at DESC LIMIT ?",
-                (max(1, limit),),
-            ).fetchall()
-        return [self._deserialize_episode(row["payload"]) for row in rows]
+            return self._read_recent_episodes(conn, limit)
 
     def latest_cycle(self) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT payload FROM pbu_shadow_cycles ORDER BY evaluated_at DESC, rowid DESC LIMIT 1"
-            ).fetchone()
-        if row is None:
-            return None
-        return json.loads(row["payload"])  # type: ignore[no-any-return]
+            return self._read_latest_cycle(conn)
 
     def recent_staging_records(
         self, *, now: datetime | None = None, max_age_hours: int = 24
     ) -> dict[str, dict[str, Any]]:
         """Return persisted Watchlist staging records seen within `max_age_hours`."""
+        with self._lock, self._connect() as conn:
+            return self._read_recent_staging_records(conn, now=now, max_age_hours=max_age_hours)
+
+    def read_snapshot_state(
+        self,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+        staging_max_age_hours: int = 24,
+    ) -> tuple[
+        list[PbuWatchEpisode],
+        list[PbuWatchEpisode],
+        dict[str, Any] | None,
+        dict[str, dict[str, Any]],
+    ]:
+        """Read active/recent episodes, latest cycle, and staging rows in one SQLite snapshot."""
         ref_now = (now or datetime.now(UTC)).astimezone(UTC)
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT symbol, stage, reason, first_staged_at, last_staged_at, cycles_staged, payload
-                FROM pbu_shadow_staging
-                ORDER BY last_staged_at DESC
-                """
-            ).fetchall()
-        out: dict[str, dict[str, Any]] = {}
-        max_age_s = max(1, max_age_hours) * 3600.0
-        for row in rows:
-            last_dt = datetime.fromisoformat(str(row["last_staged_at"])).astimezone(UTC)
-            age_s = (ref_now - last_dt).total_seconds()
-            if 0.0 <= age_s <= max_age_s:
-                out[str(row["symbol"])] = {
-                    "symbol": str(row["symbol"]),
-                    "stage": str(row["stage"]),
-                    "reason": str(row["reason"]),
-                    "first_staged_at": str(row["first_staged_at"]),
-                    "last_staged_at": str(row["last_staged_at"]),
-                    "cycles_staged": int(row["cycles_staged"]),
-                    "snapshot": json.loads(row["payload"]),
-                }
-        return out
+            # Python sqlite3 isolation_level="" skips BEGIN for SELECTs; explicitly start a
+            # deferred transaction so WAL pins one read snapshot across all four queries.
+            if not conn.in_transaction:
+                conn.execute("BEGIN DEFERRED")
+            try:
+                active = self._read_active_episodes(conn)
+                recent = self._read_recent_episodes(conn, limit)
+                latest = self._read_latest_cycle(conn)
+                staging = self._read_recent_staging_records(
+                    conn,
+                    now=ref_now,
+                    max_age_hours=staging_max_age_hours,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.commit()
+        return active, recent, latest, staging
 
     def save_cycle(
         self,

@@ -1060,21 +1060,23 @@ class PostBlowoffUnwindWatchService:
 
     def snapshot(self, *, limit: int = 100) -> dict[str, Any]:
         # Include active episodes independently of terminal-history pagination.
-        active_eps = self.store.active_episodes()
-        recent_eps = self.store.list_episodes(limit=limit)
+        now = datetime.now(UTC)
+        active_eps, recent_eps, latest, staging_records = self.store.read_snapshot_state(
+            limit=limit,
+            now=now,
+            staging_max_age_hours=24,
+        )
         seen: set[str] = {ep.episode_id for ep in active_eps}
         combined: list[PbuWatchEpisode] = list(active_eps)
         for ep in recent_eps:
             if ep.episode_id not in seen:
                 combined.append(ep)
                 seen.add(ep.episode_id)
-        now = datetime.now(UTC)
         active = [self._decorate_episode(ep, now) for ep in active_eps]
         resolved = [
             self._decorate_episode(ep, now)
             for ep in combined if ep.state is not PbuWatchState.WATCHING
         ]
-        latest = self.store.latest_cycle()
         early_watch = (
             list(latest.get("early_watch_candidates") or ())
             if isinstance(latest, dict) and latest.get("status") != "failed"
@@ -1086,7 +1088,7 @@ class PostBlowoffUnwindWatchService:
             else []
         )
         version_matched = [ep for ep in combined if ep.policy_version == self.policy.version]
-        persisted_staging = list(self.store.recent_staging_records(max_age_hours=24).values())
+        persisted_staging = list(staging_records.values())
         stages: list[dict[str, Any]] = []
         if (
             self.settings.post_blowoff_unwind_watch_enabled
