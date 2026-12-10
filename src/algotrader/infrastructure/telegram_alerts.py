@@ -20,6 +20,7 @@ class PendingTelegramMessage:
     event_type: str
     dedupe_key: str
     html_text: str
+    silent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class OutboxMessage:
     last_error_code: str | None
     created_at: datetime
     sent_at: datetime | None
+    silent: bool = False
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -114,10 +116,19 @@ class TelegramAlertStore:
                         telegram_message_id INTEGER,
                         last_error_code TEXT,
                         created_at TEXT NOT NULL,
-                        sent_at TEXT
+                        sent_at TEXT,
+                        silent INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(telegram_alert_outbox)").fetchall()
+                }
+                if "silent" not in cols:
+                    conn.execute(
+                        "ALTER TABLE telegram_alert_outbox ADD COLUMN silent INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_telegram_outbox_pending
@@ -206,9 +217,10 @@ class TelegramAlertStore:
                             status,
                             attempts,
                             next_attempt_at,
-                            created_at
+                            created_at,
+                            silent
                         )
-                        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
                         """,
                         (
                             destination_key,
@@ -218,10 +230,88 @@ class TelegramAlertStore:
                             msg.html_text,
                             now_iso,
                             now_iso,
+                            1 if msg.silent else 0,
                         ),
                     )
                 conn.commit()
                 return False, len(messages)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def commit_status_digest_if_due(
+        self,
+        destination_key: str,
+        bucket_id: str,
+        build_message: Callable[[], PendingTelegramMessage],
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Atomically record ``bucket_id`` and enqueue one status digest if not yet sent for this bucket."""
+        ref_now = _utc_now(now)
+        now_iso = ref_now.isoformat()
+        next_json = json.dumps({"last_bucket": bucket_id}, sort_keys=True, separators=(",", ":"))
+
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    """
+                    SELECT baseline_json FROM telegram_alert_state
+                    WHERE destination_key = ? AND feed = 'status_digest'
+                    """,
+                    (destination_key,),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        parsed = json.loads(str(row["baseline_json"]))
+                        if isinstance(parsed, dict) and parsed.get("last_bucket") == bucket_id:
+                            conn.commit()
+                            return False
+                    except json.JSONDecodeError:
+                        pass
+
+                msg = build_message()
+                conn.execute(
+                    """
+                    INSERT INTO telegram_alert_state (destination_key, feed, baseline_json, updated_at)
+                    VALUES (?, 'status_digest', ?, ?)
+                    ON CONFLICT(destination_key, feed) DO UPDATE SET
+                        baseline_json = excluded.baseline_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (destination_key, next_json, now_iso),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO telegram_alert_outbox (
+                        destination_key,
+                        feed,
+                        event_type,
+                        dedupe_key,
+                        html_text,
+                        status,
+                        attempts,
+                        next_attempt_at,
+                        created_at,
+                        silent
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                    """,
+                    (
+                        destination_key,
+                        msg.feed,
+                        msg.event_type,
+                        msg.dedupe_key,
+                        msg.html_text,
+                        now_iso,
+                        now_iso,
+                        1 if msg.silent else 0,
+                    ),
+                )
+                conn.commit()
+                return True
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
@@ -479,6 +569,7 @@ class TelegramAlertStore:
         sent_at = _parse_utc(str(row["sent_at"])) if row["sent_at"] is not None else None
         msg_id = int(row["telegram_message_id"]) if row["telegram_message_id"] is not None else None
         err = str(row["last_error_code"]) if row["last_error_code"] is not None else None
+        silent_val = bool(row["silent"]) if row["silent"] is not None else False
         return OutboxMessage(
             id=int(row["id"]),
             destination_key=str(row["destination_key"]),
@@ -493,4 +584,5 @@ class TelegramAlertStore:
             last_error_code=err,
             created_at=created,
             sent_at=sent_at,
+            silent=silent_val,
         )

@@ -194,14 +194,36 @@ def _research_command(args: argparse.Namespace) -> int:
         return 1
 
 
-async def _telegram_test() -> int:
+async def _telegram_test(*, digest: bool = False) -> int:
+    from algotrader.api import portal
     from algotrader.application.telegram_alerts import TelegramAlertService
     from algotrader.infrastructure.telegram_alerts import TelegramAlertStore
 
     settings = load_settings()
     service = TelegramAlertService(settings, TelegramAlertStore(settings.state_db_path))
     try:
-        result = await service.send_test_message()
+        if digest:
+            portal.warm_screener_cache()
+            rw_state = await portal._read_radar_and_watchlist_for_telegram()
+            pbu_snap = await portal._read_pbu_for_telegram()
+            opps = rw_state.opportunities if rw_state is not None else ()
+            wl_rows = (
+                rw_state.watchlist_payload.get("watchlist", [])
+                if rw_state is not None and isinstance(rw_state.watchlist_payload, dict)
+                else []
+            )
+            pbu_rows = (
+                pbu_snap.get("active", [])
+                if isinstance(pbu_snap, dict) and pbu_snap.get("enabled") is True
+                else []
+            )
+            result = await service.send_status_digest_preview(
+                radar_opportunities=opps,
+                watchlist_rows=wl_rows,
+                pbu_active_rows=pbu_rows,
+            )
+        else:
+            result = await service.send_test_message()
         print(
             json.dumps(
                 {
@@ -282,9 +304,14 @@ def main() -> int:
         if name == "observe-scan":
             command.add_argument("--horizon-hours", type=int, required=True, choices=[24, 48])
             command.add_argument("--max-symbols", type=int, default=100)
-    commands.add_parser(
+    tg_cmd = commands.add_parser(
         "telegram-test",
-        help="Send a single test alert via configured ATLAS_TELEGRAM_* settings",
+        help="Send a single test alert (or 4H status digest preview) via ATLAS_TELEGRAM_* settings",
+    )
+    tg_cmd.add_argument(
+        "--digest",
+        action="store_true",
+        help="Send a formatted live Radar/Watchlist/PBU status digest preview instead of a plain test message",
     )
     args = parser.parse_args()
     if args.command.startswith("research-"):
@@ -337,7 +364,7 @@ def main() -> int:
             parser.error("min-score must be 0..100 and max-symbols must be 1..500")
         return asyncio.run(_screen(args.mode, args.min_score, args.max_symbols))
     if args.command == "telegram-test":
-        return asyncio.run(_telegram_test())
+        return asyncio.run(_telegram_test(digest=bool(args.digest)))
     if args.command in {"portal", "serve"}:
         uvicorn.run("algotrader.api.portal_app:app", host=args.host, port=args.port)
         return 0

@@ -843,3 +843,151 @@ async def test_manual_scan_deferral_and_strict_fifo_nonblocking_backoff(tmp_path
     now += timedelta(seconds=2)
     assert await svc.drain_due_outbox() == 1
     assert "- 5/5 Live Radar · ETHUSDT LONG removed" in delivered_texts[1]
+
+
+@pytest.mark.asyncio
+async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    # Interval validation: must divide 24 evenly
+    with pytest.raises(ValueError, match="divide evenly"):
+        Settings(telegram_status_digest_interval_hours=5)
+
+    # Simulate legacy DB missing the `silent` column on telegram_alert_outbox -> must migrate cleanly
+    db = tmp_path / "telegram_digest.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """
+        CREATE TABLE telegram_alert_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            destination_key TEXT NOT NULL,
+            feed TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            html_text TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT NOT NULL,
+            telegram_message_id INTEGER,
+            last_error_code TEXT,
+            created_at TEXT NOT NULL,
+            sent_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    def _ok_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 900 + len(sent_payloads)}})
+
+    now = datetime(2026, 12, 10, 5, 1, tzinfo=UTC)  # non-4h boundary (05:01 UTC)
+    opps = [{"symbol": "BTCUSDT", "direction": "long", "score": 85.0, "suggested_entry": 95000.0, "suggested_targets": [102000.0]}]
+    wl_payload: dict[str, Any] = {
+        "watchlist": [
+            {
+                "episode_id": "ep-1",
+                "symbol": "CTUSDT",
+                "direction": "short",
+                "score": 84.0,
+                "current_return_pct": 3.4,
+                "target_1": 0.09947,
+            }
+        ],
+        "resolved": [],
+    }
+    pbu_payload: dict[str, Any] = {
+        "enabled": True,
+        "active": [
+            {
+                "episode_id": "pbu-1",
+                "symbol": "MEMEUSDT",
+                "direction": "short",
+                "shadow_only": True,
+                "state": "watching",
+                "entry_price": 0.42,
+                "unrealized_r": 0.65,
+            }
+        ],
+        "resolved": [],
+    }
+
+    async def _rw_provider() -> RadarAndWatchlistState:
+        return RadarAndWatchlistState("current", False, list(opps), wl_payload)
+
+    async def _pbu_provider() -> dict[str, Any]:
+        return pbu_payload
+
+    settings = Settings(
+        state_db_path=db,
+        telegram_alerts_enabled=True,
+        telegram_bot_token=SecretStr(SECRET_TOKEN),
+        telegram_chat_id="-1005631960785",
+        telegram_status_digest_enabled=True,
+        telegram_status_digest_interval_hours=4,
+        telegram_status_digest_silent=True,
+    )
+    store = TelegramAlertStore(db)
+    svc = TelegramAlertService(
+        settings,
+        store,
+        radar_watchlist_provider=_rw_provider,
+        pbu_provider=_pbu_provider,
+        http_client=_mock_client(_ok_transport),
+        now_fn=lambda: now,
+    )
+
+    # At 05:01 UTC (not a 4H boundary): seeds baselines silently, sends ZERO digest
+    svc.notify_radar_and_watchlist()
+    assert await svc.process_once() == 0
+    assert sent_payloads == []
+
+    # At 08:01 UTC (4H boundary, unchanged membership): sends exactly ONE silent 4H digest!
+    now = datetime(2026, 12, 10, 8, 1, tzinfo=UTC)
+    svc.notify_radar_and_watchlist()
+    assert await svc.process_once() == 1
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0].get("disable_notification") is True
+    digest_text = sent_payloads[0]["text"]
+    assert "4H Status Digest · 2026-12-10 08:01 UTC" in digest_text
+    assert "5/5 Live Radar (1)" in digest_text
+    assert "BTCUSDT" in digest_text
+    assert "48h Auto-Watchlist (1)" in digest_text
+    assert "CTUSDT" in digest_text and "+3.40%" in digest_text
+    assert "PBU Shorts [Shadow Research] (1)" in digest_text
+    assert "MEMEUSDT" in digest_text and "+0.65R" in digest_text
+
+    # 08:16 UTC (same 4H bucket, e.g. 15m Scout or restart): ZERO duplicate digest!
+    now = datetime(2026, 12, 10, 8, 16, tzinfo=UTC)
+    svc_restarted = TelegramAlertService(
+        settings,
+        TelegramAlertStore(db),
+        radar_watchlist_provider=_rw_provider,
+        pbu_provider=_pbu_provider,
+        http_client=_mock_client(_ok_transport),
+        now_fn=lambda: now,
+    )
+    svc_restarted.notify_radar_and_watchlist()
+    assert await svc_restarted.process_once() == 0
+    assert len(sent_payloads) == 1
+
+    # Event-driven add at 09:01 UTC still fires immediately with normal sound (no disable_notification)
+    now = datetime(2026, 12, 10, 9, 1, tzinfo=UTC)
+    opps.append({"symbol": "ETHUSDT", "direction": "long", "score": 88.0})
+    svc_restarted.notify_radar_and_watchlist()
+    assert await svc_restarted.process_once() == 1
+    assert len(sent_payloads) == 2
+    assert "disable_notification" not in sent_payloads[1]
+    assert "+ 5/5 Live Radar · ETHUSDT LONG" in sent_payloads[1]["text"]
+
+    # Next 4H boundary at 12:01 UTC fires the next silent 4H digest!
+    now = datetime(2026, 12, 10, 12, 1, tzinfo=UTC)
+    svc_restarted.notify_radar_and_watchlist()
+    assert await svc_restarted.process_once() == 1
+    assert len(sent_payloads) == 3
+    assert sent_payloads[2].get("disable_notification") is True
+    assert "4H Status Digest · 2026-12-10 12:01 UTC" in sent_payloads[2]["text"]

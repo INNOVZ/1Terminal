@@ -110,6 +110,9 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     telegram_message_thread_id: int | None = Field(default=None, ge=1)
     telegram_include_pbu_staged: bool = False
+    telegram_status_digest_enabled: bool = False
+    telegram_status_digest_interval_hours: int = Field(default=4, ge=1, le=24)
+    telegram_status_digest_silent: bool = True
     telegram_app_base_url: str = "https://alfa-terminal.vercel.app"
 
     # The following parameters are retained for offline research simulations only.
@@ -294,7 +297,7 @@ class Settings(BaseSettings):
             return tuple(item.strip().upper() for item in value.split(",") if item.strip())
         return value
 
-    @field_validator("screener_interval_hours")
+    @field_validator("screener_interval_hours", "telegram_status_digest_interval_hours")
     @classmethod
     def validate_screening_interval(cls, value: int) -> int:
         if 24 % value != 0:
