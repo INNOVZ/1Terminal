@@ -1,0 +1,1364 @@
+"""Zero-bottleneck Telegram Bot alert dispatcher with SQLite outbox and token redaction."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import html
+import logging
+import math
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from algotrader.config import Settings
+from algotrader.infrastructure.telegram_alerts import (
+    OutboxMessage,
+    PendingTelegramMessage,
+    TelegramAlertStore,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+TELEGRAM_API_BASE = "https://api.telegram.org"
+BURST_INDIVIDUAL_LIMIT = 3
+MAX_TELEGRAM_TEXT_LEN = 3900
+PRIVATE_CHAT_MIN_SPACING_SECONDS = 1.1
+GROUP_CHAT_MIN_SPACING_SECONDS = 3.1
+TEST_COOLDOWN_SECONDS = 10.0
+MAX_TRANSIENT_ATTEMPTS = 8
+TRANSIENT_BACKOFF_SECONDS = (5.0, 15.0, 45.0, 120.0, 180.0, 300.0, 300.0, 300.0)
+PRUNE_INTERVAL_SECONDS = 3600.0
+
+_BOT_URL_TOKEN_RE = re.compile(r"/bot[^/\s\"'<>]+/", re.IGNORECASE)
+_SYMBOL_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
+_PBU_STAGE_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,24}$")
+
+_REGISTERED_SECRETS: set[str] = set()
+_REDACTION_FILTER_INSTALLED = False
+
+
+def register_redacted_telegram_token(token: str) -> None:
+    cleaned = token.strip()
+    if cleaned:
+        _REGISTERED_SECRETS.add(cleaned)
+
+
+def redact_telegram_secrets(text: str) -> str:
+    redacted = _BOT_URL_TOKEN_RE.sub("/bot<REDACTED>/", text)
+    for secret in list(_REGISTERED_SECRETS):
+        if secret and secret in redacted:
+            redacted = redacted.replace(secret, "<REDACTED>")
+    return redacted
+
+
+class TelegramTokenRedactionFilter(logging.Filter):
+    """Scrub Telegram bot tokens from log records, including httpx/httpcore INFO URLs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        redacted = redact_telegram_secrets(rendered)
+        if redacted != rendered:
+            record.msg = redacted
+            record.args = ()
+        if record.exc_text:
+            record.exc_text = redact_telegram_secrets(record.exc_text)
+        return True
+
+
+def install_telegram_token_redaction() -> None:
+    """Attach Telegram token redaction filter idempotently to httpx, httpcore, and notifier loggers."""
+    global _REDACTION_FILTER_INSTALLED
+    if _REDACTION_FILTER_INSTALLED:
+        return
+    redactor = TelegramTokenRedactionFilter()
+    for logger_name in ("httpx", "httpcore", __name__):
+        target = logging.getLogger(logger_name)
+        if not any(isinstance(f, TelegramTokenRedactionFilter) for f in target.filters):
+            target.addFilter(redactor)
+    _REDACTION_FILTER_INSTALLED = True
+
+
+def destination_key_for(chat_id: str, thread_id: int | None) -> str:
+    clean_chat = chat_id.strip()
+    thread_part = str(thread_id) if thread_id is not None else ""
+    return f"{clean_chat}:{thread_part}"
+
+
+def min_spacing_seconds_for(chat_id: str) -> float:
+    return (
+        GROUP_CHAT_MIN_SPACING_SECONDS
+        if chat_id.strip().startswith("-")
+        else PRIVATE_CHAT_MIN_SPACING_SECONDS
+    )
+
+
+def _truncate_html(text: str, limit: int = MAX_TELEGRAM_TEXT_LEN) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 3)].rstrip() + "..."
+
+
+def _fmt_price(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    if num < 0.0001:
+        return f"{num:.6f}"
+    if num < 0.01:
+        return f"{num:.5f}"
+    if num < 1.0:
+        return f"{num:.4f}"
+    if num < 100.0:
+        return f"{num:.3f}"
+    return f"{num:.2f}"
+
+
+def _fmt_score(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return f"{num:.1f}"
+
+
+def _fmt_pct(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return f"{num:+.2f}%"
+
+
+def _fmt_r(val: Any) -> str | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return f"{num:+.2f}R"
+
+
+def _symbol_preview(symbols: Sequence[str], max_shown: int = 3) -> str:
+    shown = [html.escape(s) for s in symbols[:max_shown]]
+    extra = len(symbols) - len(shown)
+    if extra > 0:
+        return f"{', '.join(shown)} +{extra} more"
+    return ", ".join(shown)
+
+
+def _normalize_symbol(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    sym = raw.strip().upper()
+    return sym if _SYMBOL_RE.match(sym) else None
+
+
+def canonicalize_radar_baseline(opportunities: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Build canonical Radar baseline keyed by uppercase symbol with base-asset dedup."""
+    out: dict[str, dict[str, Any]] = {}
+    seen_bases: set[str] = set()
+    for opp in opportunities:
+        sym = _normalize_symbol(opp.get("symbol"))
+        if sym is None:
+            continue
+        raw_base = opp.get("base_asset")
+        base_key = (
+            str(raw_base).strip().upper()
+            if isinstance(raw_base, str) and raw_base.strip()
+            else sym.removesuffix("USDT").removesuffix("USDC")
+        )
+        if base_key and base_key in seen_bases:
+            continue
+        if base_key:
+            seen_bases.add(base_key)
+        targets = opp.get("suggested_targets")
+        t1 = targets[0] if isinstance(targets, list) and targets else None
+        out[sym] = {
+            "symbol": sym,
+            "direction": str(opp.get("direction") or "long").strip().upper(),
+            "setup_label": str(opp.get("setup_label") or "").strip(),
+            "score": _fmt_score(opp.get("score")),
+            "entry": _fmt_price(opp.get("suggested_entry") or opp.get("pullback_entry")),
+            "stop": _fmt_price(opp.get("suggested_stop")),
+            "t1": _fmt_price(t1),
+        }
+    return out
+
+
+def canonicalize_watchlist_baseline(watchlist_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Build canonical Auto-Watchlist baseline keyed by SYMBOL:direction."""
+    out: dict[str, dict[str, Any]] = {}
+    for row in watchlist_rows:
+        sym = _normalize_symbol(row.get("symbol"))
+        if sym is None:
+            continue
+        direction = str(row.get("direction") or "long").strip().lower()
+        key = f"{sym}:{direction}"
+        if key in out:
+            continue
+        out[key] = {
+            "symbol": sym,
+            "direction": direction.upper(),
+            "episode_id": str(row.get("episode_id") or "").strip(),
+            "setup_label": str(row.get("setup_label") or "").strip(),
+            "score": _fmt_score(row.get("score")),
+            "entry": _fmt_price(row.get("entry_price") or row.get("signal_price")),
+            "stop": _fmt_price(row.get("stop_price")),
+            "t1": _fmt_price(row.get("target_1")),
+        }
+    return out
+
+
+def canonicalize_pbu_active_baseline(active_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Build canonical PBU active watching baseline keyed by episode_id."""
+    out: dict[str, dict[str, Any]] = {}
+    for row in active_rows:
+        if (
+            row.get("shadow_only") is not True
+            or str(row.get("direction") or "").lower() != "short"
+            or str(row.get("state") or "").lower() != "watching"
+        ):
+            continue
+        ep_id = str(row.get("episode_id") or "").strip()
+        sym = _normalize_symbol(row.get("symbol"))
+        if not ep_id or sym is None:
+            continue
+        out[ep_id] = {
+            "episode_id": ep_id,
+            "symbol": sym,
+            "track": str(row.get("track") or "").strip(),
+            "entry": _fmt_price(row.get("entry_price")),
+            "stop": _fmt_price(row.get("stop_price")),
+            "target": _fmt_price(row.get("target_price")),
+        }
+    return out
+
+
+def canonicalize_pbu_staged_baseline(
+    stage_rows: Sequence[Mapping[str, Any]],
+    *,
+    active_symbols: set[str],
+    now: datetime,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Build canonical PBU staged baseline keyed by stage:<SYMBOL> (stage transitions emit no diff)."""
+    out: dict[str, dict[str, Any]] = {}
+    expired_count = 0
+    for row in stage_rows:
+        raw_sym = row.get("symbol")
+        if not isinstance(raw_sym, str):
+            continue
+        sym = raw_sym.strip().upper()
+        if not _PBU_STAGE_SYMBOL_RE.match(sym) or sym in active_symbols:
+            continue
+        stage = row.get("stage")
+        if stage not in {"early_watch", "exhaustion_staging"}:
+            continue
+        obs = _parse_iso(row.get("observed_at"))
+        exp = _parse_iso(row.get("expires_at"))
+        if obs is None or exp is None or obs > now:
+            continue
+        if exp <= now:
+            expired_count += 1
+            continue
+        key = f"stage:{sym}"
+        if key not in out:
+            out[key] = {
+                "symbol": sym,
+                "stage": str(stage),
+            }
+    return out, expired_count
+
+
+def _parse_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def _bracket_line(entry: str | None, stop: str | None, target: str | None) -> str | None:
+    parts: list[str] = []
+    if entry:
+        parts.append(f"Entry <code>{html.escape(entry)}</code>")
+    if stop:
+        parts.append(f"Stop <code>{html.escape(stop)}</code>")
+    if target:
+        parts.append(f"T1 <code>{html.escape(target)}</code>")
+    return " · ".join(parts) if parts else None
+
+
+def build_radar_messages(
+    prev: Mapping[str, Any],
+    curr: Mapping[str, Any],
+    *,
+    app_base_url: str,
+    now: datetime,
+) -> list[PendingTelegramMessage]:
+    base = app_base_url.rstrip("/")
+    ts_key = int(now.timestamp())
+    added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    removed = [prev[k] for k in sorted(prev.keys()) if k not in curr and isinstance(prev[k], dict)]
+    messages: list[PendingTelegramMessage] = []
+
+    if added:
+        if len(added) <= BURST_INDIVIDUAL_LIMIT:
+            for item in added:
+                sym = str(item["symbol"])
+                direction = html.escape(str(item.get("direction") or "LONG"))
+                setup = html.escape(str(item.get("setup_label") or "5/5 Verified Setup"))
+                score = item.get("score")
+                lines = [
+                    f"<b>+ 5/5 Live Radar · {html.escape(sym)} {direction}</b>",
+                    f"{setup}" + (f" · Score <b>{html.escape(str(score))}</b>" if score else ""),
+                ]
+                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
+                if bracket:
+                    lines.append(bracket)
+                href = f"{base}/?symbol={quote(sym, safe='')}"
+                lines.append(f'<a href="{html.escape(href, quote=True)}">Open in Alfa Terminal</a>')
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="radar",
+                        event_type="added",
+                        dedupe_key=f"radar:added:{sym}:{ts_key}",
+                        html_text=_truncate_html("\n".join(lines)),
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in added]
+            href = f"{base}/"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>+{len(added)} Added to 5/5 Live Radar</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="radar",
+                    event_type="added",
+                    dedupe_key=f"radar:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if removed:
+        if len(removed) <= BURST_INDIVIDUAL_LIMIT:
+            for item in removed:
+                sym = str(item["symbol"])
+                direction = html.escape(str(item.get("direction") or "LONG"))
+                href = f"{base}/?symbol={quote(sym, safe='')}"
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"<b>- 5/5 Live Radar · {html.escape(sym)} {direction} removed</b>",
+                            "No longer passes all 5/5 live Radar gates.",
+                            f'<a href="{html.escape(href, quote=True)}">Inspect chart</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="radar",
+                        event_type="removed",
+                        dedupe_key=f"radar:removed:{sym}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in removed]
+            href = f"{base}/"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>-{len(removed)} Removed from 5/5 Live Radar</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="radar",
+                    event_type="removed",
+                    dedupe_key=f"radar:removed:summary:{len(removed)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    return messages
+
+
+def build_watchlist_messages(
+    prev: Mapping[str, Any],
+    curr: Mapping[str, Any],
+    *,
+    live_radar_symbols: set[str],
+    resolved_by_episode_id: Mapping[str, Mapping[str, Any]],
+    resolved_by_pair: Mapping[str, Mapping[str, Any]],
+    app_base_url: str,
+    now: datetime,
+) -> list[PendingTelegramMessage]:
+    base = app_base_url.rstrip("/")
+    ts_key = int(now.timestamp())
+    added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    removed: list[dict[str, Any]] = []
+    for k in sorted(prev.keys()):
+        if k in curr or not isinstance(prev[k], dict):
+            continue
+        item = prev[k]
+        sym = str(item.get("symbol") or "").upper()
+        # Suppress redundant Watchlist removal when the symbol graduated onto 5/5 Radar in the same publication.
+        if sym in live_radar_symbols:
+            continue
+        removed.append(item)
+
+    messages: list[PendingTelegramMessage] = []
+
+    if added:
+        if len(added) <= BURST_INDIVIDUAL_LIMIT:
+            for item in added:
+                sym = str(item["symbol"])
+                direction = html.escape(str(item.get("direction") or "LONG"))
+                ep_id = str(item.get("episode_id") or "")
+                setup = html.escape(str(item.get("setup_label") or "48h Auto-Watchlist"))
+                score = item.get("score")
+                lines = [
+                    f"<b>+ 48h Auto-Watchlist · {html.escape(sym)} {direction}</b>",
+                    f"{setup}" + (f" · Score <b>{html.escape(str(score))}</b>" if score else ""),
+                ]
+                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
+                if bracket:
+                    lines.append(bracket)
+                href = (
+                    f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
+                    if ep_id
+                    else f"{base}/watchlist"
+                )
+                lines.append(f'<a href="{html.escape(href, quote=True)}">Open episode</a>')
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="watchlist",
+                        event_type="added",
+                        dedupe_key=f"watchlist:added:{sym}:{direction}:{ts_key}",
+                        html_text=_truncate_html("\n".join(lines)),
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in added]
+            href = f"{base}/watchlist"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>+{len(added)} Added to 48h Auto-Watchlist</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="watchlist",
+                    event_type="added",
+                    dedupe_key=f"watchlist:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if removed:
+        if len(removed) <= BURST_INDIVIDUAL_LIMIT:
+            for item in removed:
+                sym = str(item["symbol"])
+                direction = str(item.get("direction") or "LONG")
+                ep_id = str(item.get("episode_id") or "")
+                pair_key = f"{sym}:{direction.lower()}"
+                resolved = resolved_by_episode_id.get(ep_id) or resolved_by_pair.get(pair_key)
+                outcome_note = "Removed from 48h Auto-Watchlist."
+                if resolved is not None:
+                    status = str(resolved.get("status") or "").replace("_", " ").strip()
+                    ret = _fmt_pct(resolved.get("resolved_return_pct"))
+                    if status and ret:
+                        outcome_note = f"Outcome: <b>{html.escape(status)}</b> ({html.escape(ret)})"
+                    elif status:
+                        outcome_note = f"Outcome: <b>{html.escape(status)}</b>"
+                href = f"{base}/watchlist"
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"<b>- 48h Auto-Watchlist · {html.escape(sym)} {html.escape(direction)}</b>",
+                            outcome_note,
+                            f'<a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="watchlist",
+                        event_type="removed",
+                        dedupe_key=f"watchlist:removed:{sym}:{direction}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in removed]
+            href = f"{base}/watchlist"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>-{len(removed)} Removed from 48h Auto-Watchlist</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="watchlist",
+                    event_type="removed",
+                    dedupe_key=f"watchlist:removed:summary:{len(removed)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    return messages
+
+
+def build_pbu_active_messages(
+    prev: Mapping[str, Any],
+    curr: Mapping[str, Any],
+    *,
+    resolved_by_id: Mapping[str, Mapping[str, Any]],
+    app_base_url: str,
+    now: datetime,
+) -> list[PendingTelegramMessage]:
+    base = app_base_url.rstrip("/")
+    ts_key = int(now.timestamp())
+    added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    removed = [prev[k] for k in sorted(prev.keys()) if k not in curr and isinstance(prev[k], dict)]
+    messages: list[PendingTelegramMessage] = []
+
+    if added:
+        if len(added) <= BURST_INDIVIDUAL_LIMIT:
+            for item in added:
+                sym = str(item["symbol"])
+                ep_id = str(item["episode_id"])
+                track = html.escape(str(item.get("track") or "pbu_short").replace("_", " "))
+                lines = [
+                    f"<b>+ PBU Short [Shadow Research] · {html.escape(sym)}</b>",
+                    f"Active shadow enrollment ({track})",
+                ]
+                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("target"))
+                if bracket:
+                    lines.append(bracket)
+                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
+                lines.append(f'<a href="{html.escape(href, quote=True)}">Open PBU episode</a>')
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="pbu_active",
+                        event_type="added",
+                        dedupe_key=f"pbu_active:added:{ep_id}:{ts_key}",
+                        html_text=_truncate_html("\n".join(lines)),
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in added]
+            href = f"{base}/watchlist?tab=shadow"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>+{len(added)} PBU Shorts Enrolled [Shadow Research]</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="pbu_active",
+                    event_type="added",
+                    dedupe_key=f"pbu_active:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if removed:
+        if len(removed) <= BURST_INDIVIDUAL_LIMIT:
+            for item in removed:
+                sym = str(item["symbol"])
+                ep_id = str(item["episode_id"])
+                resolved = resolved_by_id.get(ep_id)
+                detail = "Shadow short episode resolved."
+                if resolved is not None:
+                    state = str(resolved.get("state") or "").replace("_", " ").strip()
+                    r_val = _fmt_r(resolved.get("realized_r"))
+                    if state and r_val:
+                        detail = f"Outcome: <b>{html.escape(state)}</b> ({html.escape(r_val)})"
+                    elif state:
+                        detail = f"Outcome: <b>{html.escape(state)}</b>"
+                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"<b>- PBU Short [Shadow Research] · {html.escape(sym)}</b>",
+                            detail,
+                            f'<a href="{html.escape(href, quote=True)}">Review PBU episode</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="pbu_active",
+                        event_type="removed",
+                        dedupe_key=f"pbu_active:removed:{ep_id}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in removed]
+            href = f"{base}/watchlist?tab=shadow"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>-{len(removed)} PBU Shorts Resolved [Shadow Research]</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="pbu_active",
+                    event_type="removed",
+                    dedupe_key=f"pbu_active:removed:summary:{len(removed)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    return messages
+
+
+def build_pbu_staged_messages(
+    prev: Mapping[str, Any],
+    curr: Mapping[str, Any],
+    *,
+    active_symbols: set[str],
+    app_base_url: str,
+    now: datetime,
+) -> list[PendingTelegramMessage]:
+    base = app_base_url.rstrip("/")
+    ts_key = int(now.timestamp())
+    added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    removed: list[dict[str, Any]] = []
+    for k in sorted(prev.keys()):
+        if k in curr or not isinstance(prev[k], dict):
+            continue
+        item = prev[k]
+        if str(item.get("symbol") or "").upper() in active_symbols:
+            continue
+        removed.append(item)
+
+    messages: list[PendingTelegramMessage] = []
+    href = f"{base}/watchlist?tab=shadow"
+
+    if added:
+        if len(added) <= BURST_INDIVIDUAL_LIMIT:
+            for item in added:
+                sym = str(item["symbol"])
+                stage = html.escape(str(item.get("stage") or "staging").replace("_", " "))
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"<b>+ PBU Staged [Shadow Research] · {html.escape(sym)}</b>",
+                            f"Stage: {stage}",
+                            f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="pbu_staged",
+                        event_type="added",
+                        dedupe_key=f"pbu_staged:added:{sym}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in added]
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>+{len(added)} PBU Staged Watches [Shadow Research]</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="pbu_staged",
+                    event_type="added",
+                    dedupe_key=f"pbu_staged:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if removed:
+        if len(removed) <= BURST_INDIVIDUAL_LIMIT:
+            for item in removed:
+                sym = str(item["symbol"])
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"<b>- PBU Staged [Shadow Research] · {html.escape(sym)}</b>",
+                            "Removed from staged shadow watch.",
+                            f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="pbu_staged",
+                        event_type="removed",
+                        dedupe_key=f"pbu_staged:removed:{sym}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in removed]
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"<b>-{len(removed)} PBU Staged Watches Removed [Shadow Research]</b>",
+                        _symbol_preview(syms),
+                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="pbu_staged",
+                    event_type="removed",
+                    dedupe_key=f"pbu_staged:removed:summary:{len(removed)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    return messages
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramSendResult:
+    ok: bool
+    message_id: int | None = None
+    error_code: str | None = None
+    retryable: bool = False
+    retry_after_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramTestResult:
+    ok: bool
+    configured: bool
+    message_id: int | None = None
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RadarAndWatchlistState:
+    radar_status: str
+    is_manual_scanning: bool
+    opportunities: Sequence[Mapping[str, Any]]
+    watchlist_payload: Mapping[str, Any] | None
+
+
+RadarWatchlistProvider = Callable[[], Awaitable[RadarAndWatchlistState | None]]
+PbuSnapshotProvider = Callable[[], Awaitable[Mapping[str, Any] | None]]
+
+
+class TelegramAlertService:
+    """Signal-driven background Telegram alert dispatcher backed by a durable SQLite outbox."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: TelegramAlertStore,
+        *,
+        radar_watchlist_provider: RadarWatchlistProvider | None = None,
+        pbu_provider: PbuSnapshotProvider | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        api_base_url: str = TELEGRAM_API_BASE,
+        now_fn: Callable[[], datetime] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        install_telegram_token_redaction()
+        self._settings = settings
+        self._store = store
+        self._radar_watchlist_provider = radar_watchlist_provider
+        self._pbu_provider = pbu_provider
+        self._external_client = http_client is not None
+        self._client = http_client
+        self._api_base = api_base_url.rstrip("/")
+        self._now = now_fn or (lambda: datetime.now(UTC))
+        self._sleep = sleep_fn or asyncio.sleep
+
+        token = settings.telegram_bot_token.get_secret_value().strip()
+        if token:
+            register_redacted_telegram_token(token)
+
+        self._dirty_radar = False
+        self._dirty_watchlist = False
+        self._dirty_pbu = False
+        self._wake_event: asyncio.Event | None = None
+        self._worker_task: asyncio.Task[None] | None = None
+        self._send_lock = asyncio.Lock()
+        self._last_test_sent_at: datetime | None = None
+        self._last_pruned_at: datetime | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        token = self._settings.telegram_bot_token.get_secret_value().strip()
+        chat_id = self._settings.telegram_chat_id.strip()
+        return bool(self._settings.telegram_alerts_enabled and token and chat_id)
+
+    @property
+    def destination_key(self) -> str:
+        return destination_key_for(
+            self._settings.telegram_chat_id,
+            self._settings.telegram_message_thread_id,
+        )
+
+    @property
+    def min_spacing_seconds(self) -> float:
+        return min_spacing_seconds_for(self._settings.telegram_chat_id)
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(8.0, connect=4.0),
+                follow_redirects=False,
+            )
+        return self._client
+
+    def start(self) -> None:
+        """Start the background dispatcher task if configured (no-op otherwise)."""
+        if not self.is_configured:
+            return
+        if self._wake_event is None:
+            self._wake_event = asyncio.Event()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(
+                self._worker_loop(),
+                name="atlas-telegram-alerts",
+            )
+            # Wake immediately on startup so any pending outbox rows from before restart drain.
+            self._wake_event.set()
+
+    async def stop(self) -> None:
+        """Cancel the background dispatcher cleanly and close the pooled HTTP client."""
+        task = self._worker_task
+        self._worker_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._wake_event = None
+        if self._client is not None and not self._external_client:
+            await self._client.aclose()
+            self._client = None
+
+    def notify_radar_and_watchlist(self) -> None:
+        """Non-blocking <0.1ms signal after a current Radar scan or 15m Scout promotion."""
+        if not self.is_configured:
+            return
+        self._dirty_radar = True
+        self._dirty_watchlist = True
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def notify_watchlist(self) -> None:
+        """Non-blocking <0.1ms signal after /api/watchlist/auto persists fresh evaluations."""
+        if not self.is_configured:
+            return
+        self._dirty_watchlist = True
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def notify_pbu(self) -> None:
+        """Non-blocking <0.1ms signal after a PBU cycle commits (no snapshot read in caller)."""
+        if not self.is_configured:
+            return
+        self._dirty_pbu = True
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    async def process_once(self) -> int:
+        """Evaluate any dirty feeds into the SQLite outbox and drain due messages once."""
+        if not self.is_configured:
+            return 0
+        await self._evaluate_dirty_feeds()
+        sent = await self.drain_due_outbox()
+        await self._maybe_prune()
+        return sent
+
+    async def _worker_loop(self) -> None:
+        assert self._wake_event is not None
+        while True:
+            try:
+                self._wake_event.clear()
+                await self._evaluate_dirty_feeds()
+                await self.drain_due_outbox()
+                await self._maybe_prune()
+
+                if self._dirty_radar or self._dirty_watchlist or self._dirty_pbu:
+                    continue
+
+                wait_seconds = await self._compute_next_wait_seconds()
+                if wait_seconds is None:
+                    await self._wake_event.wait()
+                elif wait_seconds > 0:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=wait_seconds)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                LOGGER.warning("Telegram alert worker iteration failed", exc_info=False)
+                await self._sleep(5.0)
+
+    async def _compute_next_wait_seconds(self) -> float | None:
+        dest = self.destination_key
+        next_pending = await asyncio.to_thread(self._store.next_pending_wake_at, dest)
+        if next_pending is None:
+            return None
+        next_eligible = await asyncio.to_thread(self._store.get_next_eligible_send_at, dest)
+        target = next_pending
+        if next_eligible is not None and next_eligible > target:
+            target = next_eligible
+        delta = (target - self._now()).total_seconds()
+        return max(0.05, delta)
+
+    async def _maybe_prune(self) -> None:
+        now = self._now()
+        if (
+            self._last_pruned_at is not None
+            and (now - self._last_pruned_at).total_seconds() < PRUNE_INTERVAL_SECONDS
+        ):
+            return
+        self._last_pruned_at = now
+        await asyncio.to_thread(self._store.prune_history, now=now, retention_days=14)
+
+    async def _evaluate_dirty_feeds(self) -> None:
+        need_radar = self._dirty_radar
+        need_watchlist = self._dirty_watchlist
+        need_pbu = self._dirty_pbu
+        self._dirty_radar = False
+        self._dirty_watchlist = False
+        self._dirty_pbu = False
+
+        now = self._now()
+        dest = self.destination_key
+        app_base = self._settings.telegram_app_base_url
+
+        if (need_radar or need_watchlist) and self._radar_watchlist_provider is not None:
+            rw_state = await self._radar_watchlist_provider()
+            if rw_state is not None and rw_state.radar_status == "current" and not rw_state.is_manual_scanning:
+                radar_baseline = canonicalize_radar_baseline(rw_state.opportunities)
+                live_radar_syms = set(radar_baseline.keys())
+
+                if need_radar:
+                    await asyncio.to_thread(
+                        self._store.commit_feed_snapshot,
+                        dest,
+                        "radar",
+                        radar_baseline,
+                        lambda prev, curr: build_radar_messages(
+                            prev, curr, app_base_url=app_base, now=now
+                        ),
+                        now=now,
+                    )
+
+                if need_watchlist and rw_state.watchlist_payload is not None:
+                    wl_payload = rw_state.watchlist_payload
+                    refresh_warning = wl_payload.get("refresh_warning")
+                    wl_rows = wl_payload.get("watchlist")
+                    if not refresh_warning and isinstance(wl_rows, list):
+                        wl_baseline = canonicalize_watchlist_baseline(wl_rows)
+                        resolved_raw = wl_payload.get("resolved")
+                        resolved_by_id: dict[str, Mapping[str, Any]] = {}
+                        resolved_by_pair: dict[str, Mapping[str, Any]] = {}
+                        if isinstance(resolved_raw, list):
+                            for ep in resolved_raw:
+                                if not isinstance(ep, Mapping):
+                                    continue
+                                ep_id = str(ep.get("episode_id") or "").strip()
+                                sym = _normalize_symbol(ep.get("symbol"))
+                                direction = str(ep.get("direction") or "long").strip().lower()
+                                if ep_id:
+                                    resolved_by_id[ep_id] = ep
+                                if sym:
+                                    resolved_by_pair.setdefault(f"{sym}:{direction}", ep)
+                        await asyncio.to_thread(
+                            self._store.commit_feed_snapshot,
+                            dest,
+                            "watchlist",
+                            wl_baseline,
+                            lambda prev, curr: build_watchlist_messages(
+                                prev,
+                                curr,
+                                live_radar_symbols=live_radar_syms,
+                                resolved_by_episode_id=resolved_by_id,
+                                resolved_by_pair=resolved_by_pair,
+                                app_base_url=app_base,
+                                now=now,
+                            ),
+                            now=now,
+                        )
+
+        if need_pbu and self._pbu_provider is not None:
+            pbu_payload = await self._pbu_provider()
+            if isinstance(pbu_payload, Mapping):
+                await self._evaluate_pbu_payload(pbu_payload, dest=dest, app_base=app_base, now=now)
+
+    async def _evaluate_pbu_payload(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        dest: str,
+        app_base: str,
+        now: datetime,
+    ) -> None:
+        enabled = payload.get("enabled")
+        if enabled is False:
+            await asyncio.to_thread(self._store.clear_feed_baseline, dest, "pbu_active")
+            await asyncio.to_thread(self._store.clear_feed_baseline, dest, "pbu_staged")
+            return
+        if enabled is not True:
+            return
+
+        active_rows = payload.get("active")
+        if not isinstance(active_rows, list):
+            return
+        active_baseline = canonicalize_pbu_active_baseline(active_rows)
+        active_symbols = {str(v["symbol"]) for v in active_baseline.values()}
+
+        resolved_raw = payload.get("resolved")
+        resolved_by_id: dict[str, Mapping[str, Any]] = {}
+        if isinstance(resolved_raw, list):
+            for ep in resolved_raw:
+                if isinstance(ep, Mapping):
+                    ep_id = str(ep.get("episode_id") or "").strip()
+                    if ep_id:
+                        resolved_by_id[ep_id] = ep
+
+        await asyncio.to_thread(
+            self._store.commit_feed_snapshot,
+            dest,
+            "pbu_active",
+            active_baseline,
+            lambda prev, curr: build_pbu_active_messages(
+                prev,
+                curr,
+                resolved_by_id=resolved_by_id,
+                app_base_url=app_base,
+                now=now,
+            ),
+            now=now,
+        )
+
+        if not self._settings.telegram_include_pbu_staged:
+            return
+
+        latest_cycle = payload.get("latest_cycle")
+        policy_version = payload.get("policy_version")
+        stage_rows = payload.get("watchlist_stages")
+        if (
+            not isinstance(latest_cycle, Mapping)
+            or latest_cycle.get("status") != "ok"
+            or not isinstance(policy_version, str)
+            or not policy_version
+            or latest_cycle.get("policy_version") != policy_version
+            or not isinstance(stage_rows, list)
+        ):
+            return
+
+        staged_baseline, expired_count = canonicalize_pbu_staged_baseline(
+            stage_rows,
+            active_symbols=active_symbols,
+            now=now,
+        )
+        # Ambiguous empty protection matching frontend rules
+        if not staged_baseline:
+            if expired_count > 0:
+                return
+            for key in ("staging", "early_watch"):
+                raw_candidates = payload.get(key)
+                if isinstance(raw_candidates, list):
+                    for row in raw_candidates:
+                        if isinstance(row, Mapping):
+                            sym = _normalize_symbol(row.get("symbol"))
+                            if sym and sym not in active_symbols:
+                                return
+
+        await asyncio.to_thread(
+            self._store.commit_feed_snapshot,
+            dest,
+            "pbu_staged",
+            staged_baseline,
+            lambda prev, curr: build_pbu_staged_messages(
+                prev,
+                curr,
+                active_symbols=active_symbols,
+                app_base_url=app_base,
+                now=now,
+            ),
+            now=now,
+        )
+
+    async def drain_due_outbox(self, *, max_messages: int = 50) -> int:
+        """Drain due pending outbox messages for the current destination."""
+        if not self.is_configured:
+            return 0
+        dest = self.destination_key
+        sent_count = 0
+        for _ in range(max_messages):
+            now = self._now()
+            msg: OutboxMessage | None = await asyncio.to_thread(
+                self._store.next_pending_message, dest, now=now
+            )
+            if msg is None:
+                break
+
+            result = await self._send_one_message(msg.html_text, wait_for_rate_limit=True)
+            if result.ok:
+                await asyncio.to_thread(
+                    self._store.mark_sent, msg.id, result.message_id, now=self._now()
+                )
+                sent_count += 1
+                continue
+
+            if result.error_code == "rate_limited":
+                retry_delay = max(
+                    self.min_spacing_seconds,
+                    float(result.retry_after_seconds or self.min_spacing_seconds),
+                )
+                next_at = self._now() + timedelta(seconds=retry_delay)
+                await asyncio.to_thread(
+                    self._store.mark_retry,
+                    msg.id,
+                    "rate_limited",
+                    next_at,
+                    max_attempts=MAX_TRANSIENT_ATTEMPTS,
+                    count_attempt=False,
+                )
+                break
+
+            if result.retryable:
+                idx = min(msg.attempts, len(TRANSIENT_BACKOFF_SECONDS) - 1)
+                delay = TRANSIENT_BACKOFF_SECONDS[idx]
+                next_at = self._now() + timedelta(seconds=delay)
+                await asyncio.to_thread(
+                    self._store.mark_retry,
+                    msg.id,
+                    result.error_code or "network_error",
+                    next_at,
+                    max_attempts=MAX_TRANSIENT_ATTEMPTS,
+                    count_attempt=True,
+                )
+                break
+
+            await asyncio.to_thread(
+                self._store.mark_permanent_failure,
+                msg.id,
+                result.error_code or "telegram_rejected",
+            )
+        return sent_count
+
+    async def send_test_message(self) -> TelegramTestResult:
+        """Send one test alert via the exact same per-destination rate limiter and sender."""
+        if not self.is_configured:
+            return TelegramTestResult(ok=False, configured=False, error_code="not_configured")
+
+        now = self._now()
+        if (
+            self._last_test_sent_at is not None
+            and (now - self._last_test_sent_at).total_seconds() < TEST_COOLDOWN_SECONDS
+        ):
+            return TelegramTestResult(ok=False, configured=True, error_code="rate_limited")
+
+        base = self._settings.telegram_app_base_url.rstrip("/")
+        text = _truncate_html(
+            "\n".join(
+                [
+                    "<b>Atlas Telegram Alerts Active</b>",
+                    "Test alert from Alfa Terminal backend.",
+                    f'<a href="{html.escape(base + "/", quote=True)}">Open Alfa Terminal</a>',
+                ]
+            )
+        )
+        result = await self._send_one_message(text, wait_for_rate_limit=False)
+        if result.ok:
+            self._last_test_sent_at = self._now()
+            return TelegramTestResult(
+                ok=True,
+                configured=True,
+                message_id=result.message_id,
+                error_code=None,
+            )
+        return TelegramTestResult(
+            ok=False,
+            configured=True,
+            message_id=None,
+            error_code=result.error_code or "telegram_rejected",
+        )
+
+    async def _send_one_message(
+        self,
+        html_text: str,
+        *,
+        wait_for_rate_limit: bool,
+    ) -> TelegramSendResult:
+        token = self._settings.telegram_bot_token.get_secret_value().strip()
+        chat_id = self._settings.telegram_chat_id.strip()
+        if not (self._settings.telegram_alerts_enabled and token and chat_id):
+            return TelegramSendResult(ok=False, error_code="not_configured", retryable=False)
+
+        dest = self.destination_key
+        async with self._send_lock:
+            next_eligible = await asyncio.to_thread(self._store.get_next_eligible_send_at, dest)
+            now = self._now()
+            if next_eligible is not None and next_eligible > now:
+                remaining = (next_eligible - now).total_seconds()
+                if not wait_for_rate_limit:
+                    return TelegramSendResult(
+                        ok=False,
+                        error_code="rate_limited",
+                        retryable=True,
+                        retry_after_seconds=remaining,
+                    )
+                await self._sleep(remaining)
+                now = self._now()
+
+            # Reserve spacing window immediately before sending so consecutive sends respect pacing.
+            spacing_until = now + timedelta(seconds=self.min_spacing_seconds)
+            await asyncio.to_thread(
+                self._store.set_next_eligible_send_at, dest, spacing_until, now=now
+            )
+
+            body: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": _truncate_html(html_text),
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            if self._settings.telegram_message_thread_id is not None:
+                body["message_thread_id"] = self._settings.telegram_message_thread_id
+
+            url = f"{self._api_base}/bot{token}/sendMessage"
+            client = self._get_client()
+            try:
+                response = await client.post(url, json=body)
+            except httpx.TimeoutException:
+                LOGGER.warning("Telegram sendMessage timed out (error_code=timeout)")
+                return TelegramSendResult(ok=False, error_code="timeout", retryable=True)
+            except httpx.HTTPError:
+                LOGGER.warning("Telegram sendMessage network error (error_code=network_error)")
+                return TelegramSendResult(ok=False, error_code="network_error", retryable=True)
+
+            payload: dict[str, Any] = {}
+            try:
+                parsed = response.json()
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = {}
+
+            if response.status_code == 200 and payload.get("ok") is True:
+                result_obj = payload.get("result")
+                msg_id = (
+                    int(result_obj["message_id"])
+                    if isinstance(result_obj, dict) and isinstance(result_obj.get("message_id"), int)
+                    else None
+                )
+                return TelegramSendResult(ok=True, message_id=msg_id)
+
+            if response.status_code == 429:
+                params = payload.get("parameters")
+                raw_retry = (
+                    params.get("retry_after") if isinstance(params, dict) else None
+                )
+                try:
+                    retry_after = max(self.min_spacing_seconds, float(raw_retry)) if raw_retry is not None else 30.0
+                except (TypeError, ValueError):
+                    retry_after = 30.0
+                backoff_until = self._now() + timedelta(seconds=retry_after)
+                await asyncio.to_thread(
+                    self._store.set_next_eligible_send_at,
+                    dest,
+                    backoff_until,
+                    now=self._now(),
+                )
+                LOGGER.warning(
+                    "Telegram rate limited destination=%s retry_after=%.1fs",
+                    dest,
+                    retry_after,
+                )
+                return TelegramSendResult(
+                    ok=False,
+                    error_code="rate_limited",
+                    retryable=True,
+                    retry_after_seconds=retry_after,
+                )
+
+            if response.status_code >= 500:
+                LOGGER.warning("Telegram server error status=%d", response.status_code)
+                return TelegramSendResult(ok=False, error_code="server_error", retryable=True)
+
+            error_code = _classify_4xx_error(response.status_code, payload)
+            LOGGER.warning(
+                "Telegram rejected sendMessage status=%d error_code=%s",
+                response.status_code,
+                error_code,
+            )
+            return TelegramSendResult(ok=False, error_code=error_code, retryable=False)
+
+
+def _classify_4xx_error(status_code: int, payload: Mapping[str, Any]) -> str:
+    if status_code == 401:
+        return "unauthorized_bot_token"
+    desc = str(payload.get("description") or "").lower()
+    if status_code == 404 or "chat not found" in desc or "bot was kicked" in desc or "forbidden" in desc:
+        return "chat_not_found"
+    if status_code == 400 and ("parse" in desc or "message" in desc or "bad request" in desc):
+        return "invalid_payload"
+    return "telegram_rejected"
