@@ -19,6 +19,7 @@ from algotrader.api import portal
 from algotrader.application.telegram_alerts import (
     RadarAndWatchlistState,
     TelegramAlertService,
+    build_status_digest_message,
     destination_key_for,
     min_spacing_seconds_for,
 )
@@ -1006,3 +1007,198 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert sent_payloads[2].get("disable_notification") is True
     assert "ALFA TERMINAL · 4H Status Digest" in sent_payloads[2]["text"]
     assert "2026-12-10 12:01 UTC" in sent_payloads[2]["text"]
+
+
+@pytest.mark.asyncio
+async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15m_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    db = tmp_path / "telegram_triggers.sqlite3"
+    now = datetime(2026, 12, 10, 7, 16, tzinfo=UTC)
+    sent: list[str] = []
+
+    def _ok_transport(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 500 + len(sent)}})
+
+    store = TelegramAlertStore(db)
+    settings = _make_settings(db)
+    dest = destination_key_for(settings.telegram_chat_id, settings.telegram_message_thread_id)
+
+    # 1. Seed a legacy baseline WITHOUT `breakout_touched` (simulates existing prod DB before upgrade).
+    store.commit_feed_snapshot(
+        dest,
+        "watchlist",
+        {
+            "LEGACYUSDT:long": {
+                "symbol": "LEGACYUSDT",
+                "direction": "LONG",
+                "episode_id": "ep-legacy",
+                "entry": "1.000",
+                "stop": "0.950",
+                "t1": "1.100",
+            },
+            "RENDERUSDT:long": {
+                "symbol": "RENDERUSDT",
+                "direction": "LONG",
+                "episode_id": "ep-render",
+                "entry": "1.106",
+                "trigger": "1.132",
+                "stop": "1.036",
+                "t1": "1.201",
+                "breakout_touched": False,
+            },
+            "CTUSDT:short": {
+                "symbol": "CTUSDT",
+                "direction": "SHORT",
+                "episode_id": "ep-ct",
+                "entry": "0.1471",
+                "trigger": "0.1352",
+                "stop": "0.1596",
+                "t1": "0.1265",
+                "breakout_touched": False,
+            },
+        },
+        lambda _p, _c: [],
+        now=now,
+    )
+
+    wl_rows: list[dict[str, Any]] = [
+        {
+            "episode_id": "ep-legacy",
+            "symbol": "LEGACYUSDT",
+            "direction": "long",
+            "score": 80.0,
+            "entry_price": 1.0,
+            "trigger_price": 1.02,
+            "stop_price": 0.95,
+            "target_1": 1.1,
+            "last_price": 1.05,
+            "current_return_pct": 5.0,
+            "breakout_touched": True,  # Already broken out prior to upgrade -> must NOT alert!
+        },
+        {
+            "episode_id": "ep-render",
+            "symbol": "RENDERUSDT",
+            "direction": "long",
+            "score": 92.5,
+            "entry_price": 1.106,
+            "trigger_price": 1.132,
+            "stop_price": 1.036,
+            "target_1": 1.201,
+            "last_price": 1.135,
+            "current_return_pct": 1.07,
+            "breakout_touched": True,  # False -> True LONG breakout!
+        },
+        {
+            "episode_id": "ep-ct",
+            "symbol": "CTUSDT",
+            "direction": "short",
+            "score": 88.0,
+            "entry_price": 0.1471,
+            "trigger_price": 0.1352,
+            "stop_price": 0.1596,
+            "target_1": 0.1265,
+            "last_price": 0.1345,
+            "current_return_pct": 3.85,
+            "breakout_touched": True,  # False -> True SHORT breakdown!
+        },
+    ]
+
+    async def _rw_provider() -> RadarAndWatchlistState:
+        return RadarAndWatchlistState("current", False, [], {"watchlist": wl_rows, "resolved": []})
+
+    svc = TelegramAlertService(
+        settings,
+        store,
+        radar_watchlist_provider=_rw_provider,
+        http_client=_mock_client(_ok_transport),
+        now_fn=lambda: now,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+    )
+
+    svc.notify_watchlist()
+    assert await svc.process_once() == 1  # spacing pauses before 2nd
+    now += timedelta(seconds=2)
+    assert await svc.drain_due_outbox() == 1
+    assert len(sent) == 2
+    assert any(
+        "BREAKOUT TRIGGERED · RENDERUSDT LONG" in m
+        and "1.132" in m
+        and "1.135" in m
+        and "?watchlistEpisode=ep-render" in m
+        for m in sent
+    )
+    assert any(
+        "BREAKDOWN TRIGGERED · CTUSDT SHORT" in m
+        and "0.1352" in m
+        and "0.1345" in m
+        and "?watchlistEpisode=ep-ct" in m
+        for m in sent
+    )
+    assert not any("LEGACYUSDT" in m for m in sent)
+
+    # 2. Subsequent 15m ticks with unchanged breakout_touched=True emit ZERO duplicate alerts.
+    now += timedelta(minutes=15)
+    svc.notify_watchlist()
+    assert await svc.process_once() == 0
+    assert len(sent) == 2
+
+    # 3. 4H Status Digest marks triggered rows with 🚀 / 🔻 and coiling rows with •.
+    digest = build_status_digest_message(
+        radar_opportunities=[],
+        watchlist_rows=[
+            *wl_rows,
+            {
+                "episode_id": "ep-coil",
+                "symbol": "HYPEUSDT",
+                "direction": "long",
+                "score": 81.0,
+                "target_1": 68.5,
+                "current_return_pct": -0.5,
+                "breakout_touched": False,
+            },
+        ],
+        interval_hours=4,
+        app_base_url="https://alfaterminal.online",
+        now=now,
+    )
+    assert "🚀 <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-render\">RENDERUSDT</a></b>" in digest.html_text
+    assert "🔻 <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-ct\">CTUSDT</a></b>" in digest.html_text
+    assert "• <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-coil\">HYPEUSDT</a></b>" in digest.html_text
+
+    # 4. 15m tick helper skips when full scan holds _scan_execution_lock, and signals Telegram when free.
+    refresh_calls = 0
+    wl_signals = 0
+
+    class _FakeWatch:
+        def refresh_due(self) -> bool:
+            return True
+
+        async def refresh_and_evaluate(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            return []
+
+    class _FakeMarket:
+        async def instruments(self) -> list[str]:
+            return ["RENDERUSDT"]
+
+    def _record_wl_signal() -> None:
+        nonlocal wl_signals
+        wl_signals += 1
+
+    fake_rt = SimpleNamespace(futures_market=_FakeMarket())
+    monkeypatch.setattr(portal, "_get_auto_watchlist_service", lambda _rt=None: _FakeWatch())
+    monkeypatch.setattr(portal, "_cached_instruments", None)
+    monkeypatch.setattr(portal, "_signal_telegram_watchlist", _record_wl_signal)
+    async with portal._scan_execution_lock:
+        assert await portal._refresh_auto_watchlist_on_15m_tick(fake_rt) is False  # type: ignore[arg-type]
+    assert refresh_calls == 0
+
+    assert await portal._refresh_auto_watchlist_on_15m_tick(fake_rt) is True  # type: ignore[arg-type]
+    assert refresh_calls == 1
+    assert wl_signals == 1

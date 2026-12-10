@@ -237,8 +237,12 @@ def canonicalize_watchlist_baseline(watchlist_rows: Sequence[Mapping[str, Any]])
             "setup_label": str(row.get("setup_label") or "").strip(),
             "score": _fmt_score(row.get("score")),
             "entry": _fmt_price(row.get("entry_price") or row.get("signal_price")),
+            "trigger": _fmt_price(row.get("trigger_price")),
             "stop": _fmt_price(row.get("stop_price")),
             "t1": _fmt_price(row.get("target_1")),
+            "last_price": _fmt_price(row.get("last_price") or row.get("last_observed_price")),
+            "ret": _fmt_pct(row.get("current_return_pct")),
+            "breakout_touched": bool(row.get("breakout_touched")),
         }
     return out
 
@@ -474,6 +478,18 @@ def build_watchlist_messages(
     base = app_base_url.rstrip("/")
     ts_key = int(now.timestamp())
     added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    triggered: list[dict[str, Any]] = []
+    for k in sorted(curr.keys()):
+        if k not in prev:
+            continue
+        prev_item = prev.get(k)
+        curr_item = curr.get(k)
+        if not isinstance(prev_item, dict) or not isinstance(curr_item, dict):
+            continue
+        # Strict `is False` check: upgrading a legacy baseline missing `breakout_touched`
+        # records the current state silently without emitting stale false alerts.
+        if prev_item.get("breakout_touched") is False and curr_item.get("breakout_touched") is True:
+            triggered.append(curr_item)
     removed: list[dict[str, Any]] = []
     for k in sorted(prev.keys()):
         if k in curr or not isinstance(prev[k], dict):
@@ -539,6 +555,75 @@ def build_watchlist_messages(
                     feed="watchlist",
                     event_type="added",
                     dedupe_key=f"watchlist:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if triggered:
+        if len(triggered) <= BURST_INDIVIDUAL_LIMIT:
+            for item in triggered:
+                sym = str(item["symbol"])
+                dir_raw = str(item.get("direction") or "LONG").upper()
+                is_short = dir_raw == "SHORT"
+                ep_id = str(item.get("episode_id") or "")
+                icon = "🔻" if is_short else "🚀"
+                headline = "BREAKDOWN TRIGGERED" if is_short else "BREAKOUT TRIGGERED"
+                trig_card_lines: list[str] = []
+                trig_parts: list[str] = []
+                if item.get("trigger"):
+                    trig_parts.append(f"<b>Trigger</b> <code>{html.escape(str(item['trigger']))}</code>")
+                if item.get("last_price"):
+                    live_str = f"<b>Live</b> <code>{html.escape(str(item['last_price']))}</code>"
+                    if item.get("ret"):
+                        live_str += f" (<b>{html.escape(str(item['ret']))}</b>)"
+                    trig_parts.append(live_str)
+                if trig_parts:
+                    trig_card_lines.append("  ·  ".join(trig_parts))
+                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
+                if bracket:
+                    trig_card_lines.append(bracket)
+                if not trig_card_lines:
+                    trig_card_lines.append("Watchlist trigger level crossed.")
+                href = (
+                    f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
+                    if ep_id
+                    else f"{base}/watchlist"
+                )
+                dedupe = (
+                    f"watchlist:breakout:{ep_id}"
+                    if ep_id
+                    else f"watchlist:breakout:{sym}:{dir_raw}:{ts_key}"
+                )
+                lines = [
+                    f"{icon} <b>{headline} · {html.escape(sym)} {html.escape(dir_raw)}</b>",
+                    f"<blockquote>{chr(10).join(trig_card_lines)}</blockquote>",
+                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} episode</a>',
+                ]
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="watchlist",
+                        event_type="breakout_triggered",
+                        dedupe_key=dedupe,
+                        html_text=_truncate_html("\n".join(lines)),
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in triggered]
+            href = f"{base}/watchlist"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"🚀 <b>{len(triggered)} Watchlist Triggers Crossed</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="watchlist",
+                    event_type="breakout_triggered",
+                    dedupe_key=f"watchlist:breakout:summary:{len(triggered)}:{ts_key}",
                     html_text=text,
                 )
             )
@@ -877,6 +962,7 @@ def build_status_digest_message(
                 "ret_num": ret_num,
                 "ret_str": _fmt_pct(ret_val),
                 "t1": _fmt_price(row.get("target_1")),
+                "breakout_touched": bool(row.get("breakout_touched")),
                 "gates_passed": row.get("gates_passed"),
                 "gates_total": row.get("gates_total"),
             }
@@ -951,7 +1037,12 @@ def build_status_digest_message(
                 if ep_id
                 else f"{base}/watchlist"
             )
-            parts = [f'• <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
+            bullet = (
+                ("🔻" if item.get("direction") == "SHORT" else "🚀")
+                if item.get("breakout_touched")
+                else "•"
+            )
+            parts = [f'{bullet} <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
             ret_str = item.get("ret_str")
             if ret_str:
                 ret_num = item.get("ret_num")

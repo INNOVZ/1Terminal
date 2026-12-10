@@ -1698,8 +1698,43 @@ def _next_kinetic_scout_tick_epoch(now_ts: float) -> int:
     return hour_start + 3600 + 6 * 60
 
 
+async def _refresh_auto_watchlist_on_15m_tick(runtime: Runtime) -> bool:
+    """Lightweight 15m Auto-Watchlist evaluation for breakout/breakdown triggers and outcomes.
+
+    Skips whenever a full scan holds `_scan_execution_lock` (zero contention) and reuses
+    `AutoWatchlistService`'s own singleflight refresh lock and cooldown.
+    """
+    global _cached_instruments
+    if _scan_execution_lock.locked():
+        return False
+    auto_watch = _get_auto_watchlist_service(runtime)
+    if not auto_watch.refresh_due():
+        return False
+    try:
+        futures = runtime.futures_market
+        if _cached_instruments is None:
+            _cached_instruments = await asyncio.wait_for(futures.instruments(), timeout=3.0)
+        if not _cached_instruments:
+            return False
+        await asyncio.wait_for(
+            auto_watch.refresh_and_evaluate(
+                futures,
+                _cached_instruments,
+                force_refresh=False,
+            ),
+            timeout=12.0,
+        )
+        _signal_telegram_watchlist()
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.getLogger(__name__).warning("15m Auto-Watchlist trigger refresh failed", exc_info=False)
+        return False
+
+
 async def _kinetic_scout_loop() -> None:
-    """Aligned :06/:16/:31/:46 UTC 15-minute Kinetic Scout loop (avoids :00..:05 full-sweep window)."""
+    """Aligned :06/:16/:31/:46 UTC 15-minute Kinetic Scout + Watchlist trigger loop."""
     global _kinetic_scout_service
     while True:
         try:
@@ -1708,28 +1743,31 @@ async def _kinetic_scout_loop() -> None:
             delay = max(5.0, float(next_q - now.timestamp()))
             await asyncio.sleep(delay)
             runtime = await get_portal_runtime()
-            if getattr(runtime.settings, "kinetic_scout_15m_enabled", False) is not True:
-                continue
-            if _kinetic_scout_service is None:
-                _kinetic_scout_service = KineticScoutService(
-                    settings=runtime.settings,
-                    market=runtime.futures_market,
-                    derivatives=runtime.futures_market,
-                    macro_provider=runtime.macro_provider,
-                    auto_watchlist=_get_auto_watchlist_service(runtime),
-                    scan_lock=_scan_execution_lock,
-                    publish=_merge_scout_promotions,
-                    spot_market=runtime.spot_market,
+            if getattr(runtime.settings, "kinetic_scout_15m_enabled", False) is True:
+                if _kinetic_scout_service is None:
+                    _kinetic_scout_service = KineticScoutService(
+                        settings=runtime.settings,
+                        market=runtime.futures_market,
+                        derivatives=runtime.futures_market,
+                        macro_provider=runtime.macro_provider,
+                        auto_watchlist=_get_auto_watchlist_service(runtime),
+                        scan_lock=_scan_execution_lock,
+                        publish=_merge_scout_promotions,
+                        spot_market=runtime.spot_market,
+                    )
+                scheduled_at = datetime.fromtimestamp(next_q, tz=UTC)
+                try:
+                    receipt = await _kinetic_scout_service.run_scheduled_tick(scheduled_at=scheduled_at)
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("Kinetic 15m scout cycle failed")
+                    receipt = {"status": "failed", "error_type": type(exc).__name__}
+                await asyncio.to_thread(
+                    _persist_scout_receipt,
+                    runtime.settings.research_archive_dir / "scout-receipts",
+                    scheduled_at,
+                    receipt,
                 )
-            scheduled_at = datetime.fromtimestamp(next_q, tz=UTC)
-            try:
-                receipt = await _kinetic_scout_service.run_scheduled_tick(scheduled_at=scheduled_at)
-            except Exception as exc:
-                logging.getLogger(__name__).exception("Kinetic 15m scout cycle failed")
-                receipt = {"status": "failed", "error_type": type(exc).__name__}
-            await asyncio.to_thread(
-                _persist_scout_receipt, runtime.settings.research_archive_dir / "scout-receipts", scheduled_at, receipt,
-            )
+            await _refresh_auto_watchlist_on_15m_tick(runtime)
         except asyncio.CancelledError:
             break
         except Exception:
@@ -1738,7 +1776,7 @@ async def _kinetic_scout_loop() -> None:
 
 
 def start_screener_cron(interval_hours: int = 1) -> None:
-    """Starts the background screener daemon (and optional 15m kinetic scout) if not already running."""
+    """Starts the background screener daemon (and 15m kinetic scout / watchlist trigger loop)."""
     global _cron_task, _kinetic_scout_task
     if not _screener_cache:
         warm_screener_cache()
@@ -1751,7 +1789,10 @@ def start_screener_cron(interval_hours: int = 1) -> None:
             f"✅ [Cron] Atlas {interval_hours}-hour background screener cron started successfully."
         )
     active_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
-    if getattr(active_settings, "kinetic_scout_15m_enabled", False) is True:
+    if (
+        getattr(active_settings, "kinetic_scout_15m_enabled", False) is True
+        or getattr(active_settings, "telegram_alerts_enabled", False) is True
+    ):
         if _kinetic_scout_task is None or _kinetic_scout_task.done():
             _kinetic_scout_task = asyncio.create_task(
                 _kinetic_scout_loop(),
