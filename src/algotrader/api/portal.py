@@ -228,7 +228,7 @@ async def _read_radar_and_watchlist_for_telegram() -> RadarAndWatchlistState | N
     wl_payload: dict[str, Any] | None = None
     if pub_status == "current" and not is_manual_scanning:
         rec_enabled = getattr(active_settings, "early_recovery_enabled", False) is True
-        auto_watch = _get_auto_watchlist_service(_shared_runtime)
+        auto_watch = await asyncio.to_thread(_get_auto_watchlist_service, _shared_runtime)
         wl_payload = await asyncio.to_thread(
             auto_watch.build_response,
             days=14,
@@ -1300,8 +1300,6 @@ async def _do_crypto_screen_locked(
         except Exception:
             logging.getLogger(__name__).exception("Auto-watchlist post-scan sync/refresh failed")
 
-        _signal_telegram_radar(include_watchlist=auto_watch_synced)
-
         # Automatically prune old/excess raw scan archives:
         # Keep up to 49 hourly scans (inclusive 48h window: 0h..48h) / 8 GiB cap,
         # and ALWAYS pin scan IDs referenced by active episodes.
@@ -1323,6 +1321,7 @@ async def _do_crypto_screen_locked(
                 exclude_pinned_from_count=True,
             )
 
+        _signal_telegram_radar(include_watchlist=auto_watch_synced)
         return result
     except Exception as exc:
         # Preserve private episode roster for recovery while withholding unverified cards

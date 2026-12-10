@@ -152,6 +152,9 @@ async def test_outbox_atomicity_preserves_added_then_removed_across_restart(
     )
     now += timedelta(seconds=5)
     delivered = await svc2.drain_due_outbox()
+    assert delivered == 1  # spacing 1.1s pauses before 2nd send without sleeping inside _send_lock
+    now += timedelta(seconds=2)
+    delivered += await svc2.drain_due_outbox()
     assert delivered == 2
     assert len(sent_bodies) == 2
     assert "+ 5/5 Live Radar · ETHUSDT LONG" in sent_bodies[0]["text"]
@@ -319,7 +322,10 @@ async def test_watchlist_graduation_suppression_outcome_enrichment_burst_and_htm
         ],
     }
     svc.notify_radar_and_watchlist()
-    delivered = await svc.process_once()
+    delivered = 0
+    for _ in range(3):
+        delivered += await svc.process_once()
+        now += timedelta(seconds=2)
     assert delivered == 3
     # 1: Radar SOLUSDT added (escaped HTML)
     assert "+ 5/5 Live Radar · SOLUSDT LONG" in sent[0]
@@ -513,6 +519,8 @@ async def test_token_redacted_across_success_timeout_429_401_and_500_logs_and_re
     now = datetime(2026, 12, 10, 4, 0, tzinfo=UTC)
     httpx_logger = logging.getLogger("httpx")
     httpcore_logger = logging.getLogger("httpcore")
+    httpcore_h11_logger = logging.getLogger("httpcore.http11")
+    httpcore_conn_logger = logging.getLogger("httpcore.connection")
 
     outcomes = ["ok", "timeout", "429", "401", "500"]
     idx = 0
@@ -521,9 +529,11 @@ async def test_token_redacted_across_success_timeout_429_401_and_500_logs_and_re
         nonlocal idx
         mode = outcomes[idx]
         idx += 1
-        # Simulate httpx INFO request logging containing the full URL with bot token!
+        # Simulate httpx INFO + httpcore.* child-logger DEBUG output containing the full URL with bot token!
         httpx_logger.info('HTTP Request: %s %s "HTTP/1.1 200 OK"', request.method, request.url)
         httpcore_logger.debug("send_request_headers url=%s", str(request.url))
+        httpcore_h11_logger.debug("send_request_headers.started request=%s", str(request.url))
+        httpcore_conn_logger.debug("handle_async_request.started request=%s", str(request.url))
         if mode == "ok":
             return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
         if mode == "timeout":
@@ -613,9 +623,6 @@ async def test_bottleneck_slow_telegram_never_blocks_producer_signals_or_pbu_cyc
 
     monkeypatch.setattr(portal, "get_portal_runtime", _fake_runtime)
     monkeypatch.setattr(portal, "_get_pbu_watch_service", lambda _rt=None: _FakePbuService())
-    monkeypatch.setattr(
-        portal, "_signal_telegram_pbu", lambda: globals().__setitem__("_unused", None)
-    )
 
     def _record_signal() -> None:
         nonlocal pbu_signaled
@@ -755,3 +762,84 @@ async def test_auto_watchlist_independent_refresh_signals_worker_and_permanent_4
     # Prune >14d deletes old terminal rows cleanly
     pruned = store.prune_history(now=now + timedelta(days=15), retention_days=14)
     assert pruned == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_scan_deferral_and_strict_fifo_nonblocking_backoff(tmp_path: Path) -> None:
+    db = tmp_path / "telegram_fifo_defer.sqlite3"
+    now = datetime(2026, 12, 10, 4, 0, tzinfo=UTC)
+    delivered_texts: list[str] = []
+    send_calls = 0
+
+    def _transport(request: httpx.Request) -> httpx.Response:
+        nonlocal send_calls
+        send_calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if send_calls == 1:
+            return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 45}})
+        delivered_texts.append(body["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 800 + send_calls}})
+
+    state_holder: dict[str, Any] = {
+        "manual": True,
+        "opps": [{"symbol": "BTCUSDT", "direction": "long"}],
+    }
+
+    async def _provider() -> RadarAndWatchlistState:
+        return RadarAndWatchlistState(
+            radar_status="current",
+            is_manual_scanning=state_holder["manual"],
+            opportunities=list(state_holder["opps"]),
+            watchlist_payload=None,
+        )
+
+    store = TelegramAlertStore(db)
+    svc = TelegramAlertService(
+        _make_settings(db),
+        store,
+        radar_watchlist_provider=_provider,
+        http_client=_mock_client(_transport),
+        now_fn=lambda: now,
+    )
+
+    # 1. Signal during active manual scan defers WITHOUT dropping _dirty_radar flag
+    svc.notify_radar()
+    deferred = await svc._evaluate_dirty_feeds()
+    assert deferred is True
+    assert svc._dirty_radar is True
+    assert store.get_baseline(svc.destination_key, "radar") is None
+
+    # Once manual scan completes, the preserved dirty flag seeds baseline cleanly
+    state_holder["manual"] = False
+    deferred2 = await svc._evaluate_dirty_feeds()
+    assert deferred2 is False
+    assert svc._dirty_radar is False
+    assert store.get_baseline(svc.destination_key, "radar") is not None
+
+    # 2. ETHUSDT added hits 429 retry_after=45s; 5s later ETHUSDT removed is committed to SQLite immediately!
+    now += timedelta(seconds=5)
+    state_holder["opps"] = [{"symbol": "BTCUSDT", "direction": "long"}, {"symbol": "ETHUSDT", "direction": "long"}]
+    svc.notify_radar()
+    assert await svc.process_once() == 0  # msg_1 hits 429
+
+    now += timedelta(seconds=5)
+    state_holder["opps"] = [{"symbol": "BTCUSDT", "direction": "long"}]
+    svc.notify_radar()
+    assert await svc.process_once() == 0  # msg_2 persisted to outbox, NOT sent ahead of msg_1!
+
+    pending = store.list_outbox(svc.destination_key, status="pending")
+    assert [m.event_type for m in pending] == ["added", "removed"]
+
+    # send_test_message must return rate_limited immediately (<20ms) without blocking on _send_lock
+    t0 = time.perf_counter()
+    test_res = await svc.send_test_message()
+    assert (time.perf_counter() - t0) * 1000.0 < 20.0
+    assert test_res.ok is False and test_res.error_code == "rate_limited"
+
+    # Once 45s backoff expires, strict FIFO delivers "added" BEFORE "removed"!
+    now += timedelta(seconds=42)
+    assert await svc.drain_due_outbox() == 1
+    assert "+ 5/5 Live Radar · ETHUSDT LONG" in delivered_texts[0]
+    now += timedelta(seconds=2)
+    assert await svc.drain_due_outbox() == 1
+    assert "- 5/5 Live Radar · ETHUSDT LONG removed" in delivered_texts[1]

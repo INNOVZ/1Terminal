@@ -70,7 +70,6 @@ class TelegramAlertStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             self._restrict_permissions()
             yield conn
@@ -86,6 +85,7 @@ class TelegramAlertStore:
 
     def _ensure_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -261,36 +261,32 @@ class TelegramAlertStore:
                     conn.rollback()
                 raise
 
-    def next_pending_message(
-        self, destination_key: str, *, now: datetime | None = None
-    ) -> OutboxMessage | None:
-        now_iso = _utc_now(now).isoformat()
+    def peek_oldest_pending_message(self, destination_key: str) -> OutboxMessage | None:
+        """Return the oldest pending message in strict per-destination FIFO order."""
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM telegram_alert_outbox
-                WHERE destination_key = ?
-                  AND status = 'pending'
-                  AND next_attempt_at <= ?
-                ORDER BY next_attempt_at ASC, id ASC
-                LIMIT 1
-                """,
-                (destination_key, now_iso),
-            ).fetchone()
-        return self._row_to_outbox(row) if row is not None else None
-
-    def next_pending_wake_at(self, destination_key: str) -> datetime | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT MIN(next_attempt_at) AS min_at FROM telegram_alert_outbox
                 WHERE destination_key = ? AND status = 'pending'
+                ORDER BY id ASC
+                LIMIT 1
                 """,
                 (destination_key,),
             ).fetchone()
-        if row is None or row["min_at"] is None:
+        return self._row_to_outbox(row) if row is not None else None
+
+    def next_pending_message(
+        self, destination_key: str, *, now: datetime | None = None
+    ) -> OutboxMessage | None:
+        """Return the FIFO head pending message only if it is due at ``now``."""
+        oldest = self.peek_oldest_pending_message(destination_key)
+        if oldest is None or oldest.next_attempt_at > _utc_now(now):
             return None
-        return _parse_utc(str(row["min_at"]))
+        return oldest
+
+    def next_pending_wake_at(self, destination_key: str) -> datetime | None:
+        oldest = self.peek_oldest_pending_message(destination_key)
+        return oldest.next_attempt_at if oldest is not None else None
 
     def list_outbox(
         self, destination_key: str, *, status: str | None = None, limit: int = 100

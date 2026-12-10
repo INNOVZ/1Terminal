@@ -75,12 +75,21 @@ class TelegramTokenRedactionFilter(logging.Filter):
 
 
 def install_telegram_token_redaction() -> None:
-    """Attach Telegram token redaction filter idempotently to httpx, httpcore, and notifier loggers."""
+    """Attach Telegram token redaction filter idempotently to httpx, httpcore.*, and notifier loggers."""
     global _REDACTION_FILTER_INSTALLED
     if _REDACTION_FILTER_INSTALLED:
         return
     redactor = TelegramTokenRedactionFilter()
-    for logger_name in ("httpx", "httpcore", __name__):
+    for logger_name in (
+        "httpx",
+        "httpcore",
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpcore.http2",
+        "httpcore.proxy",
+        "httpcore.socks",
+        __name__,
+    ):
         target = logging.getLogger(logger_name)
         if not any(isinstance(f, TelegramTokenRedactionFilter) for f in target.filters):
             target.addFilter(redactor)
@@ -945,14 +954,19 @@ class TelegramAlertService:
         while True:
             try:
                 self._wake_event.clear()
-                await self._evaluate_dirty_feeds()
+                deferred_manual_scan = await self._evaluate_dirty_feeds()
                 await self.drain_due_outbox()
                 await self._maybe_prune()
 
-                if self._dirty_radar or self._dirty_watchlist or self._dirty_pbu:
+                if (
+                    not deferred_manual_scan
+                    and (self._dirty_radar or self._dirty_watchlist or self._dirty_pbu)
+                ) or self._dirty_pbu:
                     continue
 
                 wait_seconds = await self._compute_next_wait_seconds()
+                if deferred_manual_scan:
+                    wait_seconds = 0.5 if wait_seconds is None else min(wait_seconds, 0.5)
                 if wait_seconds is None:
                     await self._wake_event.wait()
                 elif wait_seconds > 0:
@@ -986,13 +1000,14 @@ class TelegramAlertService:
         self._last_pruned_at = now
         await asyncio.to_thread(self._store.prune_history, now=now, retention_days=14)
 
-    async def _evaluate_dirty_feeds(self) -> None:
+    async def _evaluate_dirty_feeds(self) -> bool:
         need_radar = self._dirty_radar
         need_watchlist = self._dirty_watchlist
         need_pbu = self._dirty_pbu
         self._dirty_radar = False
         self._dirty_watchlist = False
         self._dirty_pbu = False
+        deferred_manual_scan = False
 
         now = self._now()
         dest = self.destination_key
@@ -1000,7 +1015,12 @@ class TelegramAlertService:
 
         if (need_radar or need_watchlist) and self._radar_watchlist_provider is not None:
             rw_state = await self._radar_watchlist_provider()
-            if rw_state is not None and rw_state.radar_status == "current" and not rw_state.is_manual_scanning:
+            if rw_state is not None and rw_state.is_manual_scanning:
+                # Defer without dropping dirty flags while a manual/startup scan task is still finishing.
+                self._dirty_radar = self._dirty_radar or need_radar
+                self._dirty_watchlist = self._dirty_watchlist or need_watchlist
+                deferred_manual_scan = True
+            elif rw_state is not None and rw_state.radar_status == "current":
                 radar_baseline = canonicalize_radar_baseline(rw_state.opportunities)
                 live_radar_syms = set(radar_baseline.keys())
 
@@ -1057,6 +1077,7 @@ class TelegramAlertService:
             pbu_payload = await self._pbu_provider()
             if isinstance(pbu_payload, Mapping):
                 await self._evaluate_pbu_payload(pbu_payload, dest=dest, app_base=app_base, now=now)
+        return deferred_manual_scan
 
     async def _evaluate_pbu_payload(
         self,
@@ -1154,7 +1175,7 @@ class TelegramAlertService:
         )
 
     async def drain_due_outbox(self, *, max_messages: int = 50) -> int:
-        """Drain due pending outbox messages for the current destination."""
+        """Drain due pending outbox messages in strict per-destination FIFO order without blocking."""
         if not self.is_configured:
             return 0
         dest = self.destination_key
@@ -1167,7 +1188,7 @@ class TelegramAlertService:
             if msg is None:
                 break
 
-            result = await self._send_one_message(msg.html_text, wait_for_rate_limit=True)
+            result = await self._send_one_message(msg.html_text)
             if result.ok:
                 await asyncio.to_thread(
                     self._store.mark_sent, msg.id, result.message_id, now=self._now()
@@ -1176,19 +1197,18 @@ class TelegramAlertService:
                 continue
 
             if result.error_code == "rate_limited":
-                retry_delay = max(
-                    self.min_spacing_seconds,
-                    float(result.retry_after_seconds or self.min_spacing_seconds),
-                )
-                next_at = self._now() + timedelta(seconds=retry_delay)
-                await asyncio.to_thread(
-                    self._store.mark_retry,
-                    msg.id,
-                    "rate_limited",
-                    next_at,
-                    max_attempts=MAX_TRANSIENT_ATTEMPTS,
-                    count_attempt=False,
-                )
+                # Only update next_attempt_at when Telegram returned 429 (retry_after persisted in rate_limit).
+                # Stop draining immediately so _worker_loop can sleep interruptibly and persist new dirty feeds.
+                if result.retry_after_seconds is not None and result.retry_after_seconds > 0:
+                    next_at = self._now() + timedelta(seconds=float(result.retry_after_seconds))
+                    await asyncio.to_thread(
+                        self._store.mark_retry,
+                        msg.id,
+                        "rate_limited",
+                        next_at,
+                        max_attempts=MAX_TRANSIENT_ATTEMPTS,
+                        count_attempt=False,
+                    )
                 break
 
             if result.retryable:
@@ -1234,7 +1254,7 @@ class TelegramAlertService:
                 ]
             )
         )
-        result = await self._send_one_message(text, wait_for_rate_limit=False)
+        result = await self._send_one_message(text)
         if result.ok:
             self._last_test_sent_at = self._now()
             return TelegramTestResult(
@@ -1253,8 +1273,6 @@ class TelegramAlertService:
     async def _send_one_message(
         self,
         html_text: str,
-        *,
-        wait_for_rate_limit: bool,
     ) -> TelegramSendResult:
         token = self._settings.telegram_bot_token.get_secret_value().strip()
         chat_id = self._settings.telegram_chat_id.strip()
@@ -1267,15 +1285,12 @@ class TelegramAlertService:
             now = self._now()
             if next_eligible is not None and next_eligible > now:
                 remaining = (next_eligible - now).total_seconds()
-                if not wait_for_rate_limit:
-                    return TelegramSendResult(
-                        ok=False,
-                        error_code="rate_limited",
-                        retryable=True,
-                        retry_after_seconds=remaining,
-                    )
-                await self._sleep(remaining)
-                now = self._now()
+                return TelegramSendResult(
+                    ok=False,
+                    error_code="rate_limited",
+                    retryable=True,
+                    retry_after_seconds=remaining,
+                )
 
             # Reserve spacing window immediately before sending so consecutive sends respect pacing.
             spacing_until = now + timedelta(seconds=self.min_spacing_seconds)
