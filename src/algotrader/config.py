@@ -114,7 +114,7 @@ class Settings(BaseSettings):
     telegram_status_digest_enabled: bool = False
     telegram_status_digest_interval_hours: int = Field(default=4, ge=1, le=24)
     telegram_status_digest_silent: bool = True
-    telegram_app_base_url: str = "https://alfa-terminal.vercel.app"
+    telegram_app_base_url: str = "https://alfaterminal.online"
 
     # The following parameters are retained for offline research simulations only.
     account_risk_per_trade: Decimal = Field(default=Decimal("0.0025"), gt=0, le=Decimal("0.01"))
@@ -327,7 +327,7 @@ class Settings(BaseSettings):
     def validate_telegram_app_base_url(cls, value: object) -> str:
         raw = "" if value is None else str(value).strip()
         if not raw:
-            return "https://alfa-terminal.vercel.app"
+            return "https://alfaterminal.online"
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower()
         if parsed.username or parsed.password or parsed.query or parsed.fragment:

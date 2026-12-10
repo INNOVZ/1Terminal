@@ -48,7 +48,7 @@ def _make_settings(
         telegram_message_thread_id=thread_id,
         telegram_include_pbu_active=include_pbu_active,
         telegram_include_pbu_staged=include_pbu_staged,
-        telegram_app_base_url="https://alfa-terminal.vercel.app",
+        telegram_app_base_url="https://alfaterminal.online",
     )
 
 
@@ -61,10 +61,10 @@ def _mock_client(
 def test_telegram_settings_validation() -> None:
     s = Settings(
         telegram_message_thread_id="",  # type: ignore[arg-type]
-        telegram_app_base_url="https://alfa-terminal.vercel.app/",
+        telegram_app_base_url="https://alfaterminal.online/",
     )
     assert s.telegram_message_thread_id is None
-    assert s.telegram_app_base_url == "https://alfa-terminal.vercel.app"
+    assert s.telegram_app_base_url == "https://alfaterminal.online"
 
     local = Settings(telegram_app_base_url="http://localhost:3000/")
     assert local.telegram_app_base_url == "http://localhost:3000"
@@ -73,7 +73,7 @@ def test_telegram_settings_validation() -> None:
         Settings(telegram_app_base_url="http://evil.example.com")
 
     with pytest.raises(ValueError, match="credentials"):
-        Settings(telegram_app_base_url="https://user:pass@alfa-terminal.vercel.app")
+        Settings(telegram_app_base_url="https://user:pass@alfaterminal.online")
 
 
 @pytest.mark.asyncio
@@ -160,7 +160,7 @@ async def test_outbox_atomicity_preserves_added_then_removed_across_restart(
     assert delivered == 2
     assert len(sent_bodies) == 2
     assert "+ 5/5 Live Radar · ETHUSDT LONG" in sent_bodies[0]["text"]
-    assert "https://alfa-terminal.vercel.app/?symbol=ETHUSDT" in sent_bodies[0]["text"]
+    assert "https://alfaterminal.online/?symbol=ETHUSDT" in sent_bodies[0]["text"]
     assert "- 5/5 Live Radar · ETHUSDT LONG removed" in sent_bodies[1]["text"]
 
     sent_rows = store2.list_outbox(svc2.destination_key, status="sent")
