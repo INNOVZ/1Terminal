@@ -208,20 +208,21 @@ def test_pbu_service_snapshot_uses_read_snapshot_state(
 ) -> None:
     db = tmp_path / "pbu_service_snapshot.sqlite3"
     store = PostBlowoffUnwindWatchStore(db)
+    recent_t = datetime.now(UTC) - timedelta(hours=1)
     old_active = _episode(
         episode_id="ep-1",
         symbol="OLDUSDT",
         state=PbuWatchState.WATCHING,
-        enrolled_at=T1,
-        updated_at=T1,
+        enrolled_at=recent_t,
+        updated_at=recent_t,
     )
     assert store.save_cycle(
-        _cycle("C1", T1, staging_symbol="STAGEOLDUSDT"),
+        _cycle("C1", recent_t, staging_symbol="STAGEOLDUSDT"),
         [old_active],
         staged_candidates=[
             {"symbol": "STAGEOLDUSDT", "stage": "exhaustion_staging", "reason": "c1"}
         ],
-        evaluated_at=T1,
+        evaluated_at=recent_t,
     )
 
     settings = Settings(state_db_path=db, post_blowoff_unwind_watch_enabled=True)
