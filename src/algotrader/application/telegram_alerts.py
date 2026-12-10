@@ -898,6 +898,14 @@ class TelegramAlertService:
             await self._client.aclose()
             self._client = None
 
+    def notify_radar(self) -> None:
+        """Non-blocking <0.1ms signal after a current Radar publication (without Watchlist)."""
+        if not self.is_configured:
+            return
+        self._dirty_radar = True
+        if self._wake_event is not None:
+            self._wake_event.set()
+
     def notify_radar_and_watchlist(self) -> None:
         """Non-blocking <0.1ms signal after a current Radar scan or 15m Scout promotion."""
         if not self.is_configured:

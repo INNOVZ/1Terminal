@@ -194,6 +194,30 @@ def _research_command(args: argparse.Namespace) -> int:
         return 1
 
 
+async def _telegram_test() -> int:
+    from algotrader.application.telegram_alerts import TelegramAlertService
+    from algotrader.infrastructure.telegram_alerts import TelegramAlertStore
+
+    settings = load_settings()
+    service = TelegramAlertService(settings, TelegramAlertStore(settings.state_db_path))
+    try:
+        result = await service.send_test_message()
+        print(
+            json.dumps(
+                {
+                    "ok": result.ok,
+                    "configured": result.configured,
+                    "message_id": result.message_id,
+                    "error_code": result.error_code,
+                },
+                indent=2,
+            )
+        )
+        return 0 if result.ok else 1
+    finally:
+        await service.stop()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Atlas public-data crypto screener")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -258,6 +282,10 @@ def main() -> int:
         if name == "observe-scan":
             command.add_argument("--horizon-hours", type=int, required=True, choices=[24, 48])
             command.add_argument("--max-symbols", type=int, default=100)
+    commands.add_parser(
+        "telegram-test",
+        help="Send a single test alert via configured ATLAS_TELEGRAM_* settings",
+    )
     args = parser.parse_args()
     if args.command.startswith("research-"):
         return _research_command(args)
@@ -308,6 +336,8 @@ def main() -> int:
         if not 0 <= args.min_score <= 100 or not 1 <= args.max_symbols <= 500:
             parser.error("min-score must be 0..100 and max-symbols must be 1..500")
         return asyncio.run(_screen(args.mode, args.min_score, args.max_symbols))
+    if args.command == "telegram-test":
+        return asyncio.run(_telegram_test())
     if args.command in {"portal", "serve"}:
         uvicorn.run("algotrader.api.portal_app:app", host=args.host, port=args.port)
         return 0

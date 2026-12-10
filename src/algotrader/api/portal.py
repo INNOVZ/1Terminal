@@ -33,6 +33,10 @@ from algotrader.application.symbol_insights import (
     UnknownInsightSymbol,
     analyze_symbol,
 )
+from algotrader.application.telegram_alerts import (
+    RadarAndWatchlistState,
+    TelegramAlertService,
+)
 from algotrader.application.top_gainer_short_watch import TopGainerShortWatchService
 from algotrader.application.watchlist_service import WatchlistService
 from algotrader.config import Settings, load_settings
@@ -61,6 +65,7 @@ from algotrader.infrastructure.persistence import atomic_write_json
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.runtime import Runtime, build_runtime
 from algotrader.infrastructure.scan_archive import LocalScanArchive
+from algotrader.infrastructure.telegram_alerts import TelegramAlertStore
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
 
 portal_router = APIRouter(prefix="/api")
@@ -86,6 +91,8 @@ _pbu_watch_init_lock = threading.Lock()
 _pbu_watch_service: PostBlowoffUnwindWatchService | None = None
 _kinetic_scout_task: asyncio.Task[None] | None = None
 _kinetic_scout_service: KineticScoutService | None = None
+_telegram_alert_init_lock = threading.Lock()
+_telegram_alert_service: TelegramAlertService | None = None
 
 
 def _live_radar_symbols_from_cache() -> list[str]:
@@ -203,6 +210,100 @@ def _get_pbu_watch_service(runtime: Runtime | None = None) -> PostBlowoffUnwindW
         return _pbu_watch_service
 
 
+async def _read_radar_and_watchlist_for_telegram() -> RadarAndWatchlistState | None:
+    active_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
+    pub_status, projected = _project_public_screener_state(active_settings)
+    is_manual_scanning = _screener_task is not None and not _screener_task.done()
+    raw_opps = projected.get("opportunities") if isinstance(projected, dict) else None
+    opps: list[dict[str, Any]] = (
+        [o for o in raw_opps if isinstance(o, dict)]
+        if pub_status == "current" and isinstance(raw_opps, list)
+        else []
+    )
+    public_live_syms = [
+        str(o.get("symbol", "")).upper().strip()
+        for o in opps
+        if o.get("symbol")
+    ]
+    wl_payload: dict[str, Any] | None = None
+    if pub_status == "current" and not is_manual_scanning:
+        rec_enabled = getattr(active_settings, "early_recovery_enabled", False) is True
+        auto_watch = _get_auto_watchlist_service(_shared_runtime)
+        wl_payload = await asyncio.to_thread(
+            auto_watch.build_response,
+            days=14,
+            live_radar_symbols=public_live_syms,
+            early_recovery_enabled=rec_enabled,
+        )
+    return RadarAndWatchlistState(
+        radar_status=pub_status,
+        is_manual_scanning=is_manual_scanning,
+        opportunities=opps,
+        watchlist_payload=wl_payload,
+    )
+
+
+async def _read_pbu_for_telegram() -> dict[str, Any] | None:
+    service = await asyncio.to_thread(_get_pbu_watch_service, _shared_runtime)
+    return await asyncio.to_thread(service.snapshot)
+
+
+def _get_telegram_alert_service(settings: Settings | None = None) -> TelegramAlertService:
+    global _telegram_alert_service
+    active_settings = (
+        settings
+        if settings is not None
+        else (_shared_runtime.settings if _shared_runtime is not None else load_settings())
+    )
+    with _telegram_alert_init_lock:
+        if _telegram_alert_service is None:
+            raw_db_path = getattr(active_settings, "state_db_path", None)
+            db_path = (
+                raw_db_path
+                if isinstance(raw_db_path, (str, Path))
+                else load_settings().state_db_path
+            )
+            _telegram_alert_service = TelegramAlertService(
+                active_settings,
+                TelegramAlertStore(db_path),
+                radar_watchlist_provider=_read_radar_and_watchlist_for_telegram,
+                pbu_provider=_read_pbu_for_telegram,
+            )
+        return _telegram_alert_service
+
+
+def start_telegram_alerts(settings: Settings | None = None) -> None:
+    """Start background Telegram alert dispatcher when configured (no-op otherwise)."""
+    active_settings = (
+        settings
+        if settings is not None
+        else (_shared_runtime.settings if _shared_runtime is not None else load_settings())
+    )
+    if not active_settings.telegram_alerts_enabled:
+        return
+    service = _get_telegram_alert_service(active_settings)
+    service.start()
+
+
+def _signal_telegram_radar(include_watchlist: bool) -> None:
+    if _telegram_alert_service is None:
+        return
+    if include_watchlist:
+        _telegram_alert_service.notify_radar_and_watchlist()
+    else:
+        _telegram_alert_service.notify_radar()
+
+
+def _signal_telegram_watchlist() -> None:
+    if _telegram_alert_service is not None:
+        _telegram_alert_service.notify_watchlist()
+
+
+def _signal_telegram_pbu() -> None:
+    if _telegram_alert_service is not None:
+        _telegram_alert_service.notify_pbu()
+
+
 async def _run_pbu_watch_cycle() -> dict[str, Any]:
     async with _pbu_watch_lock:
         runtime = await get_portal_runtime()
@@ -214,10 +315,12 @@ async def _run_pbu_watch_cycle() -> dict[str, Any]:
                 "live_radar_unaffected": True,
             }
         service = await asyncio.to_thread(_get_pbu_watch_service, runtime)
-        return await service.run_cycle(
+        cycle_result = await service.run_cycle(
             runtime.futures_market,
             derivatives_port=runtime.futures_market,
         )
+        _signal_telegram_pbu()
+        return cycle_result
 
 
 async def get_portal_runtime(settings: Settings | None = None) -> Runtime:
@@ -1154,6 +1257,7 @@ async def _do_crypto_screen_locked(
 
         # Automatically enroll verified 5/5 episodes into the 48h Auto-Watchlist & update outcomes
         # ALFA v3.7 (P0-4 + P1-2 + P2-1): Reuse Stage-0 quotes + Stage-1 1H/4H candles and log errors explicitly.
+        auto_watch_synced = False
         try:
             auto_watch = _get_auto_watchlist_service(runtime)
             await asyncio.to_thread(
@@ -1192,8 +1296,11 @@ async def _do_crypto_screen_locked(
                     ),
                     timeout=10.0,
                 )
+            auto_watch_synced = True
         except Exception:
             logging.getLogger(__name__).exception("Auto-watchlist post-scan sync/refresh failed")
+
+        _signal_telegram_radar(include_watchlist=auto_watch_synced)
 
         # Automatically prune old/excess raw scan archives:
         # Keep up to 49 hourly scans (inclusive 48h window: 0h..48h) / 8 GiB cap,
@@ -1567,6 +1674,7 @@ async def _merge_scout_promotions(
     with contextlib.suppress(Exception):
         await asyncio.to_thread(atomic_write_json, Path("data/screener_latest.json"), updated)
 
+    _signal_telegram_radar(include_watchlist=True)
     return accepted, dict(blocked)
 
 
@@ -1655,6 +1763,7 @@ def start_screener_cron(interval_hours: int = 1) -> None:
 async def stop_portal() -> None:
     """Cancel scans before closing their shared public-data clients."""
     global _cron_task, _screener_task, _kinetic_scout_task, _kinetic_scout_service
+    global _telegram_alert_service
     global _shared_runtime, _cached_instruments, _short_watch_service, _pbu_watch_service
     global _auto_watchlist_service, _auto_watchlist_backfilled
     global _cache_timestamp, _last_cron_run, _next_cron_run
@@ -1673,6 +1782,9 @@ async def stop_portal() -> None:
     _pbu_watch_service = None
     _auto_watchlist_service = None
     _auto_watchlist_backfilled = False
+    if _telegram_alert_service is not None:
+        await _telegram_alert_service.stop()
+        _telegram_alert_service = None
     async with _runtime_lock:
         if _shared_runtime is not None:
             await _shared_runtime.close()
@@ -2081,11 +2193,29 @@ async def get_auto_watchlist(
                 ),
                 timeout=12.0,
             )
+            _signal_telegram_watchlist()
         return _build_payload()
     except HTTPException:
         raise
     except Exception as exc:
         return _build_payload(refresh_warning=f"{type(exc).__name__}: {exc}")
+
+
+@portal_router.post("/alerts/telegram/test")
+async def trigger_telegram_test_alert(
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Backend-only operator smoke test for Telegram Bot delivery (fixed error codes only)."""
+    _require_operator_auth(authorization)
+    active_settings = _shared_runtime.settings if _shared_runtime is not None else load_settings()
+    service = _get_telegram_alert_service(active_settings)
+    result = await service.send_test_message()
+    return {
+        "ok": result.ok,
+        "configured": result.configured,
+        "message_id": result.message_id,
+        "error_code": result.error_code,
+    }
 
 
 @portal_router.get("/watchlist")
