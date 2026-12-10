@@ -35,6 +35,7 @@ def _make_settings(
     token: str = SECRET_TOKEN,
     chat_id: str = "123456789",
     thread_id: int | None = None,
+    include_pbu_active: bool = False,
     include_pbu_staged: bool = False,
     operator_token: str = "op-secret-token-with-at-least-32-chars!!",
 ) -> Settings:
@@ -45,6 +46,7 @@ def _make_settings(
         telegram_bot_token=SecretStr(token),
         telegram_chat_id=chat_id,
         telegram_message_thread_id=thread_id,
+        telegram_include_pbu_active=include_pbu_active,
         telegram_include_pbu_staged=include_pbu_staged,
         telegram_app_base_url="https://alfa-terminal.vercel.app",
     )
@@ -384,7 +386,7 @@ async def test_pbu_shadow_research_label_stage_keying_and_disabled_reset(tmp_pat
         return pbu_payload
 
     svc = TelegramAlertService(
-        _make_settings(db, include_pbu_staged=True),
+        _make_settings(db, include_pbu_active=True, include_pbu_staged=True),
         TelegramAlertStore(db),
         pbu_provider=_pbu_provider,
         http_client=_mock_client(_ok_transport),
@@ -958,8 +960,16 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert "BTCUSDT" in digest_text
     assert "48h Auto-Watchlist (1)" in digest_text
     assert "CTUSDT" in digest_text and "+3.40%" in digest_text
-    assert "PBU Shorts [Shadow Research] (1)" in digest_text
-    assert "MEMEUSDT" in digest_text and "+0.65R" in digest_text
+    # By default (telegram_include_pbu_active=False), PBU Shadow Research is omitted from digest and alerts
+    assert "PBU Shorts" not in digest_text
+    assert "Shadow Shorts" not in digest_text
+    assert "MEMEUSDT" not in digest_text
+
+    # PBU mutations with default settings emit ZERO alerts and do not call PBU provider
+    pbu_payload["active"] = []
+    svc.notify_pbu()
+    assert await svc.process_once() == 0
+    assert len(sent_payloads) == 1
 
     # 08:16 UTC (same 4H bucket, e.g. 15m Scout or restart): ZERO duplicate digest!
     now = datetime(2026, 12, 10, 8, 16, tzinfo=UTC)

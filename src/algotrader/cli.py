@@ -194,8 +194,83 @@ def _research_command(args: argparse.Namespace) -> int:
         return 1
 
 
-async def _telegram_test(*, digest: bool = False) -> int:
+async def _load_digest_preview_inputs(
+    settings: object,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+    import httpx
+
     from algotrader.api import portal
+
+    include_pbu = bool(getattr(settings, "telegram_include_pbu_active", False))
+    try:
+        async with httpx.AsyncClient(base_url="http://127.0.0.1:8000", timeout=10.0) as client:
+            radar_resp = await client.get("/api/screener/live")
+            wl_resp = await client.get("/api/watchlist/auto")
+            if radar_resp.status_code == 200 and wl_resp.status_code == 200:
+                radar_data = radar_resp.json()
+                wl_data = wl_resp.json()
+                opps = (
+                    [o for o in radar_data.get("opportunities", []) if isinstance(o, dict)]
+                    if isinstance(radar_data, dict) and radar_data.get("data_status") == "current"
+                    else []
+                )
+                wl_rows = (
+                    [w for w in wl_data.get("watchlist", []) if isinstance(w, dict)]
+                    if isinstance(wl_data, dict) and isinstance(wl_data.get("watchlist"), list)
+                    else []
+                )
+                pbu_rows: list[dict[str, object]] = []
+                if include_pbu:
+                    pbu_resp = await client.get("/api/watchlist/pbu")
+                    if pbu_resp.status_code == 200:
+                        pbu_data = pbu_resp.json()
+                        if isinstance(pbu_data, dict) and pbu_data.get("enabled") is True:
+                            pbu_rows = [
+                                r for r in pbu_data.get("active", []) if isinstance(r, dict)
+                            ]
+                return opps, wl_rows, pbu_rows
+    except Exception:
+        pass
+
+    # Offline fallback when the portal HTTP server is not running locally.
+    def _read_disk_radar_opps() -> list[dict[str, object]]:
+        cache_path = Path("data/screener_latest.json")
+        if not cache_path.exists():
+            return []
+        with contextlib.suppress(Exception):
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("data_status") == "current":
+                return [o for o in raw.get("opportunities", []) if isinstance(o, dict)]
+        return []
+
+    opps = await asyncio.to_thread(_read_disk_radar_opps)
+    live_syms = [
+        str(o.get("symbol", "")).upper().strip()
+        for o in opps
+        if o.get("symbol")
+    ]
+    rec_enabled = getattr(settings, "early_recovery_enabled", False) is True
+    auto_watch = await asyncio.to_thread(portal._get_auto_watchlist_service, None)
+    wl_payload = await asyncio.to_thread(
+        auto_watch.build_response,
+        days=14,
+        live_radar_symbols=live_syms,
+        early_recovery_enabled=rec_enabled,
+    )
+    wl_rows = (
+        [w for w in wl_payload.get("watchlist", []) if isinstance(w, dict)]
+        if isinstance(wl_payload, dict) and isinstance(wl_payload.get("watchlist"), list)
+        else []
+    )
+    pbu_rows = []
+    if include_pbu:
+        pbu_snap = await portal._read_pbu_for_telegram()
+        if isinstance(pbu_snap, dict) and pbu_snap.get("enabled") is True:
+            pbu_rows = [r for r in pbu_snap.get("active", []) if isinstance(r, dict)]
+    return opps, wl_rows, pbu_rows
+
+
+async def _telegram_test(*, digest: bool = False) -> int:
     from algotrader.application.telegram_alerts import TelegramAlertService
     from algotrader.infrastructure.telegram_alerts import TelegramAlertStore
 
@@ -203,20 +278,7 @@ async def _telegram_test(*, digest: bool = False) -> int:
     service = TelegramAlertService(settings, TelegramAlertStore(settings.state_db_path))
     try:
         if digest:
-            portal.warm_screener_cache()
-            rw_state = await portal._read_radar_and_watchlist_for_telegram()
-            pbu_snap = await portal._read_pbu_for_telegram()
-            opps = rw_state.opportunities if rw_state is not None else ()
-            wl_rows = (
-                rw_state.watchlist_payload.get("watchlist", [])
-                if rw_state is not None and isinstance(rw_state.watchlist_payload, dict)
-                else []
-            )
-            pbu_rows = (
-                pbu_snap.get("active", [])
-                if isinstance(pbu_snap, dict) and pbu_snap.get("enabled") is True
-                else []
-            )
+            opps, wl_rows, pbu_rows = await _load_digest_preview_inputs(settings)
             result = await service.send_status_digest_preview(
                 radar_opportunities=opps,
                 watchlist_rows=wl_rows,
@@ -311,7 +373,7 @@ def main() -> int:
     tg_cmd.add_argument(
         "--digest",
         action="store_true",
-        help="Send a formatted live Radar/Watchlist/PBU status digest preview instead of a plain test message",
+        help="Send a formatted live Radar/Watchlist status digest preview instead of a plain test message",
     )
     args = parser.parse_args()
     if args.command.startswith("research-"):

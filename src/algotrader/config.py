@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = ""
     telegram_message_thread_id: int | None = Field(default=None, ge=1)
+    telegram_include_pbu_active: bool = False
     telegram_include_pbu_staged: bool = False
     telegram_status_digest_enabled: bool = False
     telegram_status_digest_interval_hours: int = Field(default=4, ge=1, le=24)

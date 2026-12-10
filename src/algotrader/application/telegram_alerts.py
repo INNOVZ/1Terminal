@@ -799,13 +799,14 @@ def build_status_digest_message(
     *,
     radar_opportunities: Sequence[Mapping[str, Any]],
     watchlist_rows: Sequence[Mapping[str, Any]],
-    pbu_active_rows: Sequence[Mapping[str, Any]],
+    pbu_active_rows: Sequence[Mapping[str, Any]] = (),
     interval_hours: int,
     app_base_url: str,
     now: datetime,
     silent: bool = True,
+    include_pbu: bool = False,
 ) -> PendingTelegramMessage:
-    """Format a compact periodic status digest of live Radar, Auto-Watchlist, and active PBU shorts."""
+    """Format a compact periodic status digest of live Radar and Auto-Watchlist (and optional PBU)."""
     base = app_base_url.rstrip("/")
     utc_now = now.astimezone(UTC)
     bucket_id = status_digest_bucket_id(utc_now, interval_hours)
@@ -877,7 +878,7 @@ def build_status_digest_message(
     if not wl_rows_norm:
         lines.append("None currently active.")
     else:
-        shown_wl = wl_rows_norm[:12]
+        shown_wl = wl_rows_norm[:20]
         for item in shown_wl:
             parts = [f"• <b>{html.escape(str(item['symbol']))}</b> {html.escape(str(item['direction']))}"]
             if item.get("ret_str"):
@@ -890,31 +891,30 @@ def build_status_digest_message(
         if len(wl_rows_norm) > len(shown_wl):
             lines.append(f"+{len(wl_rows_norm) - len(shown_wl)} more on Watchlist")
 
-    lines.extend(["", f"<b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
-    if not pbu_rows_norm:
-        lines.append("None currently watching.")
-    else:
-        shown_pbu = pbu_rows_norm[:8]
-        for item in shown_pbu:
-            parts = [f"• <b>{html.escape(str(item['symbol']))}</b>"]
-            if item.get("r_str"):
-                parts.append(html.escape(str(item["r_str"])))
-            if item.get("entry"):
-                parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
-            lines.append(" · ".join(parts))
-        if len(pbu_rows_norm) > len(shown_pbu):
-            lines.append(f"+{len(pbu_rows_norm) - len(shown_pbu)} more active PBU")
+    footer_links = [
+        f'<a href="{html.escape(base + "/", quote=True)}">Radar</a>',
+        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Auto-Watchlist</a>',
+    ]
+    if include_pbu:
+        lines.extend(["", f"<b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
+        if not pbu_rows_norm:
+            lines.append("None currently watching.")
+        else:
+            shown_pbu = pbu_rows_norm[:8]
+            for item in shown_pbu:
+                parts = [f"• <b>{html.escape(str(item['symbol']))}</b>"]
+                if item.get("r_str"):
+                    parts.append(html.escape(str(item["r_str"])))
+                if item.get("entry"):
+                    parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
+                lines.append(" · ".join(parts))
+            if len(pbu_rows_norm) > len(shown_pbu):
+                lines.append(f"+{len(pbu_rows_norm) - len(shown_pbu)} more active PBU")
+        footer_links.append(
+            f'<a href="{html.escape(base + "/watchlist?tab=shadow", quote=True)}">Shadow Shorts</a>'
+        )
 
-    lines.extend(
-        [
-            "",
-            (
-                f'<a href="{html.escape(base + "/", quote=True)}">Radar</a> · '
-                f'<a href="{html.escape(base + "/watchlist", quote=True)}">Auto-Watchlist</a> · '
-                f'<a href="{html.escape(base + "/watchlist?tab=shadow", quote=True)}">Shadow Shorts</a>'
-            ),
-        ]
-    )
+    lines.extend(["", " · ".join(footer_links)])
 
     return PendingTelegramMessage(
         feed="status_digest",
@@ -1073,6 +1073,8 @@ class TelegramAlertService:
         """Non-blocking <0.1ms signal after a PBU cycle commits (no snapshot read in caller)."""
         if not self.is_configured:
             return
+        if not (self._settings.telegram_include_pbu_active or self._settings.telegram_include_pbu_staged):
+            return
         self._dirty_pbu = True
         if self._wake_event is not None:
             self._wake_event.set()
@@ -1220,7 +1222,8 @@ class TelegramAlertService:
                 ):
                     interval = self._settings.telegram_status_digest_interval_hours
                     bucket_id = status_digest_bucket_id(now, interval)
-                    if self._pbu_provider is not None and not pbu_loaded:
+                    include_pbu_digest = self._settings.telegram_include_pbu_active
+                    if include_pbu_digest and self._pbu_provider is not None and not pbu_loaded:
                         pbu_payload_cache = await self._pbu_provider()
                         pbu_loaded = True
                     raw_digest_wl = (
@@ -1236,7 +1239,8 @@ class TelegramAlertService:
                     )
                     raw_digest_pbu = (
                         pbu_payload_cache.get("active")
-                        if isinstance(pbu_payload_cache, Mapping)
+                        if include_pbu_digest
+                        and isinstance(pbu_payload_cache, Mapping)
                         and pbu_payload_cache.get("enabled") is True
                         else None
                     )
@@ -1257,11 +1261,16 @@ class TelegramAlertService:
                             app_base_url=app_base,
                             now=now,
                             silent=self._settings.telegram_status_digest_silent,
+                            include_pbu=include_pbu_digest,
                         ),
                         now=now,
                     )
 
-        if need_pbu and self._pbu_provider is not None:
+        if (
+            need_pbu
+            and self._pbu_provider is not None
+            and (self._settings.telegram_include_pbu_active or self._settings.telegram_include_pbu_staged)
+        ):
             pbu_payload = pbu_payload_cache if pbu_loaded else await self._pbu_provider()
             if isinstance(pbu_payload, Mapping):
                 await self._evaluate_pbu_payload(pbu_payload, dest=dest, app_base=app_base, now=now)
@@ -1298,20 +1307,21 @@ class TelegramAlertService:
                     if ep_id:
                         resolved_by_id[ep_id] = ep
 
-        await asyncio.to_thread(
-            self._store.commit_feed_snapshot,
-            dest,
-            "pbu_active",
-            active_baseline,
-            lambda prev, curr: build_pbu_active_messages(
-                prev,
-                curr,
-                resolved_by_id=resolved_by_id,
-                app_base_url=app_base,
+        if self._settings.telegram_include_pbu_active:
+            await asyncio.to_thread(
+                self._store.commit_feed_snapshot,
+                dest,
+                "pbu_active",
+                active_baseline,
+                lambda prev, curr: build_pbu_active_messages(
+                    prev,
+                    curr,
+                    resolved_by_id=resolved_by_id,
+                    app_base_url=app_base,
+                    now=now,
+                ),
                 now=now,
-            ),
-            now=now,
-        )
+            )
 
         if not self._settings.telegram_include_pbu_staged:
             return
@@ -1465,7 +1475,7 @@ class TelegramAlertService:
         *,
         radar_opportunities: Sequence[Mapping[str, Any]],
         watchlist_rows: Sequence[Mapping[str, Any]],
-        pbu_active_rows: Sequence[Mapping[str, Any]],
+        pbu_active_rows: Sequence[Mapping[str, Any]] = (),
     ) -> TelegramTestResult:
         """Send one live status digest preview via the shared rate limiter and sender."""
         if not self.is_configured:
@@ -1478,6 +1488,7 @@ class TelegramAlertService:
             app_base_url=self._settings.telegram_app_base_url,
             now=self._now(),
             silent=self._settings.telegram_status_digest_silent,
+            include_pbu=self._settings.telegram_include_pbu_active,
         )
         result = await self._send_one_message(msg.html_text, disable_notification=msg.silent)
         if result.ok:
