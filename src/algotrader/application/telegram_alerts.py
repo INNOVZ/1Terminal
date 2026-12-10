@@ -315,15 +315,39 @@ def _parse_iso(raw: Any) -> datetime | None:
         return None
 
 
+def _direction_badge(direction: str | None) -> str:
+    return "🔴" if str(direction or "").strip().lower() == "short" else "🟢"
+
+
+def _fmt_setup_label(raw: Any, default: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    if re.fullmatch(r"[A-Z0-9_]+", text):
+        return text.replace("_", " ").title()
+    return text
+
+
+def _outcome_icon(status: str) -> str:
+    upper = status.upper()
+    if "TARGET" in upper or "WIN" in upper or "PROFIT" in upper:
+        return "✅"
+    if "STOP" in upper or "LOSS" in upper:
+        return "🛑"
+    if "EXPIR" in upper:
+        return "⌛"
+    return "⚪"
+
+
 def _bracket_line(entry: str | None, stop: str | None, target: str | None) -> str | None:
     parts: list[str] = []
     if entry:
-        parts.append(f"Entry <code>{html.escape(entry)}</code>")
+        parts.append(f"<b>Entry</b> <code>{html.escape(entry)}</code>")
     if stop:
-        parts.append(f"Stop <code>{html.escape(stop)}</code>")
+        parts.append(f"<b>Stop</b> <code>{html.escape(stop)}</code>")
     if target:
-        parts.append(f"T1 <code>{html.escape(target)}</code>")
-    return " · ".join(parts) if parts else None
+        parts.append(f"<b>T1</b> <code>{html.escape(target)}</code>")
+    return "  ·  ".join(parts) if parts else None
 
 
 def build_radar_messages(
@@ -343,18 +367,24 @@ def build_radar_messages(
         if len(added) <= BURST_INDIVIDUAL_LIMIT:
             for item in added:
                 sym = str(item["symbol"])
-                direction = html.escape(str(item.get("direction") or "LONG"))
-                setup = html.escape(str(item.get("setup_label") or "5/5 Verified Setup"))
+                dir_raw = str(item.get("direction") or "LONG").upper()
+                direction = html.escape(dir_raw)
+                badge = _direction_badge(dir_raw)
+                setup = html.escape(_fmt_setup_label(item.get("setup_label"), "5/5 Verified Setup"))
                 score = item.get("score")
-                lines = [
-                    f"<b>+ 5/5 Live Radar · {html.escape(sym)} {direction}</b>",
-                    f"{setup}" + (f" · Score <b>{html.escape(str(score))}</b>" if score else ""),
+                card_lines = [
+                    f"<b>Setup:</b> {setup}"
+                    + (f"  ·  <b>Score</b> <code>{html.escape(str(score))}</code>" if score else ""),
                 ]
                 bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
                 if bracket:
-                    lines.append(bracket)
+                    card_lines.append(bracket)
                 href = f"{base}/?symbol={quote(sym, safe='')}"
-                lines.append(f'<a href="{html.escape(href, quote=True)}">Open in Alfa Terminal</a>')
+                lines = [
+                    f"{badge} <b>+ 5/5 Live Radar · {html.escape(sym)} {direction}</b>",
+                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
+                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} in Alfa Terminal</a>',
+                ]
                 messages.append(
                     PendingTelegramMessage(
                         feed="radar",
@@ -369,9 +399,9 @@ def build_radar_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>+{len(added)} Added to 5/5 Live Radar</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
+                        f"🎯 <b>+{len(added)} Added to 5/5 Live Radar</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
                     ]
                 )
             )
@@ -388,14 +418,14 @@ def build_radar_messages(
         if len(removed) <= BURST_INDIVIDUAL_LIMIT:
             for item in removed:
                 sym = str(item["symbol"])
-                direction = html.escape(str(item.get("direction") or "LONG"))
+                direction = html.escape(str(item.get("direction") or "LONG").upper())
                 href = f"{base}/?symbol={quote(sym, safe='')}"
                 text = _truncate_html(
                     "\n".join(
                         [
-                            f"<b>- 5/5 Live Radar · {html.escape(sym)} {direction} removed</b>",
-                            "No longer passes all 5/5 live Radar gates.",
-                            f'<a href="{html.escape(href, quote=True)}">Inspect chart</a>',
+                            f"⚪ <b>- 5/5 Live Radar · {html.escape(sym)} {direction} removed</b>",
+                            "<blockquote>No longer passes all 5/5 live Radar gates.</blockquote>",
+                            f'🔗 <a href="{html.escape(href, quote=True)}">Inspect {html.escape(sym)} chart</a>',
                         ]
                     )
                 )
@@ -413,9 +443,9 @@ def build_radar_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>-{len(removed)} Removed from 5/5 Live Radar</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
+                        f"⚪ <b>-{len(removed)} Removed from 5/5 Live Radar</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
                     ]
                 )
             )
@@ -461,23 +491,29 @@ def build_watchlist_messages(
         if len(added) <= BURST_INDIVIDUAL_LIMIT:
             for item in added:
                 sym = str(item["symbol"])
-                direction = html.escape(str(item.get("direction") or "LONG"))
+                dir_raw = str(item.get("direction") or "LONG").upper()
+                direction = html.escape(dir_raw)
+                badge = _direction_badge(dir_raw)
                 ep_id = str(item.get("episode_id") or "")
-                setup = html.escape(str(item.get("setup_label") or "48h Auto-Watchlist"))
+                setup = html.escape(_fmt_setup_label(item.get("setup_label"), "48h Auto-Watchlist"))
                 score = item.get("score")
-                lines = [
-                    f"<b>+ 48h Auto-Watchlist · {html.escape(sym)} {direction}</b>",
-                    f"{setup}" + (f" · Score <b>{html.escape(str(score))}</b>" if score else ""),
+                card_lines = [
+                    f"<b>Setup:</b> {setup}"
+                    + (f"  ·  <b>Score</b> <code>{html.escape(str(score))}</code>" if score else ""),
                 ]
                 bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
                 if bracket:
-                    lines.append(bracket)
+                    card_lines.append(bracket)
                 href = (
                     f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
                     if ep_id
                     else f"{base}/watchlist"
                 )
-                lines.append(f'<a href="{html.escape(href, quote=True)}">Open episode</a>')
+                lines = [
+                    f"📋 {badge} <b>+ 48h Auto-Watchlist · {html.escape(sym)} {direction}</b>",
+                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
+                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} episode</a>',
+                ]
                 messages.append(
                     PendingTelegramMessage(
                         feed="watchlist",
@@ -492,9 +528,9 @@ def build_watchlist_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>+{len(added)} Added to 48h Auto-Watchlist</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
+                        f"📋 <b>+{len(added)} Added to 48h Auto-Watchlist</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
                     ]
                 )
             )
@@ -511,25 +547,27 @@ def build_watchlist_messages(
         if len(removed) <= BURST_INDIVIDUAL_LIMIT:
             for item in removed:
                 sym = str(item["symbol"])
-                direction = str(item.get("direction") or "LONG")
+                direction = str(item.get("direction") or "LONG").upper()
                 ep_id = str(item.get("episode_id") or "")
                 pair_key = f"{sym}:{direction.lower()}"
                 resolved = resolved_by_episode_id.get(ep_id) or resolved_by_pair.get(pair_key)
+                icon = "⚪"
                 outcome_note = "Removed from 48h Auto-Watchlist."
                 if resolved is not None:
                     status = str(resolved.get("status") or "").replace("_", " ").strip()
                     ret = _fmt_pct(resolved.get("resolved_return_pct"))
+                    icon = _outcome_icon(status)
                     if status and ret:
-                        outcome_note = f"Outcome: <b>{html.escape(status)}</b> ({html.escape(ret)})"
+                        outcome_note = f"<b>Outcome:</b> {html.escape(status)} (<b>{html.escape(ret)}</b>)"
                     elif status:
-                        outcome_note = f"Outcome: <b>{html.escape(status)}</b>"
+                        outcome_note = f"<b>Outcome:</b> {html.escape(status)}"
                 href = f"{base}/watchlist"
                 text = _truncate_html(
                     "\n".join(
                         [
-                            f"<b>- 48h Auto-Watchlist · {html.escape(sym)} {html.escape(direction)}</b>",
-                            outcome_note,
-                            f'<a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
+                            f"{icon} <b>- 48h Auto-Watchlist · {html.escape(sym)} {html.escape(direction)}</b>",
+                            f"<blockquote>{outcome_note}</blockquote>",
+                            f'🔗 <a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
                         ]
                     )
                 )
@@ -547,9 +585,9 @@ def build_watchlist_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>-{len(removed)} Removed from 48h Auto-Watchlist</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
+                        f"⚪ <b>-{len(removed)} Removed from 48h Auto-Watchlist</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
                     ]
                 )
             )
@@ -806,7 +844,7 @@ def build_status_digest_message(
     silent: bool = True,
     include_pbu: bool = False,
 ) -> PendingTelegramMessage:
-    """Format a compact periodic status digest of live Radar and Auto-Watchlist (and optional PBU)."""
+    """Format a structured periodic status digest of live Radar and Auto-Watchlist (and optional PBU)."""
     base = app_base_url.rstrip("/")
     utc_now = now.astimezone(UTC)
     bucket_id = status_digest_bucket_id(utc_now, interval_hours)
@@ -824,15 +862,23 @@ def build_status_digest_message(
         if pair in seen_wl:
             continue
         seen_wl.add(pair)
+        ret_val = row.get("current_return_pct")
+        try:
+            ret_num = float(ret_val) if ret_val is not None and ret_val != "" else None
+        except (TypeError, ValueError):
+            ret_num = None
         wl_rows_norm.append(
             {
                 "symbol": sym,
+                "episode_id": str(row.get("episode_id") or "").strip(),
                 "direction": direction.upper(),
                 "score": float(row["score"]) if _fmt_score(row.get("score")) is not None else 0.0,
                 "score_str": _fmt_score(row.get("score")),
-                "ret_str": _fmt_pct(row.get("current_return_pct")),
+                "ret_num": ret_num,
+                "ret_str": _fmt_pct(ret_val),
                 "t1": _fmt_price(row.get("target_1")),
-                "dist_t1": _fmt_pct(row.get("dist_to_t1_pct")),
+                "gates_passed": row.get("gates_passed"),
+                "gates_total": row.get("gates_total"),
             }
         )
     wl_rows_norm.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
@@ -846,6 +892,7 @@ def build_status_digest_message(
         item = pbu_map[ep_id]
         pbu_rows_norm.append(
             {
+                "episode_id": ep_id,
                 "symbol": item["symbol"],
                 "entry": item.get("entry"),
                 "r_str": _fmt_r(row.get("unrealized_r") if row.get("unrealized_r") is not None else row.get("current_r")),
@@ -854,67 +901,128 @@ def build_status_digest_message(
     pbu_rows_norm.sort(key=lambda r: str(r["symbol"]))
 
     lines: list[str] = [
-        f"<b>{interval_hours}H Status Digest · {html.escape(stamp)}</b>",
+        f"📊 <b>ALFA TERMINAL · {interval_hours}H Status Digest</b>",
+        f"<i>{html.escape(stamp)}</i>",
         "",
-        f"<b>5/5 Live Radar ({len(radar_map)})</b>",
+        f"🎯 <b>5/5 Live Radar ({len(radar_map)})</b>",
     ]
     if not radar_map:
-        lines.append("None currently qualified.")
+        lines.append("<i>None currently qualified.</i>")
     else:
-        shown_radar = list(radar_map.values())[:10]
+        radar_card: list[str] = []
+        shown_radar = list(radar_map.values())[:8]
         for item in shown_radar:
-            parts = [f"• <b>{html.escape(str(item['symbol']))}</b> {html.escape(str(item['direction']))}"]
+            sym = str(item["symbol"])
+            dir_raw = str(item.get("direction") or "LONG").upper()
+            badge = _direction_badge(dir_raw)
+            href = f"{base}/?symbol={quote(sym, safe='')}"
+            head = [f'{badge} <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b> <code>{html.escape(dir_raw)}</code>']
             if item.get("score"):
-                parts.append(f"Score {html.escape(str(item['score']))}")
-            if item.get("entry"):
-                parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
-            if item.get("t1"):
-                parts.append(f"T1 <code>{html.escape(str(item['t1']))}</code>")
-            lines.append(" · ".join(parts))
+                head.append(f"Score <b>{html.escape(str(item['score']))}</b>")
+            radar_card.append("  ·  ".join(head))
+            bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
+            if bracket:
+                radar_card.append(f"    {bracket}")
         if len(radar_map) > len(shown_radar):
-            lines.append(f"+{len(radar_map) - len(shown_radar)} more on Radar")
+            radar_card.append(f"<i>+{len(radar_map) - len(shown_radar)} more on Radar</i>")
+        lines.append(f"<blockquote>{chr(10).join(radar_card)}</blockquote>")
 
-    lines.extend(["", f"<b>48h Auto-Watchlist ({len(wl_rows_norm)})</b>"])
+    long_wl = [r for r in wl_rows_norm if r["direction"] != "SHORT"]
+    short_wl = [r for r in wl_rows_norm if r["direction"] == "SHORT"]
+    split_note = ""
+    if wl_rows_norm:
+        split_parts: list[str] = []
+        if long_wl:
+            split_parts.append(f"{len(long_wl)}L")
+        if short_wl:
+            split_parts.append(f"{len(short_wl)}S")
+        if split_parts:
+            split_note = f"  <i>({' · '.join(split_parts)})</i>"
+
+    lines.extend(["", f"📋 <b>48h Auto-Watchlist ({len(wl_rows_norm)})</b>{split_note}"])
     if not wl_rows_norm:
-        lines.append("None currently active.")
+        lines.append("<i>None currently active.</i>")
     else:
-        shown_wl = wl_rows_norm[:20]
-        for item in shown_wl:
-            parts = [f"• <b>{html.escape(str(item['symbol']))}</b> {html.escape(str(item['direction']))}"]
-            if item.get("ret_str"):
-                parts.append(html.escape(str(item["ret_str"])))
+        def _fmt_wl_row(item: Mapping[str, Any]) -> str:
+            sym = str(item["symbol"])
+            ep_id = str(item.get("episode_id") or "")
+            href = (
+                f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
+                if ep_id
+                else f"{base}/watchlist"
+            )
+            parts = [f'• <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
+            ret_str = item.get("ret_str")
+            if ret_str:
+                ret_num = item.get("ret_num")
+                if isinstance(ret_num, float) and ret_num > 0:
+                    parts.append(f"<b>{html.escape(str(ret_str))}</b>")
+                else:
+                    parts.append(html.escape(str(ret_str)))
             if item.get("t1"):
                 parts.append(f"T1 <code>{html.escape(str(item['t1']))}</code>")
             elif item.get("score_str"):
-                parts.append(f"Score {html.escape(str(item['score_str']))}")
-            lines.append(" · ".join(parts))
-        if len(wl_rows_norm) > len(shown_wl):
-            lines.append(f"+{len(wl_rows_norm) - len(shown_wl)} more on Watchlist")
+                parts.append(f"Score <code>{html.escape(str(item['score_str']))}</code>")
+            return "  ·  ".join(parts)
+
+        wl_card: list[str] = []
+        char_budget = MAX_TELEGRAM_TEXT_LEN - len("\n".join(lines)) - 420
+        shown_count = 0
+
+        def _append_group(title: str, rows: list[dict[str, Any]]) -> None:
+            nonlocal char_budget, shown_count
+            if not rows or char_budget < 80:
+                return
+            if wl_card:
+                wl_card.append("")
+                char_budget -= 1
+            wl_card.append(title)
+            char_budget -= len(title) + 1
+            for row in rows:
+                if shown_count >= 20:
+                    break
+                line = _fmt_wl_row(row)
+                if len(line) + 1 > char_budget:
+                    break
+                wl_card.append(line)
+                char_budget -= len(line) + 1
+                shown_count += 1
+
+        _append_group(f"🟢 <b>LONG ({len(long_wl)})</b>", long_wl)
+        _append_group(f"🔴 <b>SHORT ({len(short_wl)})</b>", short_wl)
+        if len(wl_rows_norm) > shown_count:
+            wl_card.append(f"<i>+{len(wl_rows_norm) - shown_count} more on Auto-Watchlist</i>")
+        lines.append(f"<blockquote>{chr(10).join(wl_card)}</blockquote>")
 
     footer_links = [
-        f'<a href="{html.escape(base + "/", quote=True)}">Radar</a>',
-        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Auto-Watchlist</a>',
+        f'<a href="{html.escape(base + "/", quote=True)}">Open Radar</a>',
+        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Open Auto-Watchlist</a>',
     ]
     if include_pbu:
-        lines.extend(["", f"<b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
+        lines.extend(["", f"🕵️ <b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
         if not pbu_rows_norm:
-            lines.append("None currently watching.")
+            lines.append("<i>None currently watching.</i>")
         else:
+            pbu_card: list[str] = []
             shown_pbu = pbu_rows_norm[:8]
             for item in shown_pbu:
-                parts = [f"• <b>{html.escape(str(item['symbol']))}</b>"]
+                sym = str(item["symbol"])
+                ep_id = str(item.get("episode_id") or "")
+                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}" if ep_id else f"{base}/watchlist?tab=shadow"
+                parts = [f'• <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
                 if item.get("r_str"):
                     parts.append(html.escape(str(item["r_str"])))
                 if item.get("entry"):
                     parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
-                lines.append(" · ".join(parts))
+                pbu_card.append("  ·  ".join(parts))
             if len(pbu_rows_norm) > len(shown_pbu):
-                lines.append(f"+{len(pbu_rows_norm) - len(shown_pbu)} more active PBU")
+                pbu_card.append(f"<i>+{len(pbu_rows_norm) - len(shown_pbu)} more active PBU</i>")
+            lines.append(f"<blockquote>{chr(10).join(pbu_card)}</blockquote>")
         footer_links.append(
             f'<a href="{html.escape(base + "/watchlist?tab=shadow", quote=True)}">Shadow Shorts</a>'
         )
 
-    lines.extend(["", " · ".join(footer_links)])
+    lines.extend(["", "🔗 " + "  ·  ".join(footer_links)])
 
     return PendingTelegramMessage(
         feed="status_digest",

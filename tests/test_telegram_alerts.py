@@ -955,11 +955,15 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert len(sent_payloads) == 1
     assert sent_payloads[0].get("disable_notification") is True
     digest_text = sent_payloads[0]["text"]
-    assert "4H Status Digest · 2026-12-10 08:01 UTC" in digest_text
+    assert "ALFA TERMINAL · 4H Status Digest" in digest_text
+    assert "2026-12-10 08:01 UTC" in digest_text
+    assert "<blockquote>" in digest_text and "</blockquote>" in digest_text
     assert "5/5 Live Radar (1)" in digest_text
-    assert "BTCUSDT" in digest_text
+    assert "https://alfaterminal.online/?symbol=BTCUSDT" in digest_text
     assert "48h Auto-Watchlist (1)" in digest_text
+    assert "https://alfaterminal.online/?watchlistEpisode=ep-1" in digest_text
     assert "CTUSDT" in digest_text and "+3.40%" in digest_text
+    assert "SHORT (1)" in digest_text
     # By default (telegram_include_pbu_active=False), PBU Shadow Research is omitted from digest and alerts
     assert "PBU Shorts" not in digest_text
     assert "Shadow Shorts" not in digest_text
@@ -1000,4 +1004,5 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert await svc_restarted.process_once() == 1
     assert len(sent_payloads) == 3
     assert sent_payloads[2].get("disable_notification") is True
-    assert "4H Status Digest · 2026-12-10 12:01 UTC" in sent_payloads[2]["text"]
+    assert "ALFA TERMINAL · 4H Status Digest" in sent_payloads[2]["text"]
+    assert "2026-12-10 12:01 UTC" in sent_payloads[2]["text"]
