@@ -4,6 +4,7 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -104,6 +105,12 @@ class Settings(BaseSettings):
     continuation_canary_seconds: float = Field(default=10.0, gt=0, le=30)
     continuation_canary_reports: int = Field(default=48, ge=1, le=168)
     research_archive_dir: Path = Path("data/research")
+    telegram_alerts_enabled: bool = False
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_chat_id: str = ""
+    telegram_message_thread_id: int | None = Field(default=None, ge=1)
+    telegram_include_pbu_staged: bool = False
+    telegram_app_base_url: str = "https://alfa-terminal.vercel.app"
 
     # The following parameters are retained for offline research simulations only.
     account_risk_per_trade: Decimal = Field(default=Decimal("0.0025"), gt=0, le=Decimal("0.01"))
@@ -293,6 +300,41 @@ class Settings(BaseSettings):
         if 24 % value != 0:
             raise ValueError("scheduler intervals must divide evenly into 24 hours")
         return value
+
+    @field_validator("telegram_message_thread_id", mode="before")
+    @classmethod
+    def parse_telegram_thread_id(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("telegram_chat_id", mode="before")
+    @classmethod
+    def parse_telegram_chat_id(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @field_validator("telegram_app_base_url", mode="before")
+    @classmethod
+    def validate_telegram_app_base_url(cls, value: object) -> str:
+        raw = "" if value is None else str(value).strip()
+        if not raw:
+            return "https://alfa-terminal.vercel.app"
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("telegram_app_base_url must not contain credentials, query, or fragment")
+        if parsed.scheme == "https" and host:
+            return raw.rstrip("/")
+        if parsed.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+            return raw.rstrip("/")
+        raise ValueError(
+            "telegram_app_base_url must use https:// (or http://localhost / http://127.0.0.1)"
+        )
 
     @model_validator(mode="after")
     def validate_research_parameters(self) -> Settings:
