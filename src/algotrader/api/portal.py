@@ -1603,6 +1603,7 @@ async def _merge_scout_promotions(
     existing_bases = {base_key(o) for o in existing}
     accepted: list[dict[str, Any]] = []
     blocked: Counter[str] = Counter()
+    active_policy_ver = screening_policy_version_for(settings)
     watchlist = _get_auto_watchlist_service(runtime)
     for candidate in promoted:
         base = base_key(candidate)
@@ -1612,6 +1613,7 @@ async def _merge_scout_promotions(
         if len(existing) + len(accepted) >= 16:
             blocked["radar_capacity"] += 1
             continue
+        candidate.setdefault("screening_policy_version", active_policy_ver)
         try:
             episode = await asyncio.to_thread(
                 watchlist.enroll_candidate, candidate, published_at=promoted_at, scan_id=scan_id,

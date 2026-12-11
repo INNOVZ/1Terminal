@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,110 @@ from algotrader.domain.models import Candle, Quote, Venue
 from tests.conftest import make_instrument
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_state", "reason", "expected_status"),
+    [
+        ("INVALIDATED", "radar_gates_degraded", AutoWatchStatus.WATCHLIST),
+        ("STOP_HIT", "stop_loss_breached", AutoWatchStatus.STOP_BREACHED),
+    ],
+)
+async def test_refresh_preserves_scan_transition_during_market_fetch(
+    tmp_path: Path, event_state: str, reason: str, expected_status: AutoWatchStatus,
+) -> None:
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    candidate = _sample_candidate()
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=T0)
+    instrument = make_instrument(symbol=candidate["symbol"], venue=Venue.BINANCE_USDM)
+    refresh_at = T0 + timedelta(hours=1)
+    scan_at = refresh_at + timedelta(seconds=2)
+    fetch_started = asyncio.Event()
+    allow_fetch = asyncio.Event()
+
+    async def paused_quotes(_instruments):
+        fetch_started.set()
+        await allow_fetch.wait()
+        return []
+
+    market = SimpleNamespace(quotes=paused_quotes, candles=AsyncMock(return_value=[]))
+    refresh = asyncio.create_task(service.refresh_and_evaluate(market, [instrument], now=refresh_at))
+    try:
+        await asyncio.wait_for(fetch_started.wait(), timeout=2)
+        event = {
+            "symbol": candidate["symbol"],
+            "state": event_state,
+            "retained": False,
+            "reason": reason,
+            "candidate": {
+                **candidate,
+                "checklist": _five_gate_checklist(failed_titles={"Smart Money Absorption"}),
+                "radar_metrics": {"taker_buy_sell_ratio": "0.88"},
+            },
+        }
+        service.sync_from_scan(published_opportunities=[], radar_events=[event], now=scan_at)
+        [committed] = service.list_episodes(now=scan_at)
+        assert committed.status is expected_status
+        assert committed.eviction_reason == reason
+    finally:
+        allow_fetch.set()
+        await refresh
+
+    assert service.list_episodes(now=scan_at) == [committed]
+
+
+@pytest.mark.asyncio
+async def test_post_t1_refresh_preserves_newer_continuation_during_market_fetch(tmp_path: Path) -> None:
+    db_path = tmp_path / "watchlist.sqlite3"
+    service = AutoWatchlistService(db_path)
+    other_service = AutoWatchlistService(db_path)
+    candidate = _sample_candidate()
+    instrument = make_instrument(symbol=candidate["symbol"], venue=Venue.BINANCE_USDM)
+    resolved_at = T0 + timedelta(hours=1)
+    older_time = resolved_at + timedelta(minutes=5)
+    newer_time = older_time + timedelta(minutes=1)
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=T0)
+    service.sync_from_scan(
+        published_opportunities=[],
+        radar_events=[{
+            "symbol": candidate["symbol"], "state": "COMPLETED_TARGET", "retained": False,
+            "reason": "target_reached", "candidate": candidate,
+        }],
+        now=resolved_at,
+    )
+    [resolved] = service.list_episodes(now=resolved_at)
+    assert resolved.status is AutoWatchStatus.TARGET_REACHED
+
+    fetch_started = asyncio.Event()
+    allow_fetch = asyncio.Event()
+
+    def quote(price: str, observed_at: datetime) -> Quote:
+        mid = Decimal(price)
+        return Quote(instrument.id, mid - Decimal("0.1"), mid + Decimal("0.1"), mid, Decimal("10000"), observed_at)
+
+    async def paused_quotes(_instruments):
+        fetch_started.set()
+        await allow_fetch.wait()
+        return [quote("115", older_time)]
+
+    older_market = SimpleNamespace(quotes=paused_quotes, candles=AsyncMock(return_value=[]))
+    newer_market = SimpleNamespace(
+        quotes=AsyncMock(return_value=[quote("130", newer_time)]),
+        candles=AsyncMock(return_value=[]),
+    )
+    refresh = asyncio.create_task(service.refresh_and_evaluate(older_market, [instrument], now=older_time))
+    try:
+        await asyncio.wait_for(fetch_started.wait(), timeout=2)
+        [committed] = await other_service.refresh_and_evaluate(newer_market, [instrument], now=newer_time)
+        assert committed.post_t1_continuation is not None
+        assert committed.post_t1_continuation["t2_reached"] is True
+        assert committed.post_t1_continuation["observed_through"] == newer_time.isoformat()
+    finally:
+        allow_fetch.set()
+        await refresh
+
+    assert service.list_episodes(now=newer_time) == [committed]
 
 
 def _make_candle(

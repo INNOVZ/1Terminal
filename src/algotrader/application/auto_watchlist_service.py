@@ -1400,22 +1400,36 @@ class AutoWatchlistService:
 
             await asyncio.gather(*(_fetch_candles(s) for s in active_symbols))
 
-            # 3. Evaluate & persist updated/resolved episodes atomically
+            # 3. Validate the rows used to plan the fetch before applying its results.
             with self._lock, self._get_connection() as conn:
-                for ep in live_eps:
+                conn.execute("BEGIN IMMEDIATE")
+                for snapshot in (*live_eps, *post_t1_eps):
+                    row = conn.execute(
+                        "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?",
+                        (snapshot.episode_id,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    ep = self._row_to_episode(row)
+                    # A different row may need different candle coverage, or already
+                    # hold newer continuation data. Let the next refresh evaluate it.
+                    if ep != snapshot or (ep.last_checked_at is not None and ep.last_checked_at > ref_now):
+                        continue
+
                     q_pair = live_quotes.get(ep.symbol)
-                    updated = evaluate_auto_watch_episode(
-                        ep,
-                        candles=candles_by_symbol.get(ep.symbol, ()),
-                        candles_4h=candles_4h_by_symbol.get(ep.symbol, ()),
-                        emerging_monitoring=self._emerging_monitoring,
-                        live_price=q_pair[0] if q_pair else None,
-                        live_observed_at=q_pair[1] if q_pair else None,
-                        now=ref_now,
-                    )
-                    self._upsert_episode_locked(conn, updated)
-                for ep in post_t1_eps:
-                    q_pair = live_quotes.get(ep.symbol)
+                    if ep.is_live_tracked:
+                        updated = evaluate_auto_watch_episode(
+                            ep,
+                            candles=candles_by_symbol.get(ep.symbol, ()),
+                            candles_4h=candles_4h_by_symbol.get(ep.symbol, ()),
+                            emerging_monitoring=self._emerging_monitoring,
+                            live_price=q_pair[0] if q_pair else None,
+                            live_observed_at=q_pair[1] if q_pair else None,
+                            now=ref_now,
+                        )
+                        self._upsert_episode_locked(conn, updated)
+                        continue
+
                     cont_px = q_pair[0] if q_pair is not None else None
                     cont_obs_at = q_pair[1] if q_pair is not None else None
                     cont_bars = (

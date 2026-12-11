@@ -530,6 +530,7 @@ class KineticScoutService:
                 d["gates_passed"] = 5
                 d["gates_total"] = 5
                 d["failed_gates"] = []
+                d.setdefault("screening_policy_version", policy_version)
                 # ALFA v3.7 (P1-4): Record publication metadata + pre-fetch 1H chart candles so
                 # scout promotions never show legacy-episode warnings or empty charts in the UI.
                 if not d.get("requalification_evidence"):

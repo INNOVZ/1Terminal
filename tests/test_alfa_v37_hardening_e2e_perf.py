@@ -1246,8 +1246,11 @@ async def test_p1_4_merge_scout_promotions_preserves_episode_and_dedups_base(
         )
     published, blocked = await portal._merge_scout_promotions(promoted, T0, "scout-test-1")
     assert [card["symbol"] for card in published] == ["ACTUSDT"]
+    assert published[0]["screening_policy_version"] == screening_policy_version_for(settings)
     assert blocked == {"radar_base_conflict": 2}
-    assert {ep.symbol for ep in ledger.list_episodes(days=1, now=T0)} == {"ACTUSDT"}
+    enrolled = ledger.list_episodes(days=1, now=T0)
+    assert {ep.symbol for ep in enrolled} == {"ACTUSDT"}
+    assert [ep.policy_version for ep in enrolled] == [screening_policy_version_for(settings)]
 
     existing = portal._screener_cache["opportunities"]
     existing.extend({"symbol": f"OLD{i}USDT", "base_asset": f"OLD{i}"} for i in range(14))
