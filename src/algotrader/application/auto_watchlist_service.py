@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, cast
 
 from algotrader.domain.auto_watchlist import (
     AUTO_WATCH_WINDOW_HOURS,
@@ -35,6 +35,7 @@ from algotrader.domain.auto_watchlist import (
     compute_performance_summary,
     directional_return_pct,
     evaluate_auto_watch_episode,
+    grade_invalidation_followthrough,
     update_post_t1_continuation,
 )
 from algotrader.domain.models import Candle, Instrument, Quote
@@ -243,6 +244,7 @@ class AutoWatchlistService:
         else:
             meas = None
 
+        followthrough = None
         if isinstance(meas, dict) and meas.get("version") == MEASUREMENT_SCHEMA_VERSION:
             has_obs = bool(meas.get("has_observations", False))
             cov_complete = bool(meas.get("coverage_complete", False))
@@ -252,6 +254,9 @@ class AutoWatchlistService:
             last_obs_px = _opt_dec(meas.get("last_observed_price"))
             meas_status = str(meas.get("measurement_status") or "pending")
             unk_streak = int(meas.get("unknown_telemetry_streak", 0))
+            raw_followthrough = meas.get("invalidation_followthrough")
+            if isinstance(raw_followthrough, dict):
+                followthrough = raw_followthrough
             raw_post_t1 = meas.get("post_t1_continuation")
             post_t1_cont = dict(raw_post_t1) if isinstance(raw_post_t1, dict) else None
         else:
@@ -346,6 +351,7 @@ class AutoWatchlistService:
             radar_activation=radar_activation,
             unknown_telemetry_streak=unk_streak,
             post_t1_continuation=post_t1_cont,
+            invalidation_followthrough=followthrough,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -843,7 +849,11 @@ class AutoWatchlistService:
             has_observations=has_obs,
             barrier_order_certified=ep.barrier_order_certified if is_barrier else False,
             endpoint_observed_at=ref_now if resolved_px is not None else ep.endpoint_observed_at,
-            measurement_status="measured" if (not is_barrier and ret is not None) else ("measured" if ep.barrier_order_certified else "eviction_recorded"),
+            measurement_status=(
+                "invalidation_mark" if next_status is AutoWatchStatus.HARD_INVALIDATED
+                else "measured" if (not is_barrier and ret is not None) or ep.barrier_order_certified
+                else "eviction_recorded"
+            ),
             resolved_at=ref_now,
             resolved_price=resolved_px,
             resolved_return_pct=ret,
@@ -1449,6 +1459,40 @@ class AutoWatchlistService:
 
             self._last_refresh_at = ref_now
             return self.list_episodes(now=ref_now)
+
+    def record_invalidation_followthrough(
+        self, episode_id: str, symbol: str, candles: Sequence[Candle], *, now: datetime | None = None,
+    ) -> bool:
+        """Grade an explicit episode from saved candles, outside all scan and request paths."""
+        def read_episode(conn: sqlite3.Connection) -> sqlite3.Row | None:
+            row = conn.execute(
+                "SELECT * FROM radar_auto_watchlist WHERE episode_id = ? AND symbol = ?",
+                (episode_id, symbol),
+            ).fetchone()
+            return cast(sqlite3.Row | None, row)
+
+        with self._lock, self._get_connection() as conn:
+            snapshot = read_episode(conn)
+        if snapshot is None:
+            return False
+        episode = self._row_to_episode(snapshot)
+        if episode.invalidation_followthrough is not None:
+            return False
+        result = grade_invalidation_followthrough(episode, candles, now=now or datetime.now(UTC))
+        if result is None:
+            return False
+        with self._lock, self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if read_episode(conn) != snapshot:
+                return False
+            metadata = replace(episode, invalidation_followthrough=result).measurement_dict()
+            if episode.measurement_status != "legacy_unverified":
+                metadata = {**json.loads(snapshot["measurement_json"]), **metadata}
+            conn.execute(
+                "UPDATE radar_auto_watchlist SET measurement_json = ? WHERE episode_id = ?",
+                (json.dumps(metadata, allow_nan=False), episode_id),
+            )
+        return True
 
     def build_response(
         self,

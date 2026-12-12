@@ -216,6 +216,7 @@ class AutoWatchEpisode:
     radar_activation: dict[str, Any] | None = None
     unknown_telemetry_streak: int = 0
     post_t1_continuation: dict[str, Any] | None = None
+    invalidation_followthrough: dict[str, Any] | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -237,6 +238,42 @@ class AutoWatchEpisode:
         return not self.is_live_tracked
 
     @property
+    def invalidation_category(self) -> str | None:
+        if self.status is not AutoWatchStatus.HARD_INVALIDATED:
+            return None
+        reason = self.resolution_reason or self.eviction_reason or ""
+        if reason in {
+            "replaced_by_new_thesis", "screening_policy_changed_requires_fresh_qualification",
+            "max_retention_age_exceeded",
+        } or "slate_reset" in reason:
+            return "administrative"
+        if reason in {
+            "", "radar_data_unavailable", "unknown_telemetry_at_eviction", "eviction_telemetry_missing",
+            "incomplete_gate_checklist", "invalid_discovery_timestamp", "missing_price_or_stop",
+        }:
+            return "missing_evidence"
+        if reason.startswith(("severe_", "oi_", "acute_", "volume_blowoff_vcr_")) or reason in {
+            "funding_crowded", "short_funding_squeeze_risk",
+        }:
+            return "risk_guard"
+        if reason.startswith(("structural_gate_failed:", "watchlist_")) or reason in {
+            "failed_breakout_rejection", "long_value_area_breakdown", "short_reclaimed_above_value",
+        }:
+            return "structural"
+        return "other"
+
+    @property
+    def tracks_invalidation_followthrough(self) -> bool:
+        reason = self.resolution_reason or self.eviction_reason or ""
+        return (
+            self.status is AutoWatchStatus.HARD_INVALIDATED
+            and self.resolved_at is not None
+            and self.published_at <= self.resolved_at < self.expires_at
+            and (reason == "structural_gate_failed:Anti-Chasing Validated"
+                 or (self.direction.lower() == "short" and reason.startswith("severe_short_squeeze_taker_")))
+        )
+
+    @property
     def is_measured_outcome(self) -> bool:
         """True only when a resolved episode has a certified, verified measurement."""
         if not self.is_resolved or self.measurement_status == "legacy_unverified":
@@ -247,7 +284,7 @@ class AutoWatchEpisode:
             return self.barrier_order_certified
         if self.status is AutoWatchStatus.EXPIRED_48H:
             return self.endpoint_observed_at is not None
-        return self.status is AutoWatchStatus.HARD_INVALIDATED
+        return False
 
     def measurement_dict(self) -> dict[str, Any]:
         return {
@@ -265,6 +302,10 @@ class AutoWatchEpisode:
             "measurement_status": self.measurement_status,
             "unknown_telemetry_streak": self.unknown_telemetry_streak,
             "post_t1_continuation": self.post_t1_continuation,
+            **(
+                {"invalidation_followthrough": self.invalidation_followthrough}
+                if self.invalidation_followthrough is not None else {}
+            ),
         }
 
     def as_dict(self, *, now: datetime | None = None) -> dict[str, Any]:
@@ -408,7 +449,11 @@ class AutoWatchEpisode:
             "endpoint_observed_at": (
                 self.endpoint_observed_at.isoformat() if self.endpoint_observed_at else None
             ),
-            "measurement_status": self.measurement_status,
+            "measurement_status": (
+                "invalidation_mark"
+                if self.status is AutoWatchStatus.HARD_INVALIDATED and not is_legacy
+                else self.measurement_status
+            ),
             "dist_to_t1_pct": float(dist_t1_pct) if dist_t1_pct is not None else None,
             "dist_to_stop_pct": float(dist_stop_pct) if dist_stop_pct is not None else None,
             "dist_to_trigger_pct": float(dist_trigger_pct) if dist_trigger_pct is not None else None,
@@ -419,6 +464,8 @@ class AutoWatchEpisode:
             "resolved_price": wire_resolved_price,
             "resolved_return_pct": wire_resolved_ret,
             "resolution_reason": self.resolution_reason,
+            **({"invalidation_category": self.invalidation_category} if self.status is AutoWatchStatus.HARD_INVALIDATED else {}),
+            **({"tracks_invalidation_followthrough": True} if self.tracks_invalidation_followthrough else {}),
             "source_scan_id": self.source_scan_id,
             "policy_version": self.policy_version,
             "radar_episode_id": self.radar_episode_id,
@@ -429,6 +476,10 @@ class AutoWatchEpisode:
                 observed_price=self.resolved_price if self.is_resolved else self.last_observed_price
             ),
             "post_t1_continuation": self.post_t1_continuation,
+            **(
+                {"invalidation_followthrough": self.invalidation_followthrough}
+                if self.invalidation_followthrough is not None else {}
+            ),
         }
 
     def _wire_radar_activation(
@@ -1382,7 +1433,7 @@ def evaluate_auto_watch_episode(
                 coverage_complete=certified,
                 coverage_gaps=gaps,
                 endpoint_observed_at=obs_at,
-                measurement_status="measured" if certified else "uncertified_gap",
+                measurement_status="invalidation_mark",
                 resolved_at=obs_at,
                 resolved_price=live_price,
                 resolved_return_pct=live_ret,
@@ -1454,7 +1505,7 @@ def evaluate_auto_watch_episode(
                 coverage_complete=bool(post_bars) and gaps == 0,
                 coverage_gaps=gaps,
                 endpoint_observed_at=last_bar_closed_at,
-                measurement_status="measured" if (bool(post_bars) and gaps == 0) else "uncertified_gap",
+                measurement_status="invalidation_mark",
                 resolved_at=last_bar_closed_at or ref_now,
                 resolved_price=last_obs_price,
                 resolved_return_pct=cur_ret,
@@ -1568,6 +1619,69 @@ def update_post_t1_continuation(
     return replace(episode, post_t1_continuation=payload)
 
 
+def grade_invalidation_followthrough(
+    episode: AutoWatchEpisode, candles: Sequence[Candle], *, now: datetime,
+) -> dict[str, Any] | None:
+    """Replay the original signal bracket on whole closed 15m candles."""
+    resolved_at = episode.resolved_at
+    if not episode.tracks_invalidation_followthrough or resolved_at is None or now < episode.expires_at:
+        return None
+    if episode.direction.lower() not in ("long", "short"):
+        return None
+    short = episode.direction.lower() == "short"
+    entry, stop, target = episode.signal_price, episode.stop_price, episode.target_1
+    if not all(p.is_finite() and p > 0 for p in (entry, stop, target)):
+        return None
+    if not (target < entry < stop if short else stop < entry < target):
+        return None
+
+    interval = timedelta(minutes=15)
+    end = episode.expires_at
+    first = episode.published_at
+    aligned = first.replace(minute=first.minute // 15 * 15, second=0, microsecond=0)
+    expected = aligned if aligned == first else aligned + interval
+    bars = sorted((b for b in candles if b.closed and expected <= b.opened_at < end), key=lambda b: b.opened_at)
+    last: Candle | None = None
+    for index, bar in enumerate(bars):
+        if index + 1 < len(bars) and bars[index + 1].opened_at == bar.opened_at:
+            return None
+        if expected + interval > end:
+            break
+        if bar.opened_at != expected or not expected + interval - timedelta(seconds=1) <= bar.closed_at <= expected + interval:
+            return None
+        if not all(p.is_finite() and p > 0 for p in (bar.open, bar.high, bar.low, bar.close)):
+            return None
+        if not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high:
+            return None
+        last = bar
+        expected += interval
+        stop_hit = bar.high >= stop if short else bar.low <= stop
+        target_hit = bar.low <= target if short else bar.high >= target
+        if stop_hit or target_hit:
+            relation = (
+                "before_invalidation" if expected <= resolved_at else
+                "after_invalidation" if bar.opened_at >= resolved_at else "same_candle"
+            )
+            return {
+                "outcome": "stop_first" if stop_hit else "target_first",
+                "observed_at": bar.closed_at.isoformat(),
+                "relation_to_invalidation": relation,
+                "same_candle_stop_and_target": stop_hit and target_hit,
+                "return_pct": float(directional_return_pct(
+                    direction=episode.direction, reference_price=entry, price=stop if stop_hit else target,
+                )),
+            }
+    if last is None or expected + interval <= end:
+        return None
+    return {
+        "outcome": "window_close",
+        "observed_at": last.closed_at.isoformat(),
+        "return_pct": float(directional_return_pct(
+            direction=episode.direction, reference_price=entry, price=last.close,
+        )),
+    }
+
+
 def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
     total = len(items)
     on_radar = [e for e in items if e.status is AutoWatchStatus.ON_RADAR]
@@ -1587,12 +1701,16 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
     stops = [e for e in measured_resolved if e.status is AutoWatchStatus.STOP_BREACHED]
     expired = [e for e in resolved if e.status is AutoWatchStatus.EXPIRED_48H]
     hard_inv = [e for e in resolved if e.status is AutoWatchStatus.HARD_INVALIDATED]
+    invalidation_counts: dict[str, int] = defaultdict(int)
+    for episode in hard_inv:
+        invalidation_counts[episode.invalidation_category or "other"] += 1
 
     resolved_returns = [
         float(e.resolved_return_pct)
         for e in measured_resolved
         if e.resolved_return_pct is not None
     ]
+    measured_positive = sum(1 for r in resolved_returns if r > 0)
     all_returns: list[float] = []
     for e in items:
         if e.measurement_status == "legacy_unverified":
@@ -1623,6 +1741,7 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
         "active": len(watchlist),
         "resolved": len(resolved),
         "measured_resolved": len(measured_resolved),
+        "measured_positive": measured_positive,
         "unknown_outcome_count": unknown_outcomes,
         "observed_extrema_count": len(observed_extrema),
         "complete_coverage_count": complete_cov,
@@ -1632,6 +1751,8 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
         "stop_breached": len(stops),
         "expired_48h": len(expired),
         "hard_invalidated": len(hard_inv),
+        "hard_invalidation_counts": dict(invalidation_counts),
+        "invalidation_followthrough_count": sum(e.invalidation_followthrough is not None for e in hard_inv),
         "target_hit_rate_pct": (
             round(len(t1_hits) / len(measured_resolved) * 100, 1) if measured_resolved else None
         ),
@@ -1642,7 +1763,7 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
             round(len(t1_hits) / decisive * 100, 1) if decisive else None
         ),
         "resolved_positive_rate_pct": (
-            round(sum(1 for r in resolved_returns if r > 0) / len(resolved_returns) * 100, 1)
+            round(measured_positive / len(resolved_returns) * 100, 1)
             if resolved_returns
             else None
         ),
@@ -1699,6 +1820,8 @@ def compute_performance_summary(episodes: Sequence[AutoWatchEpisode]) -> dict[st
             "Disjoint lifecycle: live 5/5 Radar setups stay in Radar (never duplicated in Watchlist). "
             "Soft-evicted setups with 4/4 structural gates intact enter the 48h Watchlist until "
             "TARGET_REACHED, STOP_BREACHED, EXPIRED_48H, or 5/5 Radar re-entry. "
-            "Measured statistics require certified contiguous post-publication coverage; barrier touches are market observations, not executed fills."
+            "Hard-invalidation marks are excluded from measured outcome rates. "
+            "Follow-through replays the original bracket using whole closed 15m bars and is reported separately. "
+            "Barrier touches are market observations, not executed fills."
         ),
     }

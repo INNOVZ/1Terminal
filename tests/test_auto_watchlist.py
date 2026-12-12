@@ -3,20 +3,29 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from algotrader.api import portal
+from algotrader.api.portal_app import create_app
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
+from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import (
     AutoWatchStatus,
     build_auto_watch_episode,
     classify_radar_eviction,
     evaluate_auto_watch_episode,
+    grade_invalidation_followthrough,
 )
 from algotrader.domain.models import Candle, Quote, Venue
 from tests.conftest import make_instrument
@@ -646,3 +655,140 @@ def test_sync_from_scan_supersedes_old_episode_without_duplicating_on_radar(tmp_
     assert resp["watchlist"] == []
     assert [e["episode_id"] for e in resp["resolved"]] == ["ep-folks-old"]
     assert resp["resolved"][0]["eviction_reason"] == "replaced_by_new_thesis"
+
+
+@pytest.mark.asyncio
+async def test_hard_invalidation_mark_and_followthrough_stay_out_of_measured_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    candidate = _sample_candidate()
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=T0)
+    invalidated_at = T0 + timedelta(minutes=15)
+    invalid = {
+        **candidate, "current_price": "101",
+        "checklist": _five_gate_checklist(failed_titles={"Anti-Chasing Validated"}),
+    }
+    service.sync_from_scan(
+        published_opportunities=[],
+        radar_events=[{
+            "symbol": candidate["symbol"], "direction": "long", "state": "INVALIDATED",
+            "retained": False, "reason": "radar_gates_degraded", "candidate": invalid,
+        }],
+        now=invalidated_at,
+    )
+    at = T0 + timedelta(hours=48)
+    first, second = [
+        Candle(
+            opened_at=T0 + timedelta(minutes=15 * idx),
+            closed_at=T0 + timedelta(minutes=15 * (idx + 1)),
+            open=Decimal("101"), high=Decimal(high), low=Decimal("99"), close=Decimal("101"),
+            volume=Decimal("1000"), closed=True,
+        )
+        for idx, high in enumerate(("102", "114"))
+    ]
+    [invalidated] = service.list_episodes(now=at)
+    eid, symbol = invalidated.episode_id, invalidated.symbol
+    assert not service.record_invalidation_followthrough(eid, symbol, [second], now=at)
+    assert not service.record_invalidation_followthrough(eid, "WRONGUSDT", [first, second], now=at)
+    assert service.list_episodes(now=at)[0].invalidation_followthrough is None
+    assert grade_invalidation_followthrough(invalidated, [first, second, second], now=at) is None
+    tie = grade_invalidation_followthrough(invalidated, [first, replace(second, low=Decimal("70"))], now=at)
+    assert tie is not None
+    assert tie["outcome"] == "stop_first"
+    assert tie["same_candle_stop_and_target"] is True
+
+    candle_file = tmp_path / "klines.json"
+    values = [
+        [int(b.opened_at.timestamp() * 1000), str(b.open), str(b.high), str(b.low), str(b.close),
+         str(b.volume), int(b.closed_at.timestamp() * 1000) - 1, "0", 0, "0", "0", "0"]
+        for b in (first, second)
+    ]
+    candle_file.write_text(json.dumps({"symbol": symbol, "interval": "15m", "klines": values}))
+    command = [sys.executable, "-m", "scripts.research_watchlist_followthrough", "--state-db",
+               str(tmp_path / "watchlist.sqlite3"), "--episode-id", eid, "--candles", str(candle_file)]
+    for expected in (True, False):
+        smoke = await asyncio.to_thread(
+            subprocess.run, command, capture_output=True, text=True, timeout=10, check=True,
+        )
+        assert json.loads(smoke.stdout)["recorded"] is expected
+
+    persisted = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    monkeypatch.setattr(persisted, "refresh_due", lambda: False)
+    monkeypatch.setattr(portal, "_get_auto_watchlist_service", lambda: persisted)
+    monkeypatch.setattr(portal, "get_portal_runtime", AsyncMock(side_effect=AssertionError("unexpected market refresh")))
+    settings = Settings(_env_file=None, screener_cron_enabled=False, operator_token="test-operator-token-" * 3)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(settings)), base_url="http://localhost",
+    ) as client:
+        response = await client.get("/api/watchlist/auto?days=90")
+        forced = await client.get("/api/watchlist/auto?refresh=true")
+    assert response.status_code == 200 and forced.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    payload = response.json()
+    [episode] = payload["resolved"]
+    assert episode["status"] == "HARD_INVALIDATED"
+    assert episode["resolved_return_pct"] == 1
+    assert episode["measurement_status"] == "invalidation_mark"
+    assert episode["invalidation_category"] == "structural"
+    assert episode["invalidation_followthrough"]["outcome"] == "target_first"
+    assert episode["invalidation_followthrough"]["relation_to_invalidation"] == "after_invalidation"
+    assert payload["summary"]["measured_resolved"] == 0
+    assert payload["summary"]["measured_positive"] == 0
+    assert payload["summary"]["hard_invalidation_counts"] == {"structural": 1}
+    assert payload["summary"]["invalidation_followthrough_count"] == 1
+    assert payload["on_radar"] == payload["watchlist"] == []
+
+
+@pytest.mark.parametrize(("reason", "category"), [
+    ("replaced_by_new_thesis", "administrative"),
+    ("eviction_telemetry_missing", "missing_evidence"),
+    ("structural_gate_failed:Trend Baseline", "structural"),
+    ("severe_short_squeeze_taker_1.50", "risk_guard"),
+    ("volume_blowoff_vcr_2.00", "risk_guard"),
+    ("other_reason", "other"),
+])
+def test_hard_invalidation_attribution_does_not_certify_the_mark(reason: str, category: str) -> None:
+    episode = build_auto_watch_episode(_sample_candidate(), published_at=T0)
+    assert episode is not None
+    invalidated = replace(
+        episode, status=AutoWatchStatus.HARD_INVALIDATED, resolution_reason=reason,
+        resolved_return_pct=Decimal("5"), measurement_status="measured",
+    )
+    assert invalidated.invalidation_category == category
+    assert not invalidated.is_measured_outcome
+    assert invalidated.as_dict(now=T0)["measurement_status"] == "invalidation_mark"
+
+
+def test_followthrough_defers_when_episode_changes_before_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "watchlist.sqlite3"
+    service = AutoWatchlistService(db_path)
+    episode = build_auto_watch_episode(_sample_candidate(), published_at=T0)
+    assert episode is not None
+    invalidated = replace(
+        episode, status=AutoWatchStatus.HARD_INVALIDATED,
+        resolution_reason="structural_gate_failed:Anti-Chasing Validated",
+        resolved_at=T0 + timedelta(minutes=15), measurement_status="invalidation_mark",
+    )
+    with service._lock, service._get_connection() as conn:
+        service._upsert_episode_locked(conn, invalidated)
+
+    def simulate_scan_update(*_args, **_kwargs):
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            connection.execute(
+                "UPDATE radar_auto_watchlist SET resolution_reason = ? WHERE episode_id = ?",
+                ("eviction_telemetry_missing", episode.episode_id),
+            )
+        return {"outcome": "target_first", "return_pct": 12}
+
+    monkeypatch.setattr(
+        "algotrader.application.auto_watchlist_service.grade_invalidation_followthrough", simulate_scan_update,
+    )
+    at = T0 + timedelta(hours=48)
+    assert not service.record_invalidation_followthrough(episode.episode_id, episode.symbol, [], now=at)
+    [updated] = service.list_episodes(now=at)
+    assert updated.invalidation_category == "missing_evidence"
+    assert updated.invalidation_followthrough is None

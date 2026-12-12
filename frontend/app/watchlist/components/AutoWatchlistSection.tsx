@@ -70,6 +70,14 @@ export interface AutoWatchEpisode {
   resolved_price: number | null;
   resolved_return_pct: number | null;
   resolution_reason: string | null;
+  invalidation_category?: string | null;
+  tracks_invalidation_followthrough?: boolean;
+  invalidation_followthrough?: {
+    outcome: "stop_first" | "target_first" | "window_close";
+    relation_to_invalidation?: "before_invalidation" | "after_invalidation" | "same_candle";
+    return_pct: number;
+    same_candle_stop_and_target?: boolean;
+  } | null;
 }
 
 interface CohortStats {
@@ -77,6 +85,7 @@ interface CohortStats {
   active: number;
   resolved: number;
   measured_resolved?: number;
+  measured_positive?: number;
   unknown_outcome_count?: number;
   observed_extrema_count?: number;
   complete_coverage_count?: number;
@@ -526,7 +535,12 @@ export default function AutoWatchlistSection({
               >
                 {fmtPct(summary.median_return_pct)}
               </strong>
-              {" · "}Pos: <strong style={{ color: C.yellow }}>{fmtRate(summary.all_positive_rate_pct)}</strong>
+              {" · "}Positive / measured{" "}
+              <strong style={{ color: C.yellow }}>
+                {summary.measured_positive !== undefined && summary.measured_resolved
+                  ? `${summary.measured_positive}/${summary.measured_resolved} (${fmtRate(summary.resolved_positive_rate_pct)})`
+                  : fmtRate(summary.resolved_positive_rate_pct)}
+              </strong>
               {summary.measured_resolved !== undefined && summary.resolved > 0 && (
                 <>
                   {" · "}
@@ -1003,6 +1017,14 @@ export default function AutoWatchlistSection({
                             {ep.status === "EXPIRED_48H" && <Timer size={12} />}
                             {ep.status.replace(/_/g, " ")}
                           </span>
+                          {ep.invalidation_category && (
+                            <div
+                              title={ep.resolution_reason?.replaceAll("_", " ")}
+                              style={{ color: C.muted, fontSize: "10px" }}
+                            >
+                              {ep.invalidation_category.replaceAll("_", " ")}
+                            </div>
+                          )}
                         </td>
                         <td style={{ padding: "8px", color: C.softWhite }}>{fmtUtc(ep.published_at)}</td>
                         <td style={{ padding: "8px", color: C.softWhite }}>
@@ -1014,7 +1036,9 @@ export default function AutoWatchlistSection({
                           <div style={{ color: C.muted, fontSize: "10px" }}>
                             {ep.measurement_status === "legacy_unverified"
                               ? "Legacy measurement unverified"
-                              : ep.resolved_price === null
+                              : ep.status === "HARD_INVALIDATED"
+                                ? ep.resolved_price === null ? "Invalidation mark unavailable" : "Price at invalidation"
+                                : ep.resolved_price === null
                                 ? ep.last_observed_price != null && ep.last_checked_at
                                   ? `48h endpoint unavailable (last obs $${formatCandidatePrice(ep.last_observed_price, ep.tick_size)} @ ${fmtUtc(ep.last_checked_at)})`
                                   : "48h endpoint unavailable (no post-signal data)"
@@ -1024,6 +1048,14 @@ export default function AutoWatchlistSection({
                                     ? "Measured 48h close; partial path coverage"
                                     : "Incomplete coverage; first barrier unverified"}
                           </div>
+                          {ep.tracks_invalidation_followthrough && (
+                            <div style={{ color: C.muted, fontSize: "10px" }}>
+                              {ep.invalidation_followthrough
+                                ? `Bracket replay · ${ep.invalidation_followthrough.outcome.replaceAll("_", " ")} ${ep.invalidation_followthrough.relation_to_invalidation?.replaceAll("_", " ") ?? ""} · ${fmtPct(ep.invalidation_followthrough.return_pct)}`
+                                : "No bracket replay recorded"}
+                              {ep.invalidation_followthrough?.same_candle_stop_and_target && " · Same-bar tie, stop assumed"}
+                            </div>
+                          )}
                         </td>
                         <td
                           style={{
