@@ -317,3 +317,72 @@ def test_shadow_service_endpoint_and_sqlite_contention_off_event_loop(tmp_path: 
     finally:
         blocker.execute("ROLLBACK")
         blocker.close()
+
+
+def test_shadow_service_preserves_full_stage0_board_on_scans_longer_than_60s(tmp_path: Path) -> None:
+    """Scans taking >60s must retain Stage-0 bulk quotes for the $5M/+10% board while rejecting future quotes."""
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    started_at = AT
+    completed_at = AT + timedelta(seconds=95)
+    stage0_at = started_at + timedelta(seconds=2)  # 93s before completed_at (>60s)
+    stage2_at = completed_at - timedelta(seconds=5)  # 5s before completed_at (<=60s)
+    future_at = completed_at + timedelta(seconds=2)  # strictly future -> MUST be rejected
+
+    base_rec = _record(started_at, "AAAUSDT")
+    btc_inst = Instrument(
+        InstrumentId(Venue.BINANCE_USDM, "BTCUSDT"), "BTC", "USDT",
+        AssetClass.CRYPTO, MarketKind.FUTURES, True, D("0.1"), D("0.001"), D("0.001"), D("5"),
+    )
+    cohort_list = [base_rec.cohort[0], btc_inst]
+    stage0_quotes: list[Quote] = [
+        Quote(
+            base_rec.cohort[0].id, D("105.45"), D("105.55"), D("105.50"), D("18000000"),
+            observed_at=stage2_at, price_change_pct_24h=D("5.50"),
+        ),
+    ]
+    # Add 104 Stage-0 $5M symbols (including 2 Top-10 gainers >= +10%) + 1 future-timestamped gainer
+    for idx in range(104):
+        sym = f"B{idx:03d}USDT"
+        inst = Instrument(
+            InstrumentId(Venue.BINANCE_USDM, sym), f"B{idx:03d}", "USDT",
+            AssetClass.CRYPTO, MarketKind.FUTURES, True, D("0.01"), D("1"), D("1"), D("5"),
+        )
+        cohort_list.append(inst)
+        chg = D("18.5") if idx == 0 else (D("12.4") if idx == 1 else D("1.5"))
+        stage0_quotes.append(
+            Quote(inst.id, D("10.00"), D("10.02"), D("10.01"), D("8000000"), observed_at=stage0_at, price_change_pct_24h=chg)
+        )
+    fut_inst = Instrument(
+        InstrumentId(Venue.BINANCE_USDM, "FUTUREUSDT"), "FUTURE", "USDT",
+        AssetClass.CRYPTO, MarketKind.FUTURES, True, D("0.01"), D("1"), D("1"), D("5"),
+    )
+    cohort_list.append(fut_inst)
+    stage0_quotes.append(
+        Quote(fut_inst.id, D("10.00"), D("10.02"), D("10.01"), D("9000000"), observed_at=future_at, price_change_pct_24h=D("50.0"))
+    )
+
+    deriv = replace(base_rec.inputs[4].result, observed_at=stage2_at)
+    long_scan = replace(
+        base_rec,
+        completed_at=completed_at,
+        inputs=(
+            RecordedCall("quotes", 0, {}, stage0_quotes),
+            base_rec.inputs[1],
+            base_rec.inputs[2],
+            base_rec.inputs[3],
+            replace(base_rec.inputs[4], result=deriv),
+        ),
+        cohort=tuple(cohort_list),
+    )
+    svc = RankedST2ShadowService(tmp_path / "state.sqlite3")
+    obs = svc.observe_record(long_scan, recorded_at=completed_at + timedelta(seconds=2))
+    assert obs is not None
+    # All 105 valid $5M symbols counted (FUTUREUSDT rejected!), both >= +10% gainers on board!
+    assert obs["board_5m_eligible_count"] == 105
+    assert obs["board_5m_top10"] == ["B000USDT", "B001USDT"]
+    assert obs["paired_alert"] is True
+    assert obs["quote_book_by_arm"]["rs6"]["ask"] == "105.55"
+
+    summ = svc.build_summary(days=14, now=completed_at + timedelta(minutes=1))
+    assert summ["observed_board_hours_5m"] == 1

@@ -42,7 +42,11 @@ CANONICAL_BOARD_MIN_VOLUME = Decimal("5000000")
 CANONICAL_BOARD_MIN_RETURN_PCT = Decimal("10")
 
 
-def _extract_archive_quotes(record: ScanRecord) -> dict[str, Quote]:
+def _extract_archive_quotes(
+    record: ScanRecord,
+    *,
+    max_age_seconds: int = 60,
+) -> dict[str, Quote]:
     """Extract the latest valid, non-future USD-M quote per symbol from an archived `ScanRecord`."""
     decision = record.completed_at.astimezone(UTC)
     allowed = {
@@ -63,7 +67,11 @@ def _extract_archive_quotes(record: ScanRecord) -> dict[str, Quote]:
             if (
                 not q.is_valid_book
                 or q.observed_at.tzinfo is None
-                or not q.is_fresh_at(decision, max_age_seconds=60, max_future_seconds=0)
+                or not q.is_fresh_at(
+                    decision,
+                    max_age_seconds=max_age_seconds,
+                    max_future_seconds=0,
+                )
             ):
                 continue
             prev = quotes.get(sym)
@@ -232,13 +240,24 @@ class RankedST2ShadowService:
             divergent = int(bool(paired and rs6_sym != rot_sym))
 
             # Enrich receipt strictly from already-archived quotes (0 extra network calls).
-            archive_quotes = _extract_archive_quotes(record)
-            board_5m_top10, board_5m_eligible = _canonical_5m_board(archive_quotes)
+            # Alert quote books enforce the exact 60s observer freshness rule; the hourly $5M/+10%
+            # market board allows Stage-0 bulk quotes captured within this scan's [started_at-60s, completed_at]
+            # window (still strictly max_future_seconds=0) so scans taking >60s keep full-universe board coverage.
+            archive_quotes_60s = _extract_archive_quotes(record, max_age_seconds=60)
+            scan_span_s = max(
+                0,
+                int((record.completed_at.astimezone(UTC) - record.started_at.astimezone(UTC)).total_seconds()),
+            )
+            board_quotes = _extract_archive_quotes(
+                record,
+                max_age_seconds=min(540, scan_span_s + 60),
+            )
+            board_5m_top10, board_5m_eligible = _canonical_5m_board(board_quotes)
             quote_book_by_arm: dict[str, Any] = {}
             if rs6_sym:
-                quote_book_by_arm["rs6"] = _quote_book_snapshot(archive_quotes.get(rs6_sym))
+                quote_book_by_arm["rs6"] = _quote_book_snapshot(archive_quotes_60s.get(rs6_sym))
             if rot_sym:
-                quote_book_by_arm["rotation"] = _quote_book_snapshot(archive_quotes.get(rot_sym))
+                quote_book_by_arm["rotation"] = _quote_book_snapshot(archive_quotes_60s.get(rot_sym))
 
             # Store compact durable receipt (omit bulky per-symbol decision map to keep SQLite small).
             payload: dict[str, Any] = {
