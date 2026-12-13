@@ -28,13 +28,24 @@ from algotrader.application.scan_recording import MacroContextSource
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
 from algotrader.domain.coil_graduation import (
+    COIL_FAMILIES,
+    EXTENDED_COIL_FAMILIES,
+    RECOVERY_GRADUATION_FAMILIES,
     confirmed_coil_cross,
     confirmed_coil_cross_and_hold,
     graduate_staged_episode_futures,
 )
 from algotrader.domain.crypto_screener_models import ScreenerMode
 from algotrader.domain.discovery_selection import scout_features, scout_selection
-from algotrader.domain.models import Candle, Direction, Instrument, Quote, Venue
+from algotrader.domain.models import (
+    Candle,
+    DerivativesSnapshot,
+    Direction,
+    Instrument,
+    InstrumentId,
+    Quote,
+    Venue,
+)
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
 from algotrader.domain.screener_policy import (
@@ -47,6 +58,7 @@ SCOUT_MAX_SYMBOLS = 48
 MAX_IGNITION_ENRICHMENTS = 6
 SCOUT_LOCK_RETRY_SECONDS = 10
 SCOUT_MAX_LOCK_RETRIES = 2
+SCOUT_EARLY_WAKE_TOLERANCE_SECONDS = 0.1
 
 
 class _SubsetScoutMarket:
@@ -75,6 +87,19 @@ class _SubsetScoutMarket:
 
     async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
         return await self._inner.candles(instrument, interval, limit)
+
+
+class _ScoutDerivatives:
+    """Retain the same Stage-2 snapshots for the frozen-bracket check."""
+
+    def __init__(self, source: DerivativesDataPort) -> None:
+        self._source = source
+        self.snapshots: dict[InstrumentId, DerivativesSnapshot] = {}
+
+    async def derivatives_snapshot(self, instrument: Instrument) -> DerivativesSnapshot:
+        snapshot = await self._source.derivatives_snapshot(instrument)
+        self.snapshots[instrument.id] = snapshot
+        return snapshot
 
 
 class KineticScoutService:
@@ -109,6 +134,7 @@ class KineticScoutService:
         self._spot_instruments: dict[str, Instrument] = {}
         self._spot_registry_at: datetime | None = None
         self._clock = clock
+        self._last_started_slot: datetime | None = None
 
     def _live_now(self) -> datetime:
         return self._clock().astimezone(UTC) if self._clock is not None else datetime.now(UTC)
@@ -119,11 +145,18 @@ class KineticScoutService:
         hour = scheduled_at.replace(minute=0, second=0, microsecond=0)
         next_close = hour + timedelta(minutes=15 * (scheduled_at.minute // 15 + 1))
         cutoff = min(next_close, hour + timedelta(minutes=58))
+        lead = (scheduled_at - self._live_now()).total_seconds()
+        if 0 < lead <= SCOUT_EARLY_WAKE_TOLERANCE_SECONDS:
+            await asyncio.sleep(max(0.001, lead))
         for attempt in range(SCOUT_MAX_LOCK_RETRIES + 1):
             now = self._live_now()
-            if not scheduled_at <= now < cutoff:
+            outside_window = not scheduled_at <= now < cutoff
+            already_started = self._last_started_slot is not None and scheduled_at <= self._last_started_slot
+            if outside_window or already_started:
                 return {
-                    "status": "skipped_scheduled_candle_window",
+                    "status": (
+                        "skipped_scheduled_candle_window" if outside_window else "skipped_duplicate_scheduled_slot"
+                    ),
                     "at": now.isoformat(),
                     "scheduled_at": scheduled_at.isoformat(),
                     "lock_retries": attempt,
@@ -131,6 +164,9 @@ class KineticScoutService:
                     "futures_data_calls": 0,
                     "promoted_count": 0,
                 }
+            if not self._scan_lock.locked():
+                # No await between claiming this slot and entering the scan lock.
+                self._last_started_slot = scheduled_at
             result = await self.run_quarter_hour_tick(now=now)
             if (
                 result["status"] != "skipped_scan_lock_busy"
@@ -196,42 +232,46 @@ class KineticScoutService:
             btc_15m = [c for c in btc_raw if c.closed and c.closed_at <= ref_now][-96:]
             est_weight += 1
 
-            # 1. Prioritize eligible WATCHLIST coils (`graduation_count == 0`: fresh pre-ignition coils
-            #    plus demoted coils actively challenging/crossing their breakout `trigger_price`), then scout movers
+            # 1. Reserve priority for eligible, unique long episodes before filling with movers.
             blocked = self._auto_watchlist.blocked_from_radar_symbols(now=ref_now, cooldown_hours=12.0)
             episodes = self._auto_watchlist.list_episodes(days=3, now=ref_now)
-            coil_symbols: list[str] = []
+            families = COIL_FAMILIES
+            if self._settings.coil_trigger_15m_futures_hold_enabled:
+                families = (
+                    RECOVERY_GRADUATION_FAMILIES
+                    if self._settings.coil_trigger_15m_recovery_graduation_enabled
+                    else EXTENDED_COIL_FAMILIES
+                )
+            family_names = {family.value for family in families}
             coil_triggers: dict[str, Decimal] = {}
             coil_episodes: dict[str, AutoWatchEpisode] = {}
             for ep in episodes:
                 if (
                     ep.status is not AutoWatchStatus.WATCHLIST
+                    or ep.direction != "long"
+                    or not ep.published_at <= ref_now < ep.expires_at
                     or ep.graduation_count >= 1
+                    or ep.setup_label not in family_names
                     or ep.symbol not in inst_by_sym
+                    or ep.symbol == btc_inst.id.symbol
+                    or ep.symbol in coil_episodes
+                    or ep.trigger_price is None
+                    or not ep.trigger_price.is_finite()
+                    or ep.trigger_price <= 0
                 ):
                     continue
                 q_sym = quotes_by_sym.get(ep.symbol)
-                near_or_above_trigger = (
-                    ep.trigger_price is not None
-                    and ep.trigger_price > Decimal("0")
-                    and q_sym is not None
-                    and q_sym.last >= ep.trigger_price * Decimal("0.990")
-                )
-                if not ep.was_promoted_to_watchlist:
-                    if (ep.symbol, ep.direction) not in blocked:
-                        coil_symbols.append(ep.symbol)
-                elif near_or_above_trigger:
-                    coil_symbols.append(ep.symbol)
-                if ep.symbol in coil_symbols and ep.trigger_price is not None:
-                    coil_triggers.setdefault(ep.symbol, ep.trigger_price)
-                    coil_episodes.setdefault(ep.symbol, ep)
-            coil_symbols.sort(key=lambda symbol: (self._seen_at.get(symbol, datetime.min.replace(tzinfo=UTC)), symbol))
-            chosen_insts: list[Instrument] = []
-            seen_ids: set[str] = {"BTCUSDT"}
-            for sym in coil_symbols[:SCOUT_MAX_SYMBOLS]:
-                if sym not in seen_ids:
-                    seen_ids.add(sym)
-                    chosen_insts.append(inst_by_sym[sym])
+                if ep.was_promoted_to_watchlist:
+                    if q_sym is None or q_sym.last < ep.trigger_price * Decimal("0.990"):
+                        continue
+                elif (ep.symbol, ep.direction) in blocked:
+                    continue
+                coil_triggers[ep.symbol] = ep.trigger_price
+                coil_episodes[ep.symbol] = ep
+            unseen = datetime.min.replace(tzinfo=UTC)
+            coil_symbols = sorted(coil_episodes, key=lambda symbol: (self._seen_at.get(symbol, unseen), symbol))
+            chosen_insts = [inst_by_sym[sym] for sym in coil_symbols[:SCOUT_MAX_SYMBOLS]]
+            seen_ids = {btc_inst.id.symbol, *(inst.id.symbol for inst in chosen_insts)}
 
             rem_scouts = SCOUT_MAX_SYMBOLS - len(chosen_insts)
             if rem_scouts > 0:
@@ -399,9 +439,10 @@ class KineticScoutService:
             )
             live_top10 = frozenset(s for chg, s in ranked_24h[:10] if chg is not None and chg >= Decimal("10.0"))
 
+            current_derivatives = _ScoutDerivatives(self._derivatives)
             opps = await screener.screen(
                 subset_market,
-                derivatives_port=self._derivatives,
+                derivatives_port=current_derivatives,
                 mode=ScreenerMode.ALL,
                 target_direction=Direction.LONG,
                 max_symbols=len(subset_insts),
@@ -426,6 +467,9 @@ class KineticScoutService:
                 else ref_now
             )
             eligible_opps = list(opps)
+            current_staged = {
+                o.instrument.id: o for o in opps if o.publication_lane == "WATCHLIST_COIL"
+            }
             already_radar = {
                 o.instrument.id.symbol
                 for o in eligible_opps
@@ -440,27 +484,28 @@ class KineticScoutService:
                     sym = inst.id.symbol
                     if sym in already_radar or sym not in trigger_context or sym not in coil_episodes:
                         continue
+                    current = current_staged.get(inst.id)
+                    if (
+                        current is None
+                        or current.evaluated_at.tzinfo is None
+                        or current.evaluated_at < decision_now
+                        or current.direction is not Direction.LONG
+                        or current.setup_label.value != coil_episodes[sym].setup_label
+                        or len(current.checklist) != 5
+                        or not all(item[1] is True for item in current.checklist)
+                    ):
+                        blocked_reasons["current_graduation_gates_unverified"] += 1
+                        continue
                     q_cur = quotes_by_sym.get(sym)
                     if q_cur is None:
                         blocked_reasons["missing_quote"] += 1
                         continue
                     bars_15m, spot_ev, _trig = trigger_context[sym]
-                    deriv_cur = None
-                    try:
-                        futures_data_calls += 2
-                        est_weight += 4
-                        deriv_cur = await asyncio.wait_for(
-                            self._derivatives.derivatives_snapshot(inst), timeout=5.0
-                        )
-                    except Exception:
-                        blocked_reasons["derivatives_fetch_failed"] += 1
-                        continue
-                    # Sample decision clock strictly AFTER awaiting derivatives so valid fresh responses
-                    # arriving during the await never appear future-dated!
+                    deriv_cur = current_derivatives.snapshots.get(inst.id)
                     grad_now = self._live_now()
                     grad_opp = graduate_staged_episode_futures(
                         coil_episodes[sym],
-                        inst,
+                        current,
                         q_cur,
                         bars_15m,
                         deriv_cur,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 import pytest
 
 from algotrader.adapters.external.models import MacroSentimentContext
+from algotrader.api import portal
+from algotrader.application import kinetic_scout_service as scout
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
 from algotrader.application.kinetic_scout_service import (
     SCOUT_LOCK_RETRY_SECONDS,
@@ -27,6 +30,9 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
+from algotrader.domain.screener_policy import screening_policy_version_for
+from tests.test_coil_graduation_challenger import _deriv, _make_hold_bars, _staged_episode
+from tests.test_kinetic_readiness import _make_opp
 
 
 def _inst(symbol: str) -> Instrument:
@@ -450,3 +456,175 @@ def test_incremental_scout_sync_never_evicts_existing_on_radar_winners(tmp_path:
 
 
 
+
+
+@pytest.mark.parametrize("lead_us", [42, 1016, 200_000])
+async def test_scheduled_scout_recovers_early_wake_without_duplicate_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lead_us: int,
+) -> None:
+    slot = datetime(2026, 12, 12, 13, 6, tzinfo=UTC)
+    current = slot - timedelta(microseconds=lead_us)
+    calls = []
+
+    class Market:
+        async def instruments(self) -> list[Instrument]:
+            calls.append(current)
+            return []
+
+    async def advance(seconds: float) -> None:
+        nonlocal current
+        current += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    service = KineticScoutService(
+        settings=Settings(_env_file=None), market=Market(), derivatives=None,
+        macro_provider=None, auto_watchlist=AutoWatchlistService(tmp_path / "scout.sqlite3"),
+        scan_lock=asyncio.Lock(), clock=lambda: current,
+    )
+    receipt = await service.run_scheduled_tick(scheduled_at=slot)
+    if lead_us == 200_000:
+        assert receipt["status"] == "skipped_scheduled_candle_window"
+        assert not calls
+    else:
+        assert receipt["status"] == "no_instruments"
+        duplicate = await service.run_scheduled_tick(scheduled_at=slot)
+        assert duplicate["status"] == "skipped_duplicate_scheduled_slot"
+        assert len(calls) == 1 and calls[0] >= slot
+
+
+class _ScoutFixtureMarket:
+    def __init__(self, now: datetime, symbols: list[str], *, confirming: str | None = None) -> None:
+        self.now = now
+        self.instruments_by_symbol = {symbol: _inst(symbol) for symbol in ["BTCUSDT", *symbols]}
+        self.confirming = confirming
+        self.candle_calls: list[tuple[str, str, int]] = []
+        self.derivatives_calls = 0
+
+    async def instruments(self) -> list[Instrument]:
+        return list(self.instruments_by_symbol.values())
+
+    async def quotes(self, instruments: list[Instrument]) -> list[Quote]:
+        return [
+            Quote(
+                inst.id, Decimal("1.0089"), Decimal("1.0091"), Decimal("1.009"), Decimal("5000000"),
+                price_change_pct_24h=Decimal("3") if inst.id.symbol == "MOVERUSDT" else Decimal("1"),
+                observed_at=self.now,
+            )
+            for inst in instruments
+        ]
+
+    async def candles(self, inst: Instrument, interval: str, limit: int) -> list[Candle]:
+        self.candle_calls.append((inst.id.symbol, interval, limit))
+        bars = _series_15m(self.now)
+        if inst.id.symbol == self.confirming:
+            hold = _make_hold_bars(end_at=self.now.replace(minute=0))
+            return bars[:-len(hold)] + hold
+        return bars
+
+    async def derivatives_snapshot(self, _inst: Instrument) -> DerivativesSnapshot:
+        self.derivatives_calls += 1
+        return _deriv(self.now)
+
+
+@pytest.mark.parametrize("fresh", ["passed", "failed", "missing", "stale"])
+async def test_scout_frozen_graduation_requires_current_gates_through_publication(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh: str,
+) -> None:
+    now = datetime(2026, 12, 12, 13, 6, tzinfo=UTC)
+    symbol = "COILUSDT"
+    market = _ScoutFixtureMarket(now, [symbol], confirming=symbol)
+    state_db = tmp_path / "atlas.sqlite3"
+    settings = Settings(
+        _env_file=None, state_db_path=state_db, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
+        coil_trigger_15m_futures_hold_enabled=True, coil_trigger_15m_shelf_stop_enabled=True,
+    )
+    ledger = AutoWatchlistService(state_db)
+    staged = _staged_episode(symbol=symbol, now=now)
+    with ledger._lock, ledger._get_connection() as conn:
+        ledger._upsert_episode_locked(conn, staged)
+    current = _make_opp(wait_dip=False)
+    current = replace(
+        current, instrument=market.instruments_by_symbol[symbol], publication_lane="WATCHLIST_COIL",
+        evaluated_at=now if fresh != "stale" else now - timedelta(minutes=5),
+        checklist=(("Trend Baseline", fresh != "failed", "current gate evidence"), *current.checklist[1:]),
+    )
+
+    class ScreenBoundary:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.scan_counts = {"stage2_derivatives_attempted": 1}
+
+        async def screen(self, _market: Any, *, derivatives_port: Any, **kwargs: Any) -> list[Any]:
+            await derivatives_port.derivatives_snapshot(current.instrument)
+            return [] if fresh == "missing" else [current]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(scout, "CryptoOpportunityScreener", ScreenBoundary)
+    monkeypatch.setattr(portal, "_shared_runtime", None)
+    monkeypatch.setattr(portal, "load_settings", lambda: settings)
+    monkeypatch.setattr(portal, "_get_auto_watchlist_service", lambda _runtime=None: ledger)
+    monkeypatch.setattr(portal, "_signal_telegram_radar", lambda **kwargs: None)
+    monkeypatch.setattr(portal, "_episode_roster", [])
+    monkeypatch.setattr(portal, "_cache_timestamp", now)
+    monkeypatch.setattr(portal, "_screener_cache", {
+        "opportunities": [], "screening_policy_version": screening_policy_version_for(settings),
+        "radar_lifecycle_version": portal.RADAR_PUBLICATION_VERSION,
+        "data_status": "current", "timestamp": now.isoformat(),
+    })
+    service = KineticScoutService(
+        settings=settings, market=market, derivatives=market, macro_provider=None, auto_watchlist=ledger,
+        scan_lock=asyncio.Lock(), clock=lambda: now, publish=portal._merge_scout_promotions,
+    )
+    receipt = await service.run_scheduled_tick(scheduled_at=now)
+    assert receipt["confirmed_crosses"] == 1
+    assert market.derivatives_calls == 1
+    _, projection = portal._project_public_screener_state(settings, now=now)
+    [record] = ledger.list_episodes(now=now)
+    assert record.episode_id == staged.episode_id
+    if fresh == "passed":
+        assert receipt["promoted_count"] == 1
+        [card] = projection["opportunities"]
+        assert card["checklist"][0]["detail"] == "current gate evidence"
+        assert card["staging_episode_id"] == staged.episode_id
+        assert record.status is AutoWatchStatus.ON_RADAR
+    else:
+        assert receipt["promoted_count"] == 0
+        assert receipt["blocked_reasons"]["current_graduation_gates_unverified"] == 1
+        assert projection["opportunities"] == []
+        assert record.status is AutoWatchStatus.WATCHLIST
+
+
+async def test_scout_priority_filters_and_deduplicates_before_capacity(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 12, 13, 6, tzinfo=UTC)
+    settings = Settings(
+        _env_file=None, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
+        coil_trigger_15m_futures_hold_enabled=True,
+    )
+    symbols = [f"SHORT{i:02}USDT" for i in range(48)]
+    market = _ScoutFixtureMarket(now, [*symbols, "COILUSDT", "EXPIREDUSDT", "EMERGINGUSDT", "MOVERUSDT"])
+    ledger = AutoWatchlistService(tmp_path / "scout.sqlite3")
+    coil = _staged_episode(symbol="COILUSDT", now=now)
+    with ledger._lock, ledger._get_connection() as conn:
+        for i, symbol in enumerate(symbols):
+            ledger._upsert_episode_locked(conn, replace(
+                coil, episode_id=f"short-{i}", symbol=symbol, direction="short", was_promoted_to_watchlist=True,
+            ))
+        for i in range(49):
+            ledger._upsert_episode_locked(conn, replace(coil, episode_id=f"dup-{i}"))
+        ledger._upsert_episode_locked(conn, replace(
+            coil, episode_id="expired", symbol="EXPIREDUSDT", expires_at=now,
+        ))
+        ledger._upsert_episode_locked(conn, replace(
+            coil, episode_id="emerging", symbol="EMERGINGUSDT", setup_label="MOMENTUM_EMERGING_LONG",
+        ))
+
+    service = KineticScoutService(
+        settings=settings, market=market, derivatives=None, macro_provider=None, auto_watchlist=ledger,
+        scan_lock=asyncio.Lock(), clock=lambda: now,
+    )
+    receipt = await service.run_scheduled_tick(scheduled_at=now)
+    fetched = [symbol for symbol, interval, _ in market.candle_calls if interval == "15m"]
+    assert receipt["scouted_count"] == scout.SCOUT_MAX_SYMBOLS
+    assert receipt["coil_capacity_deferred"] == 0
+    assert fetched[:2] == ["BTCUSDT", "COILUSDT"]
+    assert "MOVERUSDT" in fetched
+    assert len(set(fetched)) == len(fetched) == 49

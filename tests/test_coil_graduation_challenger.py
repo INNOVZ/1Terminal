@@ -340,8 +340,12 @@ def test_staged_episode_graduation_is_fail_closed_and_preserves_original_bracket
     quote = Quote(inst.id, D("1.0089"), D("1.0091"), D("1.0090"), D("5000000"), observed_at=NOW)
     deriv = _deriv(NOW)
 
+    current = replace(
+        _make_opp(wait_dip=False), instrument=inst, evaluated_at=NOW, publication_lane="WATCHLIST_COIL"
+    )
+
     # Happy path: fresh qualification succeeds AND original staged episode is completely untouched
-    promoted = graduate_staged_episode_futures(ep, inst, quote, bars, deriv, now=NOW)
+    promoted = graduate_staged_episode_futures(ep, current, quote, bars, deriv, now=NOW)
     assert promoted is not None
     assert promoted.publication_lane == "ON_RADAR"
     assert has_verified_coil_graduation(promoted)
@@ -351,25 +355,25 @@ def test_staged_episode_graduation_is_fail_closed_and_preserves_original_bracket
 
     # Reject expired episode
     expired_ep = _staged_episode(expires_at=NOW - timedelta(seconds=1))
-    assert graduate_staged_episode_futures(expired_ep, inst, quote, bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(expired_ep, current, quote, bars, deriv, now=NOW) is None
 
     # Reject if T1 was already touched on an earlier post-publication 15m bar
     t1_touched_bars = _make_hold_bars(pre_high=D("1.0350"))
-    assert graduate_staged_episode_futures(ep, inst, quote, t1_touched_bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, t1_touched_bars, deriv, now=NOW) is None
 
     # Reject if stop was already breached on an earlier post-publication 15m bar
     stop_hit_bars = _make_hold_bars(pre_low=D("0.9050"))
-    assert graduate_staged_episode_futures(ep, inst, quote, stop_hit_bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, stop_hit_bars, deriv, now=NOW) is None
 
     # Reject degraded/stale derivatives, acute OI flush, crowded funding, and live Top-10 exhaustion
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, _deriv(NOW, degraded_telemetry=True), now=NOW) is None
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, _deriv(NOW, open_interest_change_1h=D("-0.03")), now=NOW) is None
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, _deriv(NOW, funding_rate=D("0.0003")), now=NOW) is None
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, deriv, now=NOW, top_gainer_symbols=frozenset({"SENTUSDT"})) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, _deriv(NOW, degraded_telemetry=True), now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, _deriv(NOW, open_interest_change_1h=D("-0.03")), now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, _deriv(NOW, funding_rate=D("0.0003")), now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, deriv, now=NOW, top_gainer_symbols=frozenset({"SENTUSDT"})) is None
 
     # Reject non-5/5 staged episode
     four_of_five = _staged_episode(gates_passed=4)
-    assert graduate_staged_episode_futures(four_of_five, inst, quote, bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(four_of_five, current, quote, bars, deriv, now=NOW) is None
 
     # Release-blocker regressions:
     # 1. Reject stale 20-minute-old derivatives component even when observed_at is fresh
@@ -380,23 +384,23 @@ def test_staged_episode_graduation_is_fail_closed_and_preserves_original_bracket
             "open_interest": NOW - timedelta(minutes=20),
         },
     )
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, stale_comp_deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, stale_comp_deriv, now=NOW) is None
 
     # 2. Reject unknown (None) 1h OI or funding rate (fail-closed!)
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, _deriv(NOW, open_interest_change_1h=None), now=NOW) is None
-    assert graduate_staged_episode_futures(ep, inst, quote, bars, _deriv(NOW, funding_rate=None), now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, _deriv(NOW, open_interest_change_1h=None), now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, bars, _deriv(NOW, funding_rate=None), now=NOW) is None
 
     # 3. Reject cross-and-hold that already started before episode.published_at
     staged_too_late = _staged_episode(published_at=NOW - timedelta(minutes=20))
-    assert graduate_staged_episode_futures(staged_too_late, inst, quote, bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(staged_too_late, current, quote, bars, deriv, now=NOW) is None
 
     # 4. Reject missing post-staging barrier history (episode 10h old, bars cover only 3h)
     old_ep_missing_bars = _staged_episode(published_at=NOW - timedelta(hours=10))
-    assert graduate_staged_episode_futures(old_ep_missing_bars, inst, quote, bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(old_ep_missing_bars, current, quote, bars, deriv, now=NOW) is None
 
     # 5. Reject internal gap in post-staging 15m bars
     gapped_bars = [b for idx, b in enumerate(bars) if idx != 5]
-    assert graduate_staged_episode_futures(ep, inst, quote, gapped_bars, deriv, now=NOW) is None
+    assert graduate_staged_episode_futures(ep, current, quote, gapped_bars, deriv, now=NOW) is None
 
 
 def test_default_off_challenger_flags_and_policy_versions() -> None:

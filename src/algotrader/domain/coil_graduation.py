@@ -15,14 +15,11 @@ from typing import Literal
 
 from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
 from algotrader.domain.crypto_screener_models import (
-    ChecklistVerification,
     CoilGraduationEvidence,
-    CryptoMarketRegime,
     CryptoOpportunity,
-    CryptoScreenerScoreBreakdown,
     SetupLabel,
 )
-from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Instrument, Quote
+from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Quote
 from algotrader.domain.precision import floor_to_increment
 from algotrader.domain.scoring import classify_opportunity_grade, compute_3tier_ev_r
 from algotrader.domain.spot_lead import SpotLeadEvidence
@@ -442,7 +439,7 @@ def graduate_coil_futures(
 
 def graduate_staged_episode_futures(
     episode: AutoWatchEpisode,
-    inst: Instrument,
+    current: CryptoOpportunity,
     quote: Quote,
     bars: Sequence[Candle],
     derivatives: DerivativesSnapshot | None,
@@ -460,10 +457,18 @@ def graduate_staged_episode_futures(
     confirmation, stale/degraded derivatives, crowded funding, acute OI flushes,
     or breakout shelves outside the honest risk band.
     """
-    if now.tzinfo is None:
-        return None
     if (
-        episode.status is not AutoWatchStatus.WATCHLIST
+        now.tzinfo is None
+        or current.evaluated_at.tzinfo is None
+        or not 0 <= (now - current.evaluated_at).total_seconds() <= 60
+        or current.instrument.id != quote.instrument_id
+        or current.instrument.id.symbol != episode.symbol
+        or current.direction is not Direction.LONG
+        or current.setup_label.value != episode.setup_label
+        or current.publication_lane != "WATCHLIST_COIL"
+        or len(current.checklist) != 5
+        or not all(item[1] is True for item in current.checklist)
+        or episode.status is not AutoWatchStatus.WATCHLIST
         or episode.graduation_count >= 1
         or episode.direction != "long"
         or episode.expires_at <= now
@@ -474,16 +479,12 @@ def graduate_staged_episode_futures(
         )
     ):
         return None
-    if inst.id.symbol in top_gainer_symbols:
-        return None
-    try:
-        setup_label = SetupLabel(episode.setup_label)
-    except ValueError:
+    if episode.symbol in top_gainer_symbols:
         return None
     allowed_families = (
         RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES
     )
-    if setup_label not in allowed_families:
+    if current.setup_label not in allowed_families:
         return None
 
     trig = episode.trigger_price
@@ -583,33 +584,9 @@ def graduate_staged_episode_futures(
         return None
 
     targets: tuple[Decimal, ...] = (t1, t2, t3) if (t3 is not None and t3 > t2) else (t1, t2)
-    checklist_tuples = tuple(
-        (str(item["title"]), True, str(item.get("detail") or "Verified at staging"))
-        for item in episode.checklist
-    )
-    score = episode.score if episode.score is not None else D("80.0")
-    breakdown = CryptoScreenerScoreBreakdown(
-        trend_score=score,
-        momentum_score=score,
-        derivatives_score=score,
-        alpha_score=score,
-        volume_score=score,
-        structure_score=score,
-        macro_multiplier=D("1.00"),
-        final_composite_score=score,
-    )
-    is_recovery = setup_label is SetupLabel.RECOVERY_RECLAIM_LONG
-    est_wr = D("50.0") if is_recovery else D("62.0")
-    base_opp = CryptoOpportunity(
-        instrument=inst,
-        direction=Direction.LONG,
-        regime=CryptoMarketRegime.EMERGING_TREND_UP if is_recovery else CryptoMarketRegime.VOLATILITY_SQUEEZE,
-        setup_label=setup_label,
-        score=score,
-        conviction=score,
-        score_breakdown=breakdown,
-        current_price=quote.mid,
-        atr14=max((t1 - trig) / D("2"), inst.price_tick),
+    # Freeze the staged geometry while carrying current gates and score into publication.
+    base_opp = replace(
+        current,
         suggested_entry=episode.entry_price,
         pullback_entry=episode.entry_price,
         breakout_trigger=trig,
@@ -617,33 +594,7 @@ def graduate_staged_episode_futures(
         retest_stop=orig_stop,
         breakout_stop=orig_stop,
         suggested_targets=targets,
-        risk_reward_ratio=((t2 - episode.entry_price) / max(episode.entry_price - orig_stop, inst.price_tick)).quantize(D(".01")),
         risk_reward_target_index=2,
-        btc_beta=D("1.00"),
-        residual_return_24h=D("0"),
-        funding_rate=derivatives.funding_rate,
-        oi_change_1h=derivatives.open_interest_change_1h,
-        oi_change_4h=derivatives.open_interest_change_4h,
-        oi_change_7d=derivatives.open_interest_change_7d,
-        taker_ratio=derivatives.taker_buy_sell_ratio_4h or derivatives.taker_buy_sell_ratio,
-        taker_ratio_1h=derivatives.taker_buy_sell_ratio,
-        taker_ratio_4h=derivatives.taker_buy_sell_ratio_4h,
-        rationale=(f"Graduated from verified 5/5 Watchlist episode {episode.episode_id}",),
-        macro_narrative="Graduated breakout confirmation",
-        poc_price=episode.poc_price,
-        vah_price=episode.vah_price,
-        val_price=episode.val_price,
-        checklist=checklist_tuples,
-        checklist_verification=None if is_recovery else ChecklistVerification(True, True, True, True, True),
-        evaluated_at=now,
-        estimated_win_rate_pct=est_wr,
-        expected_value_r=D("0.50"),
-        publication_lane="WATCHLIST_COIL",
-        recovery_evidence=(
-            {"policy_version": "early-recovery-radar-v1", "derivatives_confirmed": True, "family_policy_mode": "family_v1"}
-            if is_recovery
-            else None
-        ),
     )
     return graduate_coil_futures(
         base_opp,
