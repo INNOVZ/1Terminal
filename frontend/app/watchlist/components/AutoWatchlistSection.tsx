@@ -70,6 +70,15 @@ export interface AutoWatchEpisode {
   resolved_price: number | null;
   resolved_return_pct: number | null;
   resolution_reason: string | null;
+  origin_lane?: "ON_RADAR" | "WATCHLIST_COIL" | "UNKNOWN" | string;
+  watchlist_readiness?: {
+    watch_stage: "ON_RADAR" | "ARMED_G2_CONFIRMATION" | "MONITORING_ONLY" | "RESOLVED" | string;
+    g2_supported_family: boolean;
+    readiness_blocker: string | null;
+    readiness_blocker_label: string;
+    post_trigger_t1_rr_net: number | null;
+    low_post_trigger_payoff: boolean;
+  };
   invalidation_category?: string | null;
   tracks_invalidation_followthrough?: boolean;
   invalidation_followthrough?: {
@@ -115,6 +124,12 @@ interface AutoWatchPayload {
   generated_at: string;
   active: AutoWatchEpisode[];
   resolved: AutoWatchEpisode[];
+  watchlist_readiness_summary?: {
+    armed_g2_count: number;
+    monitoring_only_count: number;
+    low_post_trigger_payoff_count: number;
+    g2_supported_families: string[];
+  };
   summary: CohortStats;
   on_radar_cohort: CohortStats;
   evicted_from_radar_cohort: CohortStats;
@@ -617,6 +632,43 @@ export default function AutoWatchlistSection({
             </button>
           );
         })}
+        {subTab === "active" && data?.watchlist_readiness_summary && (
+          <div
+            style={{
+              marginLeft: "auto",
+              display: "flex",
+              gap: "8px",
+              flexWrap: "wrap",
+              fontSize: "11px",
+              fontFamily: "var(--font-mono)",
+            }}
+          >
+            <span
+              style={{
+                padding: "4px 8px",
+                borderRadius: "6px",
+                background: "rgba(56, 189, 248, 0.12)",
+                color: "#38bdf8",
+                border: "1px solid rgba(56, 189, 248, 0.3)",
+                fontWeight: 700,
+              }}
+            >
+              Armed G2: {data.watchlist_readiness_summary.armed_g2_count}
+            </span>
+            <span
+              style={{
+                padding: "4px 8px",
+                borderRadius: "6px",
+                background: "rgba(250, 204, 21, 0.10)",
+                color: C.yellow,
+                border: "1px solid rgba(250, 204, 21, 0.28)",
+                fontWeight: 700,
+              }}
+            >
+              Monitoring Only: {data.watchlist_readiness_summary.monitoring_only_count}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* VIEW 1: ACTIVE 48H WATCH */}
@@ -666,6 +718,24 @@ export default function AutoWatchlistSection({
                   ? `$${formatCandidatePrice(n, ep.tick_size)}`
                   : "—";
               const onRadar = ep.radar_presence === "ON_RADAR";
+              const readiness = ep.watchlist_readiness;
+              const isArmedG2 = !onRadar && readiness?.watch_stage === "ARMED_G2_CONFIRMATION";
+              const stageBadgeText = onRadar
+                ? "ON 5/5 RADAR"
+                : isArmedG2
+                  ? "ARMED · G2 15M HOLD"
+                  : "MONITORING ONLY";
+              const stageBadgeColor = onRadar ? C.green : isArmedG2 ? "#38bdf8" : C.yellow;
+              const stageBadgeBg = onRadar
+                ? "rgba(16, 185, 129, 0.12)"
+                : isArmedG2
+                  ? "rgba(56, 189, 248, 0.12)"
+                  : "rgba(250, 204, 21, 0.12)";
+              const stageBadgeBorder = onRadar
+                ? "rgba(16, 185, 129, 0.3)"
+                : isArmedG2
+                  ? "rgba(56, 189, 248, 0.35)"
+                  : "rgba(250, 204, 21, 0.35)";
 
               return (
                 <div
@@ -679,7 +749,9 @@ export default function AutoWatchlistSection({
                     fontFamily: "var(--font-mono)",
                     border: onRadar
                       ? "1px solid rgba(16, 185, 129, 0.35)"
-                      : "1px solid rgba(250, 204, 21, 0.3)",
+                      : isArmedG2
+                        ? "1px solid rgba(56, 189, 248, 0.32)"
+                        : "1px solid rgba(250, 204, 21, 0.28)",
                   }}
                 >
                   {/* Header */}
@@ -706,12 +778,12 @@ export default function AutoWatchlistSection({
                             fontWeight: 800,
                             padding: "1px 7px",
                             borderRadius: "4px",
-                            color: onRadar ? C.green : C.yellow,
-                            background: onRadar ? "rgba(16, 185, 129, 0.12)" : "rgba(250, 204, 21, 0.12)",
-                            border: `1px solid ${onRadar ? "rgba(16, 185, 129, 0.3)" : "rgba(250, 204, 21, 0.35)"}`,
+                            color: stageBadgeColor,
+                            background: stageBadgeBg,
+                            border: `1px solid ${stageBadgeBorder}`,
                           }}
                         >
-                          {onRadar ? "ON 5/5 RADAR" : "EVICTED · 48H WATCH"}
+                          {stageBadgeText}
                         </span>
                       </div>
                       <div style={{ fontSize: "10.5px", color: C.muted, marginTop: "4px" }}>
@@ -839,6 +911,34 @@ export default function AutoWatchlistSection({
                         ⚡ Breakout Touched
                       </span>
                     )}
+                    {readiness && !onRadar && (
+                      <span
+                        style={{
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          background: isArmedG2 ? "rgba(56, 189, 248, 0.10)" : "rgba(255, 255, 255, 0.06)",
+                          color: isArmedG2 ? "#38bdf8" : C.softWhite,
+                        }}
+                      >
+                        {readiness.readiness_blocker_label}
+                      </span>
+                    )}
+                    {readiness && !onRadar && readiness.post_trigger_t1_rr_net !== null && (
+                      <span
+                        style={{
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          background: readiness.low_post_trigger_payoff
+                            ? "rgba(250, 204, 21, 0.10)"
+                            : "rgba(16, 185, 129, 0.12)",
+                          color: readiness.low_post_trigger_payoff ? C.yellow : C.green,
+                          fontWeight: 700,
+                        }}
+                      >
+                        Trig→T1 Net R:R {readiness.post_trigger_t1_rr_net.toFixed(2)}:1
+                        {readiness.low_post_trigger_payoff ? " (tight)" : ""}
+                      </span>
+                    )}
                     {ep.eviction_reason && !onRadar && (
                       <span
                         style={{
@@ -848,7 +948,7 @@ export default function AutoWatchlistSection({
                           color: C.muted,
                         }}
                       >
-                        Radar exit: {ep.eviction_reason}
+                        Stage: {ep.eviction_reason}
                       </span>
                     )}
                   </div>

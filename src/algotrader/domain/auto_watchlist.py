@@ -42,6 +42,16 @@ from algotrader.domain.models import Candle
 
 AUTO_WATCH_WINDOW_HOURS = 48
 MEASUREMENT_SCHEMA_VERSION = "auto-watch-measurement-v2"
+DEFAULT_G2_WATCH_FAMILIES = frozenset(
+    {
+        "COIL_SPRING_LONG",
+        "VCP_COMPRESSION_LONG",
+        "OI_ACCUMULATION_LONG",
+        "SHORT_SQUEEZE_ABSORPTION_LONG",
+    }
+)
+POST_TRIGGER_T1_PAYOFF_DIAGNOSTIC_MIN_RR = Decimal("1.25")
+ROUND_TRIP_FRICTION_RATE = Decimal("0.0024")
 BREAKOUT_ONLY_MODES = frozenset(
     {
         "CEILING_BREAKOUT",
@@ -217,6 +227,7 @@ class AutoWatchEpisode:
     unknown_telemetry_streak: int = 0
     post_t1_continuation: dict[str, Any] | None = None
     invalidation_followthrough: dict[str, Any] | None = None
+    origin_lane: str | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -236,6 +247,121 @@ class AutoWatchEpisode:
     @property
     def is_resolved(self) -> bool:
         return not self.is_live_tracked
+
+    @property
+    def effective_origin_lane(self) -> str:
+        """Immutable admission origin lane (`ON_RADAR`, `WATCHLIST_COIL`, or `UNKNOWN`)."""
+        if self.origin_lane in ("ON_RADAR", "WATCHLIST_COIL"):
+            return self.origin_lane
+        if (
+            self.radar_activation is not None
+            or self.radar_status_label == "PRE-IGNITION COIL"
+            or self.eviction_reason == "awaiting_kinetic_ignition"
+            or (self.eviction_reason or "").startswith("watchlist_")
+            or (self.resolution_reason or "").startswith("watchlist_")
+        ):
+            return "WATCHLIST_COIL"
+        if (
+            self.radar_episode_id is not None
+            or self.was_promoted_to_watchlist
+            or self.status is AutoWatchStatus.ON_RADAR
+        ):
+            return "ON_RADAR"
+        return "UNKNOWN"
+
+    def watchlist_readiness(
+        self,
+        *,
+        g2_supported_families: frozenset[str] = DEFAULT_G2_WATCH_FAMILIES,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Classify active Watchlist monitoring vs. G2 confirmation readiness (purely diagnostic)."""
+        ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+        is_long = self.direction.lower() == "long"
+        g2_supported = is_long and self.setup_label in g2_supported_families
+
+        post_trig_t1_rr_net: float | None = None
+        if (
+            self.trigger_price is not None
+            and self.trigger_price > 0
+            and self.stop_price > 0
+            and self.target_1 > 0
+        ):
+            trig = self.trigger_price
+            if is_long and self.stop_price < trig:
+                gross_reward = (self.target_1 - trig) / trig
+                gross_risk = (trig - self.stop_price) / trig
+                net_reward = gross_reward - ROUND_TRIP_FRICTION_RATE
+                net_risk = gross_risk + ROUND_TRIP_FRICTION_RATE
+                if net_risk > 0:
+                    post_trig_t1_rr_net = float((net_reward / net_risk).quantize(Decimal("0.01")))
+            elif not is_long and trig < self.stop_price:
+                gross_reward = (trig - self.target_1) / trig
+                gross_risk = (self.stop_price - trig) / trig
+                net_reward = gross_reward - ROUND_TRIP_FRICTION_RATE
+                net_risk = gross_risk + ROUND_TRIP_FRICTION_RATE
+                if net_risk > 0:
+                    post_trig_t1_rr_net = float((net_reward / net_risk).quantize(Decimal("0.01")))
+
+        low_payoff_diag = (
+            post_trig_t1_rr_net is not None
+            and Decimal(str(post_trig_t1_rr_net)) < POST_TRIGGER_T1_PAYOFF_DIAGNOSTIC_MIN_RR
+        )
+
+        if self.status is AutoWatchStatus.ON_RADAR:
+            return {
+                "watch_stage": "ON_RADAR",
+                "g2_supported_family": g2_supported,
+                "readiness_blocker": None,
+                "readiness_blocker_label": "Live on 5/5 Radar",
+                "post_trigger_t1_rr_net": post_trig_t1_rr_net,
+                "low_post_trigger_payoff": low_payoff_diag,
+            }
+        if self.is_resolved:
+            return {
+                "watch_stage": "RESOLVED",
+                "g2_supported_family": g2_supported,
+                "readiness_blocker": None,
+                "readiness_blocker_label": self.status.value,
+                "post_trigger_t1_rr_net": post_trig_t1_rr_net,
+                "low_post_trigger_payoff": low_payoff_diag,
+            }
+
+        blocker: str
+        label: str
+        stage: str = "MONITORING_ONLY"
+        if not is_long:
+            blocker = "short_monitoring_only"
+            label = "Short monitoring only (G2 applies to long coils)"
+        elif self.graduation_count >= 1:
+            blocker = "already_graduated"
+            label = "Already graduated once (monitoring only)"
+        elif not g2_supported:
+            blocker = "family_outside_g2_graduation"
+            label = "Family outside G2 graduation (monitoring only)"
+        elif self.trigger_price is None or self.trigger_price <= 0:
+            blocker = "missing_breakout_trigger"
+            label = "Missing breakout trigger price"
+        elif ref_now >= self.expires_at:
+            blocker = "window_expired"
+            label = "48h staging window elapsed"
+        elif self.was_promoted_to_watchlist:
+            stage = "ARMED_G2_CONFIRMATION"
+            blocker = "demoted_awaiting_trigger_hold"
+            label = "Demoted from Radar · awaiting 15m close & hold above trigger"
+        else:
+            stage = "ARMED_G2_CONFIRMATION"
+            blocker = "awaiting_15m_close_and_hold"
+            label = "Armed for G2 · awaiting 15m close & hold + fresh 5/5"
+
+        return {
+            "watch_stage": stage,
+            "g2_supported_family": g2_supported,
+            "readiness_blocker": blocker,
+            "readiness_blocker_label": label,
+            "post_trigger_t1_rr_net": post_trig_t1_rr_net,
+            "low_post_trigger_payoff": low_payoff_diag,
+        }
 
     @property
     def invalidation_category(self) -> str | None:
@@ -303,12 +429,22 @@ class AutoWatchEpisode:
             "unknown_telemetry_streak": self.unknown_telemetry_streak,
             "post_t1_continuation": self.post_t1_continuation,
             **(
+                {"origin_lane": self.origin_lane}
+                if self.origin_lane in ("ON_RADAR", "WATCHLIST_COIL")
+                else {}
+            ),
+            **(
                 {"invalidation_followthrough": self.invalidation_followthrough}
                 if self.invalidation_followthrough is not None else {}
             ),
         }
 
-    def as_dict(self, *, now: datetime | None = None) -> dict[str, Any]:
+    def as_dict(
+        self,
+        *,
+        now: datetime | None = None,
+        g2_supported_families: frozenset[str] = DEFAULT_G2_WATCH_FAMILIES,
+    ) -> dict[str, Any]:
         ref_now = now or datetime.now(UTC)
         remaining_sec = max(0, int((self.expires_at - ref_now).total_seconds()))
         elapsed_sec = max(
@@ -469,6 +605,11 @@ class AutoWatchEpisode:
             "source_scan_id": self.source_scan_id,
             "policy_version": self.policy_version,
             "radar_episode_id": self.radar_episode_id,
+            "origin_lane": self.effective_origin_lane,
+            "watchlist_readiness": self.watchlist_readiness(
+                g2_supported_families=g2_supported_families,
+                now=ref_now,
+            ),
             "staging_episode_id": (
                 self.episode_id if self.radar_activation is not None else None
             ),
@@ -647,6 +788,7 @@ def build_auto_watch_episode(
         status=AutoWatchStatus.ON_RADAR,
         radar_presence=RadarPresence.ON_RADAR,
         radar_status_label=str(candidate.get("radar_status_label") or "FRESH COIL"),
+        origin_lane="ON_RADAR",
         checklist=checklist,
         last_price=signal_price,
         last_observed_price=None,

@@ -25,6 +25,7 @@ from typing import Any, cast
 
 from algotrader.domain.auto_watchlist import (
     AUTO_WATCH_WINDOW_HOURS,
+    DEFAULT_G2_WATCH_FAMILIES,
     MEASUREMENT_SCHEMA_VERSION,
     AutoWatchEpisode,
     AutoWatchStatus,
@@ -245,6 +246,7 @@ class AutoWatchlistService:
             meas = None
 
         followthrough = None
+        origin_lane: str | None = None
         if isinstance(meas, dict) and meas.get("version") == MEASUREMENT_SCHEMA_VERSION:
             has_obs = bool(meas.get("has_observations", False))
             cov_complete = bool(meas.get("coverage_complete", False))
@@ -254,6 +256,9 @@ class AutoWatchlistService:
             last_obs_px = _opt_dec(meas.get("last_observed_price"))
             meas_status = str(meas.get("measurement_status") or "pending")
             unk_streak = int(meas.get("unknown_telemetry_streak", 0))
+            raw_origin_lane = meas.get("origin_lane")
+            if raw_origin_lane in ("ON_RADAR", "WATCHLIST_COIL"):
+                origin_lane = str(raw_origin_lane)
             raw_followthrough = meas.get("invalidation_followthrough")
             if isinstance(raw_followthrough, dict):
                 followthrough = raw_followthrough
@@ -352,6 +357,7 @@ class AutoWatchlistService:
             unknown_telemetry_streak=unk_streak,
             post_t1_continuation=post_t1_cont,
             invalidation_followthrough=followthrough,
+            origin_lane=origin_lane,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -635,6 +641,7 @@ class AutoWatchlistService:
             soft_gate_summary=str(candidate.get("kinetic_reason") or "5/5 base coiled; awaiting kinetic trigger"),
             was_promoted_to_watchlist=False,
             graduation_count=0,
+            origin_lane="WATCHLIST_COIL",
         )
         with self._lock, self._get_connection() as conn:
             row = conn.execute(
@@ -1501,6 +1508,7 @@ class AutoWatchlistService:
         live_radar_symbols: Sequence[str] = (),
         now: datetime | None = None,
         early_recovery_enabled: bool = True,
+        g2_supported_families: frozenset[str] = DEFAULT_G2_WATCH_FAMILIES,
     ) -> dict[str, Any]:
         """Serialize disjoint 48h Potential Watchlist, On-Radar cohort, Resolved Outcomes, and Summary."""
         ref_now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -1526,15 +1534,41 @@ class AutoWatchlistService:
         resolved = [e for e in episodes if e.is_resolved]
         resolved.sort(key=lambda e: e.resolved_at or e.published_at, reverse=True)
         summary = compute_performance_summary(episodes)
-        watchlist_dicts = [e.as_dict(now=ref_now) for e in watchlist]
+        watchlist_dicts = [
+            e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
+            for e in watchlist
+        ]
+        armed_g2_count = sum(
+            1
+            for item in watchlist_dicts
+            if (item.get("watchlist_readiness") or {}).get("watch_stage") == "ARMED_G2_CONFIRMATION"
+        )
+        monitoring_only_count = len(watchlist_dicts) - armed_g2_count
+        low_payoff_count = sum(
+            1
+            for item in watchlist_dicts
+            if (item.get("watchlist_readiness") or {}).get("low_post_trigger_payoff") is True
+        )
         return {
             "window_hours": self._window_hours,
             "lookback_days": days,
             "generated_at": ref_now.isoformat(),
             "watchlist": watchlist_dicts,
             "active": watchlist_dicts,
-            "on_radar": [e.as_dict(now=ref_now) for e in on_radar],
-            "resolved": [e.as_dict(now=ref_now) for e in resolved],
+            "on_radar": [
+                e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
+                for e in on_radar
+            ],
+            "resolved": [
+                e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
+                for e in resolved
+            ],
+            "watchlist_readiness_summary": {
+                "armed_g2_count": armed_g2_count,
+                "monitoring_only_count": monitoring_only_count,
+                "low_post_trigger_payoff_count": low_payoff_count,
+                "g2_supported_families": sorted(g2_supported_families),
+            },
             "summary": summary["overall"],
             "on_radar_cohort": summary["on_radar_cohort"],
             "evicted_from_radar_cohort": summary["evicted_from_radar_cohort"],
