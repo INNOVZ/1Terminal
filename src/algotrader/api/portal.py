@@ -27,6 +27,7 @@ from algotrader.application.early_recovery import recovery_publication_inputs_cu
 from algotrader.application.kinetic_scout_service import KineticScoutService
 from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
 from algotrader.application.radar_service import reconcile_radar_cohort
+from algotrader.application.shadow_experiments_service import ShadowExperimentsService
 from algotrader.application.symbol_insights import (
     InsightsBusy,
     SymbolInsights,
@@ -40,7 +41,8 @@ from algotrader.application.telegram_alerts import (
 from algotrader.application.top_gainer_short_watch import TopGainerShortWatchService
 from algotrader.application.watchlist_service import WatchlistService
 from algotrader.config import Settings, load_settings
-from algotrader.domain.auto_watchlist import AutoWatchStatus
+from algotrader.domain.auto_watchlist import DEFAULT_G2_WATCH_FAMILIES, AutoWatchStatus
+from algotrader.domain.coil_graduation import EXTENDED_COIL_FAMILIES, RECOVERY_GRADUATION_FAMILIES
 from algotrader.domain.crypto_screener_models import (
     ScreenerMode,
     calculate_opportunity_win_rate_and_ev,
@@ -84,6 +86,7 @@ _instruments_lock = asyncio.Lock()
 _watchlist_service = WatchlistService()
 _auto_watchlist_service: AutoWatchlistService | None = None
 _auto_watchlist_backfilled: bool = False
+_shadow_experiments_service: ShadowExperimentsService | None = None
 _short_watch_lock = asyncio.Lock()
 _short_watch_service: TopGainerShortWatchService | None = None
 _pbu_watch_lock = asyncio.Lock()
@@ -127,6 +130,27 @@ def _watchlist_radar_publication(settings: Settings) -> dict[str, str | None]:
         "timestamp": str(raw_ts) if raw_ts else None,
         "revision": str(raw_rev) if raw_rev else None,
     }
+
+
+def _get_shadow_experiments_service(runtime: Runtime | None = None) -> ShadowExperimentsService:
+    global _shadow_experiments_service
+    settings = runtime.settings if runtime is not None else load_settings()
+    if _shadow_experiments_service is None:
+        raw_db_path = getattr(settings, "state_db_path", None)
+        db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
+        _shadow_experiments_service = ShadowExperimentsService(db_path)
+    return _shadow_experiments_service
+
+
+def _g2_supported_families_for(settings: Settings) -> frozenset[str]:
+    if getattr(settings, "coil_trigger_15m_futures_hold_enabled", False) is True:
+        fams = (
+            RECOVERY_GRADUATION_FAMILIES
+            if getattr(settings, "coil_trigger_15m_recovery_graduation_enabled", False) is True
+            else EXTENDED_COIL_FAMILIES
+        )
+        return frozenset(f.value for f in fams)
+    return DEFAULT_G2_WATCH_FAMILIES
 
 
 def _get_auto_watchlist_service(runtime: Runtime | None = None) -> AutoWatchlistService:
@@ -693,24 +717,56 @@ def _require_operator_auth(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Operator authentication required")
 
 
+async def _flush_core_shadow_observations(job: dict[str, Any]) -> None:
+    """Persist Core scan shadow receipts outside `_scan_execution_lock` with a tight timeout."""
+    with contextlib.suppress(Exception):
+        runtime = job["runtime"]
+        auto_watch = _get_auto_watchlist_service(runtime)
+        shadow_svc = _get_shadow_experiments_service(runtime)
+        recent_eps = await asyncio.wait_for(
+            asyncio.to_thread(auto_watch.list_episodes, days=3, now=job["now"]),
+            timeout=0.75,
+        )
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                shadow_svc.record_scan_observations,
+                scan_id=job["scan_id"],
+                now=job["now"],
+                published_radar=job["published_radar"],
+                pre_ignition_coils=job["pre_ignition_coils"],
+                stage1_candles_1h=job["stage1_candles_1h"],
+                recent_episodes=recent_eps,
+                blocked_radar_pairs=job["blocked_radar_pairs"],
+                all_verified_longs=job["all_verified_longs"],
+            ),
+            timeout=1.0,
+        )
+
+
 async def _do_crypto_screen(
     mode: str = "all",
     min_score: float = 50.0,
     max_symbols: int = 320,
 ) -> dict[str, Any]:
     global _screener_cache, _cache_timestamp, _is_refreshing
+    shadow_job: dict[str, Any] = {}
     async with _scan_execution_lock:
-        return await _do_crypto_screen_locked(
+        result = await _do_crypto_screen_locked(
             mode=mode,
             min_score=min_score,
             max_symbols=max_symbols,
+            shadow_out=shadow_job,
         )
+    if shadow_job:
+        asyncio.create_task(_flush_core_shadow_observations(shadow_job))
+    return result
 
 
 async def _do_crypto_screen_locked(
     mode: str = "all",
     min_score: float = 50.0,
     max_symbols: int = 320,
+    shadow_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     global _screener_cache, _cache_timestamp, _is_refreshing, _cached_instruments
     global _episode_roster, _episode_policy_version, _episode_macro_narrative
@@ -1297,6 +1353,22 @@ async def _do_crypto_screen_locked(
                     timeout=10.0,
                 )
             auto_watch_synced = True
+            if shadow_out is not None:
+                shadow_out.update(
+                    {
+                        "runtime": runtime,
+                        "scan_id": run.receipt.scan_id,
+                        "now": now,
+                        "published_radar": list(final_opps),
+                        "pre_ignition_coils": list(pre_ignition_coils),
+                        "stage1_candles_1h": dict(getattr(run, "stage1_candles_1h", None) or {}),
+                        "blocked_radar_pairs": dict(blocked_radar_pairs),
+                        "all_verified_longs": [
+                            o for o in opps_list
+                            if str(o.get("direction", "")).lower() == "long"
+                        ],
+                    }
+                )
         except Exception:
             logging.getLogger(__name__).exception("Auto-watchlist post-scan sync/refresh failed")
 
@@ -1727,12 +1799,26 @@ async def _refresh_auto_watchlist_on_15m_tick(runtime: Runtime) -> bool:
             timeout=12.0,
         )
         _signal_telegram_watchlist()
+        await _grade_pending_shadow_t2_runners(runtime)
         return True
     except asyncio.CancelledError:
         raise
     except Exception:
         logging.getLogger(__name__).warning("15m Auto-Watchlist trigger refresh failed", exc_info=False)
         return False
+
+
+async def _grade_pending_shadow_t2_runners(runtime: Runtime) -> int:
+    """Expire aged runner rows locally. Scout grades runners using its own captured candles."""
+    if _scan_execution_lock.locked():
+        return 0
+    with contextlib.suppress(Exception):
+        shadow_svc = _get_shadow_experiments_service(runtime)
+        return await asyncio.wait_for(
+            asyncio.to_thread(shadow_svc.expire_unrecoverable_t2_runners, now=datetime.now(UTC)),
+            timeout=0.75,
+        )
+    return 0
 
 
 async def _kinetic_scout_loop() -> None:
@@ -1756,6 +1842,7 @@ async def _kinetic_scout_loop() -> None:
                         scan_lock=_scan_execution_lock,
                         publish=_merge_scout_promotions,
                         spot_market=runtime.spot_market,
+                        shadow_experiments=_get_shadow_experiments_service(runtime),
                     )
                 scheduled_at = datetime.fromtimestamp(next_q, tz=UTC)
                 try:
@@ -2209,6 +2296,7 @@ async def get_auto_watchlist(
             days=bounded_days,
             live_radar_symbols=live_syms,
             early_recovery_enabled=rec_enabled,
+            g2_supported_families=_g2_supported_families_for(active_settings),
         )
         if refresh_warning is not None:
             payload["refresh_warning"] = refresh_warning
@@ -2241,6 +2329,22 @@ async def get_auto_watchlist(
         raise
     except Exception as exc:
         return _build_payload(refresh_warning=f"{type(exc).__name__}: {exc}")
+
+
+@portal_router.get("/screener/shadow-experiments")
+async def get_shadow_experiments(
+    days: int = 14,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read-only summary and receipts for isolated shadow experiments (zero exchange calls)."""
+    bounded_days = max(1, min(30, days))
+    bounded_limit = max(1, min(200, limit))
+    service = _get_shadow_experiments_service()
+    return await asyncio.to_thread(
+        service.build_summary,
+        days=bounded_days,
+        limit=bounded_limit,
+    )
 
 
 @portal_router.post("/alerts/telegram/test")

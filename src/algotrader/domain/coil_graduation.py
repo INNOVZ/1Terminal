@@ -314,10 +314,13 @@ def graduate_coil_futures(
     use_breakout_shelf_stop: bool = False,
     include_recovery_family: bool = False,
     staging_episode_id: str | None = None,
+    allowed_families_override: frozenset[SetupLabel] | None = None,
 ) -> CryptoOpportunity | None:
     """Futures-native bounded 15m coil graduation with optional Spot corroboration."""
     allowed_families = (
-        RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES
+        allowed_families_override
+        if allowed_families_override is not None
+        else (RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES)
     )
     if (
         opp.direction is not Direction.LONG
@@ -449,6 +452,7 @@ def graduate_staged_episode_futures(
     top_gainer_symbols: frozenset[str] = frozenset(),
     use_breakout_shelf_stop: bool = True,
     include_recovery_family: bool = False,
+    allowed_families_override: frozenset[SetupLabel] | None = None,
 ) -> CryptoOpportunity | None:
     """Fresh, fail-closed breakout qualification of a frozen WATCHLIST episode.
 
@@ -482,7 +486,9 @@ def graduate_staged_episode_futures(
     if episode.symbol in top_gainer_symbols:
         return None
     allowed_families = (
-        RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES
+        allowed_families_override
+        if allowed_families_override is not None
+        else (RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES)
     )
     if current.setup_label not in allowed_families:
         return None
@@ -607,4 +613,5 @@ def graduate_staged_episode_futures(
         use_breakout_shelf_stop=use_breakout_shelf_stop,
         include_recovery_family=include_recovery_family,
         staging_episode_id=episode.episode_id,
+        allowed_families_override=allowed_families_override,
     )

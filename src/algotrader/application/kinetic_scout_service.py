@@ -25,6 +25,10 @@ from uuid import uuid4
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
 from algotrader.application.crypto_screener import CryptoOpportunityScreener
 from algotrader.application.scan_recording import MacroContextSource
+from algotrader.application.shadow_experiments_service import (
+    T2_ENROLLMENT_KEY,
+    ShadowExperimentsService,
+)
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
 from algotrader.domain.coil_graduation import (
@@ -35,7 +39,7 @@ from algotrader.domain.coil_graduation import (
     confirmed_coil_cross_and_hold,
     graduate_staged_episode_futures,
 )
-from algotrader.domain.crypto_screener_models import ScreenerMode
+from algotrader.domain.crypto_screener_models import ScreenerMode, SetupLabel
 from algotrader.domain.discovery_selection import scout_features, scout_selection
 from algotrader.domain.models import (
     Candle,
@@ -52,6 +56,7 @@ from algotrader.domain.screener_policy import (
     publication_rejection_reasons,
     screening_policy_version_for,
 )
+from algotrader.domain.shadow_experiments import evaluate_momentum_emerging_g2_shadow
 from algotrader.domain.spot_lead import SpotLeadEvidence, assess_spot_lead
 
 SCOUT_MAX_SYMBOLS = 48
@@ -120,6 +125,7 @@ class KineticScoutService:
         ] | None = None,
         spot_market: MarketDataPort | None = None,
         clock: Callable[[], datetime] | None = None,
+        shadow_experiments: ShadowExperimentsService | None = None,
     ) -> None:
         self._settings = settings
         self._market = market
@@ -135,6 +141,7 @@ class KineticScoutService:
         self._spot_registry_at: datetime | None = None
         self._clock = clock
         self._last_started_slot: datetime | None = None
+        self._shadow_experiments = shadow_experiments
 
     def _live_now(self) -> datetime:
         return self._clock().astimezone(UTC) if self._clock is not None else datetime.now(UTC)
@@ -196,6 +203,9 @@ class KineticScoutService:
                 "promoted_count": 0,
             }
 
+        pending_shadow_receipts: list[dict[str, Any]] = []
+        captured_bars_for_t2_grading: dict[str, Sequence[Candle]] = {}
+        tick_result: dict[str, Any]
         async with self._scan_lock:
             all_insts = await asyncio.wait_for(self._market.instruments(), timeout=6.0)
             trading_insts = [i for i in all_insts if i.trading]
@@ -245,7 +255,22 @@ class KineticScoutService:
             family_names = {family.value for family in families}
             coil_triggers: dict[str, Decimal] = {}
             coil_episodes: dict[str, AutoWatchEpisode] = {}
+            shadow_me_episodes: dict[str, AutoWatchEpisode] = {}
             for ep in episodes:
+                if (
+                    ep.status is AutoWatchStatus.WATCHLIST
+                    and ep.direction == "long"
+                    and ep.setup_label == SetupLabel.MOMENTUM_EMERGING_LONG.value
+                    and ep.published_at <= ref_now < ep.expires_at
+                    and ep.graduation_count == 0
+                    and ep.symbol in inst_by_sym
+                    and ep.symbol != btc_inst.id.symbol
+                    and ep.symbol not in shadow_me_episodes
+                    and ep.trigger_price is not None
+                    and ep.trigger_price.is_finite()
+                    and ep.trigger_price > 0
+                ):
+                    shadow_me_episodes[ep.symbol] = ep
                 if (
                     ep.status is not AutoWatchStatus.WATCHLIST
                     or ep.direction != "long"
@@ -290,6 +315,7 @@ class KineticScoutService:
             sem_15m = asyncio.Semaphore(10)
             ignited_candidates: list[tuple[Decimal, Decimal, Instrument]] = []
             trigger_bars: dict[str, Sequence[Candle]] = {}
+            checked_bars_15m: dict[str, Sequence[Candle]] = {}
 
             blocked_reasons: Counter[str] = Counter()
 
@@ -303,12 +329,13 @@ class KineticScoutService:
                         req_limit = 97
                         if ep_for_sym is not None and self._settings.coil_trigger_15m_shelf_stop_enabled:
                             age_bars = max(0, int((ref_now - ep_for_sym.published_at).total_seconds() // 900)) + 6
-                            if age_bars > 97:
+                            if age_bars > req_limit:
                                 req_limit = min(200, age_bars)
                         raw_bars = await asyncio.wait_for(
                             self._market.candles(inst, "15m", req_limit), timeout=5.0
                         )
                         bars = [c for c in raw_bars if c.closed and c.closed_at <= ref_now][-req_limit:]
+                        checked_bars_15m[inst.id.symbol] = bars
                         est_weight += 1 if req_limit < 100 else 2
                         self._seen_at[inst.id.symbol] = ref_now
                         feats = scout_features(bars[-96:], btc_15m, ref_now)
@@ -385,10 +412,31 @@ class KineticScoutService:
                             trigger_context[inst.id.symbol] = (trigger_bars[inst.id.symbol],evidence,coil_triggers[inst.id.symbol])
                 await asyncio.gather(*(spot_context(i) for i in top_ignited))
 
+            captured_bars_for_t2_grading = dict(checked_bars_15m)
             if not top_ignited or self._derivatives is None:
                 if top_ignited:
                     blocked_reasons["derivatives_port_unavailable"] += len(top_ignited)
-                return {
+                if self._shadow_experiments is not None:
+                    me_in_top_early = [inst for inst in top_ignited if inst.id.symbol in shadow_me_episodes]
+                    zero_scan_id = f"scout-{uuid4()}"
+                    pending_shadow_receipts.append(
+                        {
+                            "experiment": "momentum_emerging_g2_coverage",
+                            "episode_id": "tick_coverage",
+                            "scan_id": zero_scan_id,
+                            "symbol": "*",
+                            "origin_lane": "WATCHLIST_COIL",
+                            "setup_label": SetupLabel.MOMENTUM_EMERGING_LONG.value,
+                            "payload": {
+                                "publication_enabled": False,
+                                "me_watchlist_eligible": len(shadow_me_episodes),
+                                "me_in_top_ignited": len(me_in_top_early),
+                                "me_evaluated": 0,
+                            },
+                            "recorded_at": ref_now,
+                        }
+                    )
+                tick_result = {
                     "status": "ok",
                     "at": ref_now.isoformat(),
                     "scouted_count": len(chosen_insts),
@@ -402,246 +450,363 @@ class KineticScoutService:
                     "blocked_reasons": dict(blocked_reasons),
                     "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
+            else:
+                # 3. Evaluate ONLY the <= 6 ignited symbols + BTC through full 5/5 Stage-1 + Stage-2 Screener
+                subset_insts = [btc_inst, *top_ignited]
+                decision_now = ref_now
+                if self._settings.coil_trigger_15m_enabled or self._settings.coil_trigger_15m_futures_hold_enabled:
+                    # The 48-symbol prefilter may take time; re-check public quotes for the bounded deep pool.
+                    est_weight += 55
+                    refreshed = await asyncio.wait_for(self._market.quotes(subset_insts),timeout=6)
+                    quotes_by_sym.update({q.instrument_id.symbol:q for q in refreshed})
+                    decision_now = self._live_now()
+                subset_market = _SubsetScoutMarket(self._market, subset_insts, quotes_by_sym)
+                v33_settings = self._settings.model_copy(update={
+                    "kinetic_ignition_v33_enabled": True,
+                    # BTC is fetched as a benchmark, never an extra seventh deep candidate.
+                    "excluded_base_assets": tuple(sorted(set(self._settings.excluded_base_assets) | {"BTC"})),
+                })
+                async def decision_clock(_instrument: Instrument | None) -> datetime:
+                    return self._live_now()
 
-            # 3. Evaluate ONLY the <= 6 ignited symbols + BTC through full 5/5 Stage-1 + Stage-2 Screener
-            subset_insts = [btc_inst, *top_ignited]
-            decision_now = ref_now
-            if self._settings.coil_trigger_15m_enabled or self._settings.coil_trigger_15m_futures_hold_enabled:
-                # The 48-symbol prefilter may take time; re-check public quotes for the bounded deep pool.
-                est_weight += 55
-                refreshed = await asyncio.wait_for(self._market.quotes(subset_insts),timeout=6)
-                quotes_by_sym.update({q.instrument_id.symbol:q for q in refreshed})
-                decision_now = self._live_now()
-            subset_market = _SubsetScoutMarket(self._market, subset_insts, quotes_by_sym)
-            v33_settings = self._settings.model_copy(update={
-                "kinetic_ignition_v33_enabled": True,
-                # BTC is fetched as a benchmark, never an extra seventh deep candidate.
-                "excluded_base_assets": tuple(sorted(set(self._settings.excluded_base_assets) | {"BTC"})),
-            })
-            async def decision_clock(_instrument: Instrument | None) -> datetime:
-                return self._live_now()
-
-            screener = CryptoOpportunityScreener(
-                v33_settings,
-                self._macro_provider,
-                evaluated_at=decision_now,
-                feature_contract="discovery_v2",
-                coil_trigger_context=trigger_context,
-                recovery_clock=decision_clock,
-            )
-            ranked_24h = sorted(
-                (
-                    (q.price_change_pct_24h, s)
-                    for s, q in quotes_by_sym.items()
-                    if q.price_change_pct_24h is not None and q.quote_volume_24h >= Decimal("500000")
-                ),
-                reverse=True,
-            )
-            live_top10 = frozenset(s for chg, s in ranked_24h[:10] if chg is not None and chg >= Decimal("10.0"))
-
-            current_derivatives = _ScoutDerivatives(self._derivatives)
-            opps = await screener.screen(
-                subset_market,
-                derivatives_port=current_derivatives,
-                mode=ScreenerMode.ALL,
-                target_direction=Direction.LONG,
-                max_symbols=len(subset_insts),
-                enforce_quality=True,
-                top_gainer_symbols=live_top10,
-            )
-            s2_cnt = int(screener.scan_counts.get("stage2_derivatives_attempted", len(top_ignited)))
-            est_weight += len(top_ignited) * 5 + 2 + s2_cnt * 4
-            est_weight += int(screener.scan_counts.get("stage2_quote_refresh_requests",0)) * 55
-            futures_data_calls += s2_cnt * 2
-
-            promoted_dicts: list[dict[str, Any]] = []
-            promoted_symbols_set: set[str] = set()
-            policy_version = screening_policy_version_for(self._settings)
-            scan_id = f"scout-{uuid4()}"
-            published_at = (
-                self._live_now()
-                if (
-                    self._settings.coil_trigger_15m_enabled
-                    or self._settings.coil_trigger_15m_futures_hold_enabled
+                screener = CryptoOpportunityScreener(
+                    v33_settings,
+                    self._macro_provider,
+                    evaluated_at=decision_now,
+                    feature_contract="discovery_v2",
+                    coil_trigger_context=trigger_context,
+                    recovery_clock=decision_clock,
                 )
-                else ref_now
-            )
-            eligible_opps = list(opps)
-            current_staged = {
-                o.instrument.id: o for o in opps if o.publication_lane == "WATCHLIST_COIL"
-            }
-            already_radar = {
-                o.instrument.id.symbol
-                for o in eligible_opps
-                if o.publication_lane == "ON_RADAR"
-            }
-            if (
-                self._settings.coil_trigger_15m_futures_hold_enabled
-                and self._settings.coil_trigger_15m_shelf_stop_enabled
-                and trigger_context
-            ):
-                for inst in top_ignited:
-                    sym = inst.id.symbol
-                    if sym in already_radar or sym not in trigger_context or sym not in coil_episodes:
-                        continue
-                    current = current_staged.get(inst.id)
+                ranked_24h = sorted(
+                    (
+                        (q.price_change_pct_24h, s)
+                        for s, q in quotes_by_sym.items()
+                        if q.price_change_pct_24h is not None and q.quote_volume_24h >= Decimal("500000")
+                    ),
+                    reverse=True,
+                )
+                live_top10 = frozenset(s for chg, s in ranked_24h[:10] if chg is not None and chg >= Decimal("10.0"))
+
+                current_derivatives = _ScoutDerivatives(self._derivatives)
+                opps = await screener.screen(
+                    subset_market,
+                    derivatives_port=current_derivatives,
+                    mode=ScreenerMode.ALL,
+                    target_direction=Direction.LONG,
+                    max_symbols=len(subset_insts),
+                    enforce_quality=True,
+                    top_gainer_symbols=live_top10,
+                )
+                s2_cnt = int(screener.scan_counts.get("stage2_derivatives_attempted", len(top_ignited)))
+                est_weight += len(top_ignited) * 5 + 2 + s2_cnt * 4
+                est_weight += int(screener.scan_counts.get("stage2_quote_refresh_requests",0)) * 55
+                futures_data_calls += s2_cnt * 2
+
+                promoted_dicts: list[dict[str, Any]] = []
+                promoted_symbols_set: set[str] = set()
+                policy_version = screening_policy_version_for(self._settings)
+                scan_id = f"scout-{uuid4()}"
+                published_at = (
+                    self._live_now()
                     if (
-                        current is None
-                        or current.evaluated_at.tzinfo is None
-                        or current.evaluated_at < decision_now
-                        or current.direction is not Direction.LONG
-                        or current.setup_label.value != coil_episodes[sym].setup_label
-                        or len(current.checklist) != 5
-                        or not all(item[1] is True for item in current.checklist)
-                    ):
-                        blocked_reasons["current_graduation_gates_unverified"] += 1
-                        continue
-                    q_cur = quotes_by_sym.get(sym)
-                    if q_cur is None:
-                        blocked_reasons["missing_quote"] += 1
-                        continue
-                    bars_15m, spot_ev, _trig = trigger_context[sym]
-                    deriv_cur = current_derivatives.snapshots.get(inst.id)
-                    grad_now = self._live_now()
-                    grad_opp = graduate_staged_episode_futures(
-                        coil_episodes[sym],
-                        current,
-                        q_cur,
-                        bars_15m,
-                        deriv_cur,
-                        now=grad_now,
-                        evidence=spot_ev,
-                        top_gainer_symbols=live_top10,
-                        use_breakout_shelf_stop=True,
-                        include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
+                        self._settings.coil_trigger_15m_enabled
+                        or self._settings.coil_trigger_15m_futures_hold_enabled
                     )
-                    if grad_opp is None:
-                        if not q_cur.is_fresh_at(grad_now, max_age_seconds=60):
-                            blocked_reasons["stale_quote"] += 1
-                        elif deriv_cur is None or not deriv_cur.is_fresh_at(grad_now):
-                            blocked_reasons["derivatives_missing_or_stale"] += 1
-                        else:
-                            blocked_reasons["staged_graduation_rejected"] += 1
-                        continue
-                    rej = publication_rejection_reasons(
-                        grad_opp,
-                        top_gainer_symbols=live_top10,
-                        quote=q_cur,
-                        reference_at=grad_now,
-                    )
-                    if not rej:
-                        published_at = max(published_at, grad_now)
-                        eligible_opps.append(grad_opp)
-                        already_radar.add(sym)
-                    else:
-                        blocked_reasons.update(rej)
-
-            for opp in eligible_opps:
-                if opp.publication_lane != "ON_RADAR":
-                    continue
-                if opp.instrument.id.symbol in promoted_symbols_set:
-                    continue
-                if len(opp.checklist) != 5 or not all(item[1] is True for item in opp.checklist):
-                    continue
-                d = dict(opp.as_dict())
-                d["policy_version"] = policy_version
-                if self._settings.emerging_monitoring_enabled:
-                    from algotrader.domain.requalification import frozen_requalification_candidate
-
-                    demoted = next((ep for ep in episodes
-                        if ep.symbol == opp.instrument.id.symbol
-                        and ep.direction == "long"
-                        and ep.setup_label == "MOMENTUM_EMERGING_LONG"
-                        and ep.was_promoted_to_watchlist
-                        and ep.status is AutoWatchStatus.WATCHLIST), None)
-                    if demoted is not None:
-                        restored = frozen_requalification_candidate(demoted, d, published_at)
-                        if restored is None:
+                    else ref_now
+                )
+                eligible_opps = list(opps)
+                current_staged = {
+                    o.instrument.id: o for o in opps if o.publication_lane == "WATCHLIST_COIL"
+                }
+                already_radar = {
+                    o.instrument.id.symbol
+                    for o in eligible_opps
+                    if o.publication_lane == "ON_RADAR"
+                }
+                if (
+                    self._settings.coil_trigger_15m_futures_hold_enabled
+                    and self._settings.coil_trigger_15m_shelf_stop_enabled
+                    and trigger_context
+                ):
+                    for inst in top_ignited:
+                        sym = inst.id.symbol
+                        if sym in already_radar or sym not in trigger_context or sym not in coil_episodes:
                             continue
-                        d = restored
-                d["radar_origin"] = "fresh"
-                if not d.get("requalification_evidence"):
-                    d["origin_scan_id"] = scan_id
-                    d["first_seen_at"] = published_at.isoformat()
-                if opp.instrument.id.symbol in trigger_context:
-                    bars, evidence, trigger = trigger_context[opp.instrument.id.symbol]
-                    if evidence is not None:
-                        d["spot_flow_evidence"] = evidence.as_dict()
-                    d["coil_trigger_evidence"] = {"trigger":str(trigger),"closed_at":bars[-1].closed_at.isoformat(),
-                                                  "semantics":"Closed 15m confirmation; not an executed fill"}
-                d.setdefault("discovery_price", d.get("current_price"))
-                d["radar_status"] = "FRESH_COIL"
-                d["radar_status_label"] = "KINETIC BREAKOUT"
-                d["gates_passed"] = 5
-                d["gates_total"] = 5
-                d["failed_gates"] = []
-                d.setdefault("screening_policy_version", policy_version)
-                # ALFA v3.7 (P1-4): Record publication metadata + pre-fetch 1H chart candles so
-                # scout promotions never show legacy-episode warnings or empty charts in the UI.
-                if not d.get("requalification_evidence"):
-                    record_radar_publication(
-                        d,
-                        quotes_by_sym.get(opp.instrument.id.symbol),
-                        published_at,
-                        scan_id,
+                        current = current_staged.get(inst.id)
+                        if (
+                            current is None
+                            or current.evaluated_at.tzinfo is None
+                            or current.evaluated_at < decision_now
+                            or current.direction is not Direction.LONG
+                            or current.setup_label.value != coil_episodes[sym].setup_label
+                            or len(current.checklist) != 5
+                            or not all(item[1] is True for item in current.checklist)
+                        ):
+                            blocked_reasons["current_graduation_gates_unverified"] += 1
+                            continue
+                        q_cur = quotes_by_sym.get(sym)
+                        if q_cur is None:
+                            blocked_reasons["missing_quote"] += 1
+                            continue
+                        bars_15m, spot_ev, _trig = trigger_context[sym]
+                        deriv_cur = current_derivatives.snapshots.get(inst.id)
+                        grad_now = self._live_now()
+                        grad_opp = graduate_staged_episode_futures(
+                            coil_episodes[sym],
+                            current,
+                            q_cur,
+                            bars_15m,
+                            deriv_cur,
+                            now=grad_now,
+                            evidence=spot_ev,
+                            top_gainer_symbols=live_top10,
+                            use_breakout_shelf_stop=True,
+                            include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
+                        )
+                        if grad_opp is None:
+                            if not q_cur.is_fresh_at(grad_now, max_age_seconds=60):
+                                blocked_reasons["stale_quote"] += 1
+                            elif deriv_cur is None or not deriv_cur.is_fresh_at(grad_now):
+                                blocked_reasons["derivatives_missing_or_stale"] += 1
+                            else:
+                                blocked_reasons["staged_graduation_rejected"] += 1
+                            continue
+                        rej = publication_rejection_reasons(
+                            grad_opp,
+                            top_gainer_symbols=live_top10,
+                            quote=q_cur,
+                            reference_at=grad_now,
+                        )
+                        if not rej:
+                            published_at = max(published_at, grad_now)
+                            eligible_opps.append(grad_opp)
+                            already_radar.add(sym)
+                        else:
+                            blocked_reasons.update(rej)
+
+                if self._shadow_experiments is not None:
+                    me_in_top_ignited = [inst for inst in top_ignited if inst.id.symbol in shadow_me_episodes]
+                    me_candidates = [inst for inst in me_in_top_ignited if inst.id.symbol not in already_radar]
+                    coverage = {
+                        "me_watchlist_eligible": len(shadow_me_episodes),
+                        "me_in_top_ignited": len(me_in_top_ignited),
+                        "me_evaluated": len(me_candidates),
+                    }
+                    # Store exactly ONE coverage record per Scout tick (including 0-evaluation ticks)
+                    # so summary ratios never double-count per-candidate receipts.
+                    pending_shadow_receipts.append(
+                        {
+                            "experiment": "momentum_emerging_g2_coverage",
+                            "episode_id": "tick_coverage",
+                            "scan_id": scan_id,
+                            "symbol": "*",
+                            "origin_lane": "WATCHLIST_COIL",
+                            "setup_label": SetupLabel.MOMENTUM_EMERGING_LONG.value,
+                            "payload": {
+                                "publication_enabled": False,
+                                **coverage,
+                            },
+                            "recorded_at": ref_now,
+                        }
+                    )
+                    for inst in me_candidates:
+                        sym = inst.id.symbol
+                        with contextlib.suppress(Exception):
+                            shadow_res = evaluate_momentum_emerging_g2_shadow(
+                                shadow_me_episodes[sym],
+                                current_staged.get(inst.id),
+                                quotes_by_sym.get(sym),
+                                checked_bars_15m.get(sym, ()),
+                                current_derivatives.snapshots.get(inst.id),
+                                now=self._live_now(),
+                                top_gainer_symbols=live_top10,
+                                coverage=coverage,
+                            )
+                            pending_shadow_receipts.append(
+                                {
+                                    "experiment": "momentum_emerging_g2",
+                                    "episode_id": shadow_me_episodes[sym].episode_id,
+                                    "scan_id": scan_id,
+                                    "symbol": sym,
+                                    "origin_lane": shadow_me_episodes[sym].effective_origin_lane,
+                                    "setup_label": shadow_me_episodes[sym].setup_label,
+                                    "payload": shadow_res,
+                                    "recorded_at": ref_now,
+                                }
+                            )
+
+                for opp in eligible_opps:
+                    if opp.publication_lane != "ON_RADAR":
+                        continue
+                    if opp.instrument.id.symbol in promoted_symbols_set:
+                        continue
+                    if len(opp.checklist) != 5 or not all(item[1] is True for item in opp.checklist):
+                        continue
+                    d = dict(opp.as_dict())
+                    d["policy_version"] = policy_version
+                    if self._settings.emerging_monitoring_enabled:
+                        from algotrader.domain.requalification import (
+                            frozen_requalification_candidate,
+                        )
+
+                        demoted = next((ep for ep in episodes
+                            if ep.symbol == opp.instrument.id.symbol
+                            and ep.direction == "long"
+                            and ep.setup_label == "MOMENTUM_EMERGING_LONG"
+                            and ep.was_promoted_to_watchlist
+                            and ep.status is AutoWatchStatus.WATCHLIST), None)
+                        if demoted is not None:
+                            restored = frozen_requalification_candidate(demoted, d, published_at)
+                            if restored is None:
+                                continue
+                            d = restored
+                    d["radar_origin"] = "fresh"
+                    if not d.get("requalification_evidence"):
+                        d["origin_scan_id"] = scan_id
+                        d["first_seen_at"] = published_at.isoformat()
+                    if opp.instrument.id.symbol in trigger_context:
+                        bars, evidence, trigger = trigger_context[opp.instrument.id.symbol]
+                        if evidence is not None:
+                            d["spot_flow_evidence"] = evidence.as_dict()
+                        d["coil_trigger_evidence"] = {"trigger":str(trigger),"closed_at":bars[-1].closed_at.isoformat(),
+                                                      "semantics":"Closed 15m confirmation; not an executed fill"}
+                    d.setdefault("discovery_price", d.get("current_price"))
+                    d["radar_status"] = "FRESH_COIL"
+                    d["radar_status_label"] = "KINETIC BREAKOUT"
+                    d["gates_passed"] = 5
+                    d["gates_total"] = 5
+                    d["failed_gates"] = []
+                    d.setdefault("screening_policy_version", policy_version)
+                    # ALFA v3.7 (P1-4): Record publication metadata + pre-fetch 1H chart candles so
+                    # scout promotions never show legacy-episode warnings or empty charts in the UI.
+                    if not d.get("requalification_evidence"):
+                        record_radar_publication(
+                            d,
+                            quotes_by_sym.get(opp.instrument.id.symbol),
+                            published_at,
+                            scan_id,
+                        )
+                    else:
+                        d["radar_quote"] = radar_quote_snapshot(
+                            quotes_by_sym.get(opp.instrument.id.symbol), opp.instrument.id.symbol,
+                            published_at,
+                        )
+                    if not d.get("candles"):
+                        with contextlib.suppress(Exception):
+                            est_weight += 2
+                            raw_1h = await asyncio.wait_for(
+                                self._market.candles(opp.instrument, "1h", 250),
+                                timeout=3.0,
+                            )
+                            d["candles"] = [
+                                {
+                                    "time": int(c.closed_at.timestamp()),
+                                    "open": float(c.open),
+                                    "high": float(c.high),
+                                    "low": float(c.low),
+                                    "close": float(c.close),
+                                    "volume": float(c.volume),
+                                }
+                                for c in raw_1h
+                                if c.closed
+                            ]
+                    promoted_symbols_set.add(opp.instrument.id.symbol)
+                    promoted_dicts.append(d)
+
+                qualified_count = len(promoted_dicts)
+                if promoted_dicts and self._publish is not None:
+                    promoted_dicts, publication_blocks = await self._publish(promoted_dicts, published_at, scan_id)
+                    blocked_reasons.update(publication_blocks)
+                elif promoted_dicts:
+                    await asyncio.to_thread(
+                        self._auto_watchlist.sync_from_scan,
+                        published_opportunities=promoted_dicts,
+                        radar_events=[],
+                        now=published_at,
+                        scan_id=scan_id,
+                        incremental=True,
+                    )
+                if promoted_dicts and self._on_promoted is not None:
+                    await self._on_promoted(promoted_dicts, published_at, scan_id)
+
+                if self._shadow_experiments is not None and promoted_dicts:
+                    for p in promoted_dicts:
+                        if str(p.get("direction", "long")).lower() != "long":
+                            continue
+                        sym = str(p.get("symbol") or "").upper().strip()
+                        if not sym:
+                            continue
+                        raw_sig = p.get("radar_signal")
+                        sig_map = raw_sig if isinstance(raw_sig, dict) else {}
+                        ep_id = str(sig_map.get("episode_id") or f"{scan_id}:{sym}")
+                        targets = list(p.get("suggested_targets") or ())
+                        sig_px = sig_map.get("price") or p.get("current_price")
+                        is_g2 = sym in coil_episodes or bool(p.get("coil_graduation_evidence"))
+                        pending_shadow_receipts.append(
+                            {
+                                "experiment": "radar_t2_runner",
+                                "episode_id": ep_id,
+                                "scan_id": T2_ENROLLMENT_KEY,
+                                "symbol": sym,
+                                "origin_lane": "WATCHLIST_COIL" if is_g2 else "ON_RADAR",
+                                "setup_label": str(p.get("setup_label") or "UNKNOWN"),
+                                "payload": {
+                                    "publication_enabled": False,
+                                    "origin_lane": "WATCHLIST_COIL" if is_g2 else "ON_RADAR",
+                                    "route_stage": "G2_GRADUATED" if is_g2 else "DIRECT_RADAR",
+                                    "enrollment_scan_id": scan_id,
+                                    "published_at": published_at.isoformat(),
+                                    "bracket": {
+                                        "signal_price": float(sig_px) if sig_px is not None else None,
+                                        "stop_price": float(p["suggested_stop"]) if p.get("suggested_stop") is not None else None,
+                                        "target_1": float(targets[0]) if len(targets) >= 1 else None,
+                                        "target_2": float(targets[1]) if len(targets) >= 2 else None,
+                                    },
+                                    "grading": None,
+                                },
+                                "recorded_at": published_at,
+                            }
+                        )
+
+                tick_result = {
+                    "status": "ok",
+                    "at": ref_now.isoformat(),
+                    "scan_id": scan_id,
+                    "scouted_count": len(chosen_insts),
+                    "ignited_count": len(top_ignited),
+                    "qualified_count": qualified_count,
+                    "promoted_count": len(promoted_dicts),
+                    "promoted_symbols": [str(p["symbol"]) for p in promoted_dicts],
+                    "estimated_fapi_weight": est_weight,
+                    "futures_data_calls": futures_data_calls,
+                    "estimated_spot_weight": spot_weight,
+                    "confirmed_trigger_contexts": len(trigger_context),
+                    "confirmed_crosses": len(trigger_bars),
+                    "blocked_reasons": dict(blocked_reasons),
+                    "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
+                }
+
+        # Flush shadow receipts + grade pending T2 runners STRICTLY OUTSIDE `_scan_lock` and AFTER
+        # live publication in one bounded worker thread (reuses already-fetched 15m bars: 0 extra API calls).
+        if self._shadow_experiments is not None and (
+            pending_shadow_receipts or captured_bars_for_t2_grading
+        ):
+            shadow_svc = self._shadow_experiments
+
+            def _flush_shadow_post_lock() -> None:
+                if pending_shadow_receipts:
+                    shadow_svc.record_receipts_batch(pending_shadow_receipts)
+                if captured_bars_for_t2_grading:
+                    shadow_svc.grade_pending_t2_runners(
+                        captured_bars_for_t2_grading,
+                        now=ref_now,
                     )
                 else:
-                    d["radar_quote"] = radar_quote_snapshot(
-                        quotes_by_sym.get(opp.instrument.id.symbol), opp.instrument.id.symbol,
-                        published_at,
-                    )
-                if not d.get("candles"):
-                    with contextlib.suppress(Exception):
-                        est_weight += 2
-                        raw_1h = await asyncio.wait_for(
-                            self._market.candles(opp.instrument, "1h", 250),
-                            timeout=3.0,
-                        )
-                        d["candles"] = [
-                            {
-                                "time": int(c.closed_at.timestamp()),
-                                "open": float(c.open),
-                                "high": float(c.high),
-                                "low": float(c.low),
-                                "close": float(c.close),
-                                "volume": float(c.volume),
-                            }
-                            for c in raw_1h
-                            if c.closed
-                        ]
-                promoted_symbols_set.add(opp.instrument.id.symbol)
-                promoted_dicts.append(d)
+                    shadow_svc.expire_unrecoverable_t2_runners(now=ref_now)
 
-            qualified_count = len(promoted_dicts)
-            if promoted_dicts and self._publish is not None:
-                promoted_dicts, publication_blocks = await self._publish(promoted_dicts, published_at, scan_id)
-                blocked_reasons.update(publication_blocks)
-            elif promoted_dicts:
-                await asyncio.to_thread(
-                    self._auto_watchlist.sync_from_scan,
-                    published_opportunities=promoted_dicts,
-                    radar_events=[],
-                    now=published_at,
-                    scan_id=scan_id,
-                    incremental=True,
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.to_thread(_flush_shadow_post_lock),
+                    timeout=0.75,
                 )
-            if promoted_dicts and self._on_promoted is not None:
-                await self._on_promoted(promoted_dicts, published_at, scan_id)
-
-            return {
-                "status": "ok",
-                "at": ref_now.isoformat(),
-                "scan_id": scan_id,
-                "scouted_count": len(chosen_insts),
-                "ignited_count": len(top_ignited),
-                "qualified_count": qualified_count,
-                "promoted_count": len(promoted_dicts),
-                "promoted_symbols": [str(p["symbol"]) for p in promoted_dicts],
-                "estimated_fapi_weight": est_weight,
-                "futures_data_calls": futures_data_calls,
-                "estimated_spot_weight": spot_weight,
-                "confirmed_trigger_contexts": len(trigger_context),
-                "confirmed_crosses": len(trigger_bars),
-                "blocked_reasons": dict(blocked_reasons),
-                "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
-            }
+        return tick_result
