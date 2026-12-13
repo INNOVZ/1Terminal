@@ -27,6 +27,7 @@ from algotrader.application.early_recovery import recovery_publication_inputs_cu
 from algotrader.application.kinetic_scout_service import KineticScoutService
 from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
 from algotrader.application.radar_service import reconcile_radar_cohort
+from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
 from algotrader.application.shadow_experiments_service import ShadowExperimentsService
 from algotrader.application.symbol_insights import (
     InsightsBusy,
@@ -87,6 +88,8 @@ _watchlist_service = WatchlistService()
 _auto_watchlist_service: AutoWatchlistService | None = None
 _auto_watchlist_backfilled: bool = False
 _shadow_experiments_service: ShadowExperimentsService | None = None
+_st2_shadow_service: RankedST2ShadowService | None = None
+_st2_shadow_task_lock = asyncio.Lock()
 _short_watch_lock = asyncio.Lock()
 _short_watch_service: TopGainerShortWatchService | None = None
 _pbu_watch_lock = asyncio.Lock()
@@ -140,6 +143,16 @@ def _get_shadow_experiments_service(runtime: Runtime | None = None) -> ShadowExp
         db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
         _shadow_experiments_service = ShadowExperimentsService(db_path)
     return _shadow_experiments_service
+
+
+def _get_st2_shadow_service(runtime: Runtime | None = None) -> RankedST2ShadowService:
+    global _st2_shadow_service
+    settings = runtime.settings if runtime is not None else load_settings()
+    if _st2_shadow_service is None:
+        raw_db_path = getattr(settings, "state_db_path", None)
+        db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
+        _st2_shadow_service = RankedST2ShadowService(db_path)
+    return _st2_shadow_service
 
 
 def _g2_supported_families_for(settings: Settings) -> frozenset[str]:
@@ -743,6 +756,24 @@ async def _flush_core_shadow_observations(job: dict[str, Any]) -> None:
         )
 
 
+async def _observe_st2_shadow_from_archive(runtime: Runtime, scan_id: str) -> None:
+    """Observe a completed scan archive with `ranked-st2-observer-v2` off-lock and off-thread.
+
+    Zero extra Binance calls, zero live Radar/Watchlist writes, zero impact on `_scan_execution_lock`.
+    """
+    with contextlib.suppress(Exception):
+        async with _st2_shadow_task_lock:
+            st2_svc = _get_st2_shadow_service(runtime)
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    st2_svc.observe_archived_scan,
+                    runtime.settings.research_archive_dir,
+                    scan_id,
+                ),
+                timeout=15.0,
+            )
+
+
 async def _do_crypto_screen(
     mode: str = "all",
     min_score: float = 50.0,
@@ -757,8 +788,15 @@ async def _do_crypto_screen(
             max_symbols=max_symbols,
             shadow_out=shadow_job,
         )
-    if shadow_job:
+    if shadow_job.get("scan_id"):
         asyncio.create_task(_flush_core_shadow_observations(shadow_job))
+    if shadow_job.get("st2_scan_id") and shadow_job.get("st2_runtime") is not None:
+        asyncio.create_task(
+            _observe_st2_shadow_from_archive(
+                shadow_job["st2_runtime"],
+                str(shadow_job["st2_scan_id"]),
+            )
+        )
     return result
 
 
@@ -1392,6 +1430,10 @@ async def _do_crypto_screen_locked(
                 preserve_scan_ids=pinned_scan_ids,
                 exclude_pinned_from_count=True,
             )
+
+        if shadow_out is not None and getattr(run.receipt, "scan_id", None):
+            shadow_out["st2_runtime"] = runtime
+            shadow_out["st2_scan_id"] = run.receipt.scan_id
 
         _signal_telegram_radar(include_watchlist=auto_watch_synced)
         return result
@@ -2340,6 +2382,22 @@ async def get_shadow_experiments(
     bounded_days = max(1, min(30, days))
     bounded_limit = max(1, min(200, limit))
     service = _get_shadow_experiments_service()
+    return await asyncio.to_thread(
+        service.build_summary,
+        days=bounded_days,
+        limit=bounded_limit,
+    )
+
+
+@portal_router.get("/screener/st2-shadow")
+async def get_st2_shadow(
+    days: int = 14,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Private read-only summary for archive-only `ranked-st2-observer-v2` paired shadow."""
+    bounded_days = max(1, min(30, days))
+    bounded_limit = max(1, min(200, limit))
+    service = _get_st2_shadow_service()
     return await asyncio.to_thread(
         service.build_summary,
         days=bounded_days,
