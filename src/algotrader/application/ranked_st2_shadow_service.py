@@ -26,18 +26,22 @@ from typing import Any
 
 from algotrader.application.ranked_st2_observer import (
     ARMS,
+    HORIZON_HOURS,
     POLICY_VERSION,
     RankedST2Observer,
     _is_non_crypto_pegged,
 )
-from algotrader.domain.models import Quote, Venue
+from algotrader.domain.models import Candle, Instrument, Quote, Venue
 from algotrader.domain.scan_observations import ScanRecord
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 
 ST2_SHADOW_SCHEMA_VERSION = "atlas-st2-shadow-v1"
+ST2_MOMENTUM_SCHEMA_VERSION = "atlas-st2-momentum-v1"
 ST2_SHADOW_SQLITE_TIMEOUT_SECONDS = 0.5
 ST2_SHADOW_RETENTION_DAYS = 30
 ST2_SHADOW_MAX_ROWS = 2000
+ST2_EPISODE_MAX_ROWS = 500
+ST2_ROUND_TRIP_COST_RATE = 0.0024
 CANONICAL_BOARD_MIN_VOLUME = Decimal("5000000")
 CANONICAL_BOARD_MIN_RETURN_PCT = Decimal("10")
 
@@ -114,6 +118,62 @@ def _quote_book_snapshot(quote: Quote | None) -> dict[str, Any] | None:
     }
 
 
+def _extract_archived_closed_1h_candles(record: ScanRecord) -> dict[str, list[Candle]]:
+    """Extract sorted closed 1h USD-M candles already archived in `ScanRecord` (0 network calls)."""
+    decision = record.completed_at.astimezone(UTC)
+    by_symbol: dict[str, list[Candle]] = {}
+    for call in record.inputs:
+        if call.error or call.method != "candles" or not isinstance(call.result, (list, tuple)):
+            continue
+        if str(call.arguments.get("interval")) != "1h":
+            continue
+        inst = call.arguments.get("instrument")
+        if not isinstance(inst, Instrument) or inst.id.venue is not Venue.BINANCE_USDM:
+            continue
+        closed = [
+            c
+            for c in call.result
+            if isinstance(c, Candle)
+            and c.closed
+            and c.opened_at.tzinfo is not None
+            and c.closed_at.tzinfo is not None
+            and c.closed_at <= decision
+            and all(p.is_finite() and p > 0 for p in (c.open, c.high, c.low, c.close))
+            and c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high
+        ]
+        if not closed:
+            continue
+        sym = inst.id.symbol
+        prev = by_symbol.get(sym)
+        if prev is None or len(closed) > len(prev):
+            by_symbol[sym] = sorted(closed, key=lambda bar: bar.opened_at)
+    return by_symbol
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and abs(num) != float("inf") else None
+
+
+def _compute_net_r(entry_price: float, stop_price: float, exit_price: float) -> float | None:
+    risk = entry_price - stop_price
+    if entry_price <= 0.0 or risk <= 0.0 or exit_price <= 0.0:
+        return None
+    cost_r = (ST2_ROUND_TRIP_COST_RATE * entry_price) / risk
+    return round(((exit_price - entry_price) / risk) - cost_r, 4)
+
+
+def _compute_ret_pct(entry_price: float, price: float) -> float:
+    if entry_price <= 0.0 or price <= 0.0:
+        return 0.0
+    return round(((price - entry_price) / entry_price) * 100.0, 2)
+
+
 class RankedST2ShadowService:
     """Thread-safe, restart-durable SQLite service for archive-only ST2 v2 paired observation."""
 
@@ -178,7 +238,309 @@ class RankedST2ShadowService:
                 ON atlas_st2_shadow_observations (decision_at DESC)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS atlas_st2_episodes (
+                    episode_id TEXT PRIMARY KEY,
+                    policy_version TEXT NOT NULL,
+                    arm TEXT NOT NULL,
+                    scan_id TEXT NOT NULL,
+                    slot INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    decision_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    stop_price REAL NOT NULL,
+                    target_price REAL NOT NULL,
+                    stop_distance_pct REAL NOT NULL,
+                    rs6_pp REAL NOT NULL,
+                    delta_rs6_3h_pp REAL,
+                    return_6h_pct REAL NOT NULL,
+                    turnover_acceleration REAL,
+                    pool_size INTEGER NOT NULL DEFAULT 1,
+                    core_lane_in_scan TEXT,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    last_price REAL NOT NULL,
+                    last_observed_at TEXT NOT NULL,
+                    current_return_pct REAL NOT NULL DEFAULT 0.0,
+                    peak_mfe_pct REAL NOT NULL DEFAULT 0.0,
+                    worst_mae_pct REAL NOT NULL DEFAULT 0.0,
+                    resolved_at TEXT,
+                    resolved_price REAL,
+                    resolved_return_pct REAL,
+                    realized_net_r REAL,
+                    resolution_reason TEXT,
+                    coverage_note TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_st2_episodes_arm_decision
+                ON atlas_st2_episodes (arm, decision_at DESC)
+                """
+            )
+            self._backfill_episodes_from_observations(conn)
             conn.commit()
+
+    def _enroll_episode(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        arm: str,
+        scan_id: str,
+        slot: int,
+        decision_at_iso: str,
+        alert: dict[str, Any],
+        now_iso: str,
+    ) -> None:
+        sym = str(alert.get("symbol") or "").strip().upper()
+        entry = _safe_float(alert.get("ask_at_observation"))
+        stop = _safe_float(alert.get("structural_stop"))
+        target = _safe_float(alert.get("target_1_5r"))
+        if not sym or entry is None or stop is None or target is None or entry <= 0.0 or stop >= entry:
+            return
+        dec_dt = datetime.fromisoformat(decision_at_iso).astimezone(UTC)
+        exp_iso = (dec_dt + timedelta(hours=HORIZON_HOURS)).isoformat()
+        episode_id = f"{POLICY_VERSION}:{arm}:{slot}:{sym}"
+        stop_dist_pct = _safe_float(alert.get("stop_distance_pct"))
+        if stop_dist_pct is None:
+            stop_dist_pct = round(((entry - stop) / entry) * 100.0, 2)
+        rs6_pp = _safe_float(alert.get("rs6_pp")) or 0.0
+        delta_rs6 = _safe_float(alert.get("delta_rs6_3h_pp"))
+        ret6 = _safe_float(alert.get("return_6h_pct")) or 0.0
+        va = _safe_float(alert.get("turnover_acceleration"))
+        pool_size = int(alert.get("pool_size") or 1)
+        core_lane = str(alert["core_lane_in_scan"]) if alert.get("core_lane_in_scan") else None
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO atlas_st2_episodes (
+                episode_id, policy_version, arm, scan_id, slot, symbol,
+                decision_at, expires_at, entry_price, stop_price, target_price,
+                stop_distance_pct, rs6_pp, delta_rs6_3h_pp, return_6h_pct,
+                turnover_acceleration, pool_size, core_lane_in_scan,
+                status, last_price, last_observed_at, current_return_pct,
+                peak_mfe_pct, worst_mae_pct, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, 0.0, 0.0, 0.0, ?)
+            """,
+            (
+                episode_id,
+                POLICY_VERSION,
+                arm,
+                scan_id,
+                slot,
+                sym,
+                dec_dt.isoformat(),
+                exp_iso,
+                entry,
+                stop,
+                target,
+                stop_dist_pct,
+                round(rs6_pp, 2),
+                round(delta_rs6, 2) if delta_rs6 is not None else None,
+                round(ret6, 2),
+                round(va, 2) if va is not None else None,
+                pool_size,
+                core_lane,
+                entry,
+                dec_dt.isoformat(),
+                now_iso,
+            ),
+        )
+
+    def _backfill_episodes_from_observations(self, conn: sqlite3.Connection) -> None:
+        """Seed `atlas_st2_episodes` from existing observations once so deploy preserves recent history."""
+        obs_rows = conn.execute(
+            """
+            SELECT scan_id, decision_at, slot, payload_json, recorded_at
+            FROM atlas_st2_shadow_observations
+            WHERE rs6_symbol IS NOT NULL OR rotation_symbol IS NOT NULL
+            ORDER BY decision_at ASC
+            """
+        ).fetchall()
+        for row in obs_rows:
+            payload = json.loads(str(row["payload_json"]))
+            alerts = payload.get("alerts") or {}
+            if not isinstance(alerts, dict):
+                continue
+            for arm in ARMS:
+                alert = alerts.get(arm)
+                if isinstance(alert, dict):
+                    self._enroll_episode(
+                        conn,
+                        arm=arm,
+                        scan_id=str(row["scan_id"]),
+                        slot=int(row["slot"]),
+                        decision_at_iso=str(row["decision_at"]),
+                        alert=alert,
+                        now_iso=str(row["recorded_at"]),
+                    )
+
+    def _update_active_episodes_from_record(
+        self,
+        conn: sqlite3.Connection,
+        record: ScanRecord,
+        board_quotes: dict[str, Quote],
+        decision_dt: datetime,
+        now_utc: datetime,
+    ) -> None:
+        """Update active ST2 24h brackets strictly from archived candles/quotes (0 network calls)."""
+        active_rows = conn.execute(
+            """
+            SELECT episode_id, symbol, decision_at, expires_at, entry_price, stop_price,
+                   target_price, last_price, last_observed_at, peak_mfe_pct, worst_mae_pct
+            FROM atlas_st2_episodes
+            WHERE status = 'ACTIVE'
+            ORDER BY decision_at ASC
+            """
+        ).fetchall()
+        if not active_rows:
+            return
+        archived_1h = _extract_archived_closed_1h_candles(record)
+        now_iso = now_utc.isoformat()
+
+        for row in active_rows:
+            sym = str(row["symbol"])
+            dec_dt = datetime.fromisoformat(str(row["decision_at"])).astimezone(UTC)
+            exp_dt = datetime.fromisoformat(str(row["expires_at"])).astimezone(UTC)
+            entry = float(row["entry_price"])
+            stop = float(row["stop_price"])
+            target = float(row["target_price"])
+            last_px = float(row["last_price"])
+            last_obs_dt = datetime.fromisoformat(str(row["last_observed_at"])).astimezone(UTC)
+            peak_mfe = float(row["peak_mfe_pct"])
+            worst_mae = float(row["worst_mae_pct"])
+
+            status = "ACTIVE"
+            resolved_at: str | None = None
+            resolved_px: float | None = None
+            resolution_reason: str | None = None
+            coverage_note: str | None = None
+            expiry_bar_close: float | None = None
+            expiry_bar_at: datetime | None = None
+
+            bars = archived_1h.get(sym, [])
+            eligible_bars = [
+                b for b in bars if b.opened_at >= dec_dt and b.opened_at < exp_dt
+            ]
+            for bar in eligible_bars:
+                o = float(bar.open)
+                h = float(bar.high)
+                lo = float(bar.low)
+                cl = float(bar.close)
+                peak_mfe = max(peak_mfe, _compute_ret_pct(entry, h))
+                worst_mae = min(worst_mae, _compute_ret_pct(entry, lo))
+                last_px = cl
+                if bar.closed_at > last_obs_dt:
+                    last_obs_dt = bar.closed_at
+                if bar.closed_at <= exp_dt + timedelta(seconds=60):
+                    expiry_bar_close = cl
+                    expiry_bar_at = bar.closed_at
+
+                if o <= stop:
+                    status = "STOP_BREACHED"
+                    resolved_px = o
+                    resolved_at = bar.opened_at.isoformat()
+                    resolution_reason = "stop_gap_1h_open"
+                    break
+                if lo <= stop:
+                    status = "STOP_BREACHED"
+                    resolved_px = stop
+                    resolved_at = bar.closed_at.isoformat()
+                    resolution_reason = "stop_breached_1h_bar"
+                    break
+                if h >= target:
+                    status = "TARGET_REACHED"
+                    resolved_px = target
+                    resolved_at = bar.closed_at.isoformat()
+                    resolution_reason = "target_1_5r_reached_1h_bar"
+                    break
+
+            quote = board_quotes.get(sym)
+            if (
+                status == "ACTIVE"
+                and quote is not None
+                and quote.is_valid_book
+                and quote.observed_at.tzinfo is not None
+            ):
+                q_obs = quote.observed_at.astimezone(UTC)
+                q_px = float(quote.last)
+                if q_px > 0.0 and dec_dt < q_obs <= exp_dt:
+                    peak_mfe = max(peak_mfe, _compute_ret_pct(entry, q_px))
+                    worst_mae = min(worst_mae, _compute_ret_pct(entry, q_px))
+                    if q_obs >= last_obs_dt:
+                        last_px = q_px
+                        last_obs_dt = q_obs
+                    if q_px <= stop:
+                        status = "STOP_BREACHED"
+                        resolved_px = q_px
+                        resolved_at = q_obs.isoformat()
+                        resolution_reason = "stop_breached_live_quote"
+                    elif q_px >= target:
+                        status = "TARGET_REACHED"
+                        resolved_px = q_px
+                        resolved_at = q_obs.isoformat()
+                        resolution_reason = "target_1_5r_reached_live_quote"
+
+            if status == "ACTIVE" and decision_dt >= exp_dt:
+                status = "EXPIRED_24H"
+                resolved_at = exp_dt.isoformat()
+                if expiry_bar_close is not None and expiry_bar_at is not None:
+                    resolved_px = expiry_bar_close
+                    resolution_reason = "horizon_24h_closed_1h"
+                elif last_obs_dt > dec_dt:
+                    resolved_px = last_px
+                    resolution_reason = "horizon_24h_last_observed"
+                    coverage_note = "no_1h_bar_at_expiry_used_last_observed"
+                else:
+                    resolved_px = None
+                    resolution_reason = "horizon_24h_unobserved"
+                    coverage_note = "unobserved_pre_lifecycle_or_outside_selection"
+
+            cur_ret = _compute_ret_pct(entry, resolved_px if resolved_px is not None else last_px)
+            res_ret = _compute_ret_pct(entry, resolved_px) if resolved_px is not None else None
+            net_r = (
+                _compute_net_r(entry, stop, resolved_px)
+                if resolved_px is not None and status != "ACTIVE"
+                else None
+            )
+            conn.execute(
+                """
+                UPDATE atlas_st2_episodes
+                SET status = ?,
+                    last_price = ?,
+                    last_observed_at = ?,
+                    current_return_pct = ?,
+                    peak_mfe_pct = ?,
+                    worst_mae_pct = ?,
+                    resolved_at = ?,
+                    resolved_price = ?,
+                    resolved_return_pct = ?,
+                    realized_net_r = ?,
+                    resolution_reason = ?,
+                    coverage_note = ?,
+                    updated_at = ?
+                WHERE episode_id = ?
+                """,
+                (
+                    status,
+                    last_px,
+                    last_obs_dt.isoformat(),
+                    cur_ret,
+                    round(peak_mfe, 2),
+                    round(worst_mae, 2),
+                    resolved_at,
+                    resolved_px,
+                    res_ret,
+                    net_r,
+                    resolution_reason,
+                    coverage_note,
+                    now_iso,
+                    str(row["episode_id"]),
+                ),
+            )
 
     def _restore_observer(self, conn: sqlite3.Connection) -> RankedST2Observer:
         observer = RankedST2Observer()
@@ -335,9 +697,31 @@ class RankedST2ShadowService:
                     now_utc.isoformat(),
                 ),
             )
+            for arm_name, arm_alert in (("rs6", rs6_alert), ("rotation", rot_alert)):
+                if isinstance(arm_alert, dict):
+                    self._enroll_episode(
+                        conn,
+                        arm=arm_name,
+                        scan_id=record.scan_id,
+                        slot=int(payload["slot"]),
+                        decision_at_iso=str(payload["decision_at"]),
+                        alert=arm_alert,
+                        now_iso=now_utc.isoformat(),
+                    )
+            self._update_active_episodes_from_record(
+                conn,
+                record,
+                board_quotes,
+                record.completed_at.astimezone(UTC),
+                now_utc,
+            )
             cutoff = (now_utc - timedelta(days=ST2_SHADOW_RETENTION_DAYS)).isoformat()
             conn.execute(
                 "DELETE FROM atlas_st2_shadow_observations WHERE recorded_at < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM atlas_st2_episodes WHERE decision_at < ?",
                 (cutoff,),
             )
             conn.execute(
@@ -350,6 +734,17 @@ class RankedST2ShadowService:
                 )
                 """,
                 (ST2_SHADOW_MAX_ROWS,),
+            )
+            conn.execute(
+                """
+                DELETE FROM atlas_st2_episodes
+                WHERE episode_id NOT IN (
+                    SELECT episode_id FROM atlas_st2_episodes
+                    ORDER BY decision_at DESC
+                    LIMIT ?
+                )
+                """,
+                (ST2_EPISODE_MAX_ROWS,),
             )
             conn.commit()
             return payload
@@ -487,4 +882,190 @@ class RankedST2ShadowService:
             },
             "recent_alerts": recent_alerts,
             "recent_observations": recent_observations,
+        }
+
+    def build_momentum_feed(
+        self,
+        *,
+        days: int = 14,
+        limit: int = 50,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return public-safe read-only ST2 Momentum (Beta) lane feed (RS6 arm, 24h lifecycle)."""
+        ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = (ref_now - timedelta(days=max(1, min(30, days)))).isoformat()
+        with self._lock, self._connect() as conn:
+            latest_obs = conn.execute(
+                """
+                SELECT scan_id, decision_at, slot, status, selected_count, eligible_count, payload_json
+                FROM atlas_st2_shadow_observations
+                ORDER BY decision_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            veto_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM atlas_st2_shadow_observations
+                WHERE decision_at >= ? AND status = 'observed_btc_cascade_withheld'
+                """,
+                (cutoff,),
+            ).fetchone()
+            ep_rows = conn.execute(
+                """
+                SELECT episode_id, scan_id, slot, symbol, decision_at, expires_at,
+                       entry_price, stop_price, target_price, stop_distance_pct,
+                       rs6_pp, delta_rs6_3h_pp, return_6h_pct, turnover_acceleration,
+                       pool_size, core_lane_in_scan, status, last_price, last_observed_at,
+                       current_return_pct, peak_mfe_pct, worst_mae_pct,
+                       resolved_at, resolved_price, resolved_return_pct, realized_net_r,
+                       resolution_reason, coverage_note
+                FROM atlas_st2_episodes
+                WHERE arm = 'rs6' AND decision_at >= ?
+                ORDER BY decision_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        active: list[dict[str, Any]] = []
+        resolved: list[dict[str, Any]] = []
+        t1_hits = 0
+        stop_hits = 0
+        expired_hits = 0
+        measured_count = 0
+        positive_count = 0
+        cum_net_r = 0.0
+
+        for row in ep_rows:
+            dec_dt = datetime.fromisoformat(str(row["decision_at"])).astimezone(UTC)
+            exp_dt = datetime.fromisoformat(str(row["expires_at"])).astimezone(UTC)
+            rem_sec = max(0, int((exp_dt - ref_now).total_seconds()))
+            raw_status = str(row["status"])
+            display_status = (
+                "EXPIRED_PENDING_SCAN"
+                if raw_status == "ACTIVE" and ref_now >= exp_dt
+                else raw_status
+            )
+            item = {
+                "episode_id": str(row["episode_id"]),
+                "scan_id": str(row["scan_id"]),
+                "slot": int(row["slot"]),
+                "symbol": str(row["symbol"]),
+                "direction": "long",
+                "decision_at": dec_dt.isoformat(),
+                "expires_at": exp_dt.isoformat(),
+                "remaining_seconds": rem_sec,
+                "entry_price": float(row["entry_price"]),
+                "stop_price": float(row["stop_price"]),
+                "target_price": float(row["target_price"]),
+                "stop_distance_pct": float(row["stop_distance_pct"]),
+                "target_r_multiple": 1.5,
+                "rs6_pp": float(row["rs6_pp"]),
+                "delta_rs6_3h_pp": (
+                    float(row["delta_rs6_3h_pp"]) if row["delta_rs6_3h_pp"] is not None else None
+                ),
+                "return_6h_pct": float(row["return_6h_pct"]),
+                "turnover_acceleration": (
+                    float(row["turnover_acceleration"])
+                    if row["turnover_acceleration"] is not None
+                    else None
+                ),
+                "pool_size": int(row["pool_size"]),
+                "core_lane_in_scan": row["core_lane_in_scan"],
+                "status": display_status,
+                "last_price": float(row["last_price"]),
+                "last_observed_at": str(row["last_observed_at"]),
+                "current_return_pct": float(row["current_return_pct"]),
+                "peak_mfe_pct": float(row["peak_mfe_pct"]),
+                "worst_mae_pct": float(row["worst_mae_pct"]),
+                "resolved_at": row["resolved_at"],
+                "resolved_price": (
+                    float(row["resolved_price"]) if row["resolved_price"] is not None else None
+                ),
+                "resolved_return_pct": (
+                    float(row["resolved_return_pct"])
+                    if row["resolved_return_pct"] is not None
+                    else None
+                ),
+                "realized_net_r": (
+                    float(row["realized_net_r"]) if row["realized_net_r"] is not None else None
+                ),
+                "resolution_reason": row["resolution_reason"],
+                "coverage_note": row["coverage_note"],
+            }
+            if raw_status == "ACTIVE" and ref_now < exp_dt:
+                active.append(item)
+            else:
+                if raw_status == "TARGET_REACHED":
+                    t1_hits += 1
+                elif raw_status == "STOP_BREACHED":
+                    stop_hits += 1
+                elif raw_status == "EXPIRED_24H":
+                    expired_hits += 1
+                if item["realized_net_r"] is not None:
+                    measured_count += 1
+                    net_r_val = float(item["realized_net_r"])
+                    cum_net_r += net_r_val
+                    if net_r_val > 0.0:
+                        positive_count += 1
+                if len(resolved) < limit:
+                    resolved.append(item)
+
+        latest_scan: dict[str, Any] | None = None
+        if latest_obs is not None:
+            latest_payload = json.loads(str(latest_obs["payload_json"]))
+            cur_slot = int(latest_obs["slot"])
+            next_slot_dt = datetime.fromtimestamp((cur_slot + 1) * 8 * 3600, tz=UTC)
+            latest_scan = {
+                "scan_id": str(latest_obs["scan_id"]),
+                "decision_at": str(latest_obs["decision_at"]),
+                "slot": cur_slot,
+                "status": str(latest_obs["status"]),
+                "btc_cascade_active": bool(latest_payload.get("btc_cascade_active", False)),
+                "btc_ret_1h_pct": latest_payload.get("btc_ret_1h_pct"),
+                "selected_count": int(latest_obs["selected_count"]),
+                "eligible_count": int(latest_obs["eligible_count"]),
+                "next_slot_at": next_slot_dt.isoformat(),
+            }
+
+        decisive_total = t1_hits + stop_hits
+        return {
+            "schema_version": ST2_MOMENTUM_SCHEMA_VERSION,
+            "policy": POLICY_VERSION,
+            "generated_at": ref_now.isoformat(),
+            "lookback_days": days,
+            "beta": True,
+            "separate_from_core_radar": True,
+            "network_requests": 0,
+            "max_picks_per_8h": 1,
+            "horizon_hours": HORIZON_HOURS,
+            "cost_bps_modeled": 24,
+            "semantics": (
+                "ST2 Relative-Strength Momentum (Beta) — separate from Core 5/5 Radar. "
+                "Selects at most 1 #1 RS6 leader per 8h slot with 2.5x 1H ATR (4%-8%) stop, "
+                "1.5R target, 24h horizon, and automatic 1h BTC cascade veto."
+            ),
+            "latest_scan": latest_scan,
+            "summary": {
+                "active_count": len(active),
+                "resolved_count": t1_hits + stop_hits + expired_hits,
+                "measured_count": measured_count,
+                "target_reached": t1_hits,
+                "stop_breached": stop_hits,
+                "expired_24h": expired_hits,
+                "positive_count": positive_count,
+                "positive_rate_pct": (
+                    round((positive_count / measured_count) * 100.0, 1)
+                    if measured_count > 0
+                    else None
+                ),
+                "decisive_win_rate_pct": (
+                    round((t1_hits / decisive_total) * 100.0, 1) if decisive_total > 0 else None
+                ),
+                "cumulative_net_r": round(cum_net_r, 2),
+                "avg_net_r": round(cum_net_r / measured_count, 2) if measured_count > 0 else None,
+                "btc_cascade_vetoes": int(veto_row["cnt"]) if veto_row is not None else 0,
+            },
+            "active": active,
+            "resolved": resolved,
         }

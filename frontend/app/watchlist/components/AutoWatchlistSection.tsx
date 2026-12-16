@@ -190,6 +190,7 @@ export default function AutoWatchlistSection({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [subTab, setSubTab] = useState<"active" | "resolved" | "analytics">("active");
+  const [activeFilter, setActiveFilter] = useState<"ACTIONABLE" | "ALL" | "MONITORING">("ACTIONABLE");
   const [days, setDays] = useState<number>(14);
   const [resolvedFilter, setResolvedFilter] = useState<
     "ALL" | "TARGET_REACHED" | "STOP_BREACHED" | "EXPIRED_48H" | "HARD_INVALIDATED"
@@ -336,6 +337,20 @@ export default function AutoWatchlistSection({
   const summary = data?.summary;
   const activeList = data?.active ?? [];
   const resolvedList = data?.resolved ?? [];
+  const isActionableEpisode = (ep: AutoWatchEpisode): boolean => {
+    if (ep.radar_presence === "ON_RADAR") return true;
+    const readiness = ep.watchlist_readiness;
+    if (!readiness) return true;
+    return readiness.watch_stage === "ARMED_G2_CONFIRMATION" && !readiness.low_post_trigger_payoff;
+  };
+  const actionableActiveList = activeList.filter(isActionableEpisode);
+  const monitoringActiveList = activeList.filter((ep) => !isActionableEpisode(ep));
+  const displayedActiveList =
+    activeFilter === "ALL"
+      ? activeList
+      : activeFilter === "MONITORING"
+        ? monitoringActiveList
+        : actionableActiveList;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -673,20 +688,99 @@ export default function AutoWatchlistSection({
 
       {/* VIEW 1: ACTIVE 48H WATCH */}
       {subTab === "active" && (
-        activeList.length === 0 ? (
-          <div
-            className="glass-panel"
-            style={{
-              padding: "40px 24px",
-              textAlign: "center",
-              color: C.muted,
-              fontFamily: "var(--font-mono)",
-              fontSize: "13px",
-            }}
-          >
-            No currently active 48h auto-watch tokens. Fresh 5/5 Radar signals enroll automatically on every scan.
-          </div>
-        ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+          {activeList.length > 0 && (
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+              {[
+                {
+                  id: "ACTIONABLE" as const,
+                  label: `Actionable (5/5 + G2 ≥ 1:1) (${actionableActiveList.length})`,
+                },
+                {
+                  id: "ALL" as const,
+                  label: `All Active (${activeList.length})`,
+                },
+                {
+                  id: "MONITORING" as const,
+                  label: `Low-Payoff / Monitoring (${monitoringActiveList.length})`,
+                },
+              ].map((opt) => {
+                const isSelected = activeFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setActiveFilter(opt.id)}
+                    style={{
+                      padding: "6px 11px",
+                      borderRadius: "6px",
+                      fontSize: "11px",
+                      fontWeight: 700,
+                      fontFamily: "var(--font-mono)",
+                      cursor: "pointer",
+                      background: isSelected ? "rgba(56, 189, 248, 0.16)" : "rgba(255, 255, 255, 0.04)",
+                      color: isSelected ? "#38bdf8" : C.muted,
+                      border: `1px solid ${isSelected ? "rgba(56, 189, 248, 0.4)" : "var(--border-subtle)"}`,
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {activeList.length === 0 ? (
+            <div
+              className="glass-panel"
+              style={{
+                padding: "40px 24px",
+                textAlign: "center",
+                color: C.muted,
+                fontFamily: "var(--font-mono)",
+                fontSize: "13px",
+              }}
+            >
+              No currently active 48h auto-watch tokens. Fresh 5/5 Radar signals enroll automatically on every scan.
+            </div>
+          ) : displayedActiveList.length === 0 ? (
+            <div
+              className="glass-panel"
+              style={{
+                padding: "32px 24px",
+                textAlign: "center",
+                color: C.muted,
+                fontFamily: "var(--font-mono)",
+                fontSize: "12.5px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: "12px",
+              }}
+            >
+              <div>
+                No active 5/5 Radar or G2 ≥ 1:1 payoff setups right now —{" "}
+                <strong style={{ color: C.yellow }}>{monitoringActiveList.length}</strong>{" "}
+                low-payoff (&lt; 1:1) / monitoring-only coil{monitoringActiveList.length === 1 ? "" : "s"} hidden by default.
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveFilter("ALL")}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: "8px",
+                  fontSize: "12px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  background: "rgba(250, 204, 21, 0.14)",
+                  color: C.yellow,
+                  border: "1px solid rgba(250, 204, 21, 0.35)",
+                }}
+              >
+                Show All Active ({activeList.length})
+              </button>
+            </div>
+          ) : (
           <div
             style={{
               display: "grid",
@@ -694,7 +788,7 @@ export default function AutoWatchlistSection({
               gap: "16px",
             }}
           >
-            {activeList.map((ep) => {
+            {displayedActiveList.map((ep) => {
               const isShort = ep.direction.toLowerCase() === "short";
               const rawQuote = liveQuotes[ep.symbol.toUpperCase()];
               const quoteTs = timestamp(rawQuote?.observed_at);
@@ -1016,7 +1110,8 @@ export default function AutoWatchlistSection({
               );
             })}
           </div>
-        )
+          )}
+        </div>
       )}
 
       {/* VIEW 2: RESOLVED OUTCOMES */}

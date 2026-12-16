@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     stage2_capacity_rollover_enabled: bool = True
     early_recovery_enabled: bool = False
     kinetic_ignition_v33_enabled: bool = False
+    t10_direct_admission_enabled: bool = False
     kinetic_local_base_enabled: bool = False
     kinetic_scout_15m_enabled: bool = False
     coil_trigger_15m_enabled: bool = False
@@ -344,6 +345,8 @@ class Settings(BaseSettings):
     def validate_research_parameters(self) -> Settings:
         if self.kinetic_local_base_enabled and not self.kinetic_ignition_v33_enabled:
             raise ValueError("kinetic local-base fast-track requires kinetic publication routing")
+        if self.t10_direct_admission_enabled and not self.kinetic_ignition_v33_enabled:
+            raise ValueError("t10 direct admission filter requires kinetic publication routing")
         if self.family_activation_enabled and not self.kinetic_ignition_v33_enabled:
             raise ValueError("family activation requires kinetic publication routing")
         if self.emerging_monitoring_enabled and not self.kinetic_ignition_v33_enabled:

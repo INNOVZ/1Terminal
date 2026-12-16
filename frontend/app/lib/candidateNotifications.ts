@@ -21,7 +21,7 @@ export const BURST_INDIVIDUAL_LIMIT = 3;
 export type NotificationEndpoint = "radar" | "watchlist" | "pbu";
 export type NotificationFeed = "radar" | "watchlist" | "pbu_active" | "pbu_staged";
 export type NotificationEventType = "added" | "removed";
-export type WatchlistTab = "auto" | "shadow" | "personal";
+export type WatchlistTab = "auto" | "st2" | "shadow" | "personal";
 export type RadarAuthorityStatus = "unknown" | "current" | "withheld" | "progress";
 export type PbuStageKind = "early_watch" | "exhaustion_staging";
 
@@ -517,6 +517,7 @@ export function parseNotificationState(raw: unknown): NotificationState {
 
 /** Parse URL `?tab=` parameter into a canonical WatchlistTab. */
 export function parseWatchlistTab(raw: string | null | undefined): WatchlistTab {
+  if (raw === "st2") return "st2";
   if (raw === "shadow") return "shadow";
   if (raw === "personal") return "personal";
   return "auto";
@@ -524,6 +525,7 @@ export function parseWatchlistTab(raw: string | null | undefined): WatchlistTab 
 
 /** Build the authoritative `/watchlist` route URL for a given WatchlistTab. */
 export function watchlistTabHref(tab: WatchlistTab): string {
+  if (tab === "st2") return "/watchlist?tab=st2";
   if (tab === "shadow") return "/watchlist?tab=shadow";
   if (tab === "personal") return "/watchlist?tab=personal";
   return "/watchlist";

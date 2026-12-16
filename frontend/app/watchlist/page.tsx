@@ -19,6 +19,7 @@ import type { CandidateFormData } from "./components/AddCandidateModal";
 import type { EditCandidateSetupPayload } from "./components/EditNotesModal";
 import SupabaseAuthPanel from "./components/SupabaseAuthPanel";
 import AutoWatchlistSection, { type AutoWatchEpisode } from "./components/AutoWatchlistSection";
+import ST2MomentumSection from "./components/ST2MomentumSection";
 import ShadowShortWatchSection from "./components/ShadowShortWatchSection";
 import { bookEventQuote, bookQuote, timestamp, type RadarQuote } from "../lib/radarInsights";
 import {
@@ -727,6 +728,22 @@ function WatchlistPageContent() {
         </button>
         <button
           type="button"
+          onClick={() => router.replace(watchlistTabHref("st2"), { scroll: false })}
+          style={{
+            padding: "8px 14px",
+            borderRadius: "8px",
+            fontSize: "12.5px",
+            fontWeight: 800,
+            cursor: "pointer",
+            border: "none",
+            background: workspaceTab === "st2" ? "#0284c7" : "transparent",
+            color: workspaceTab === "st2" ? "#ffffff" : "#7dd3fc",
+          }}
+        >
+          ST2 Momentum (Beta)
+        </button>
+        <button
+          type="button"
           onClick={() => router.replace(watchlistTabHref("shadow"), { scroll: false })}
           style={{
             padding: "8px 14px",
@@ -770,6 +787,15 @@ function WatchlistPageContent() {
           canPinToPersonal={Boolean(user)}
           onPinToPersonal={handlePinAutoWatchToPersonal}
         />
+      </div>
+    );
+  }
+
+  if (workspaceTab === "st2") {
+    return (
+      <div className="page-shell">
+        {workspaceSwitcher}
+        <ST2MomentumSection />
       </div>
     );
   }

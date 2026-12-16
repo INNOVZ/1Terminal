@@ -349,5 +349,178 @@ def test_breakout_long_stage1_and_stage2_parity_when_oi_4h_unknown() -> None:
     assert classify_long_archetype(f_stage2) is SetupLabel.BREAKOUT_LONG
 
 
+def test_t10_direct_admission_passes_and_fails_closed_on_weak_or_gapped_bars() -> None:
+    """Verified T10 direct admission (`RS6 >= +1.5pp` & `VA6 >= 1.0x`) fails closed on missing/gapped data."""
+    import pytest
+
+    from algotrader.config import Settings
+    from algotrader.domain.kinetic_readiness import assess_t10_direct_admission
+
+    now = datetime(2026, 12, 16, 12, 5, tzinfo=UTC)
+    start = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    btc_bars: list[Candle] = []
+    sym_strong: list[Candle] = []
+    sym_weak_rs: list[Candle] = []
+    sym_weak_va: list[Candle] = []
+    for i in range(24):
+        opened = start + timedelta(hours=i)
+        closed = opened + timedelta(hours=1)
+        btc_close = Decimal("100")
+        btc_bars.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=btc_close,
+                high=btc_close,
+                low=btc_close,
+                close=btc_close,
+                volume=Decimal("1000"),
+                quote_volume=Decimal("100000"),
+                closed=True,
+            )
+        )
+        # Strong: +3.0% over last 6h vs flat BTC (RS6 = +3.0pp) and 1.4x recent turnover (VA6 = 1.4)
+        c_strong = Decimal("103") if i == 23 else Decimal("100")
+        qv_strong = Decimal("140000") if i >= 18 else Decimal("100000")
+        sym_strong.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=c_strong,
+                high=c_strong,
+                low=c_strong,
+                close=c_strong,
+                volume=Decimal("1000"),
+                quote_volume=qv_strong,
+                closed=True,
+            )
+        )
+        # Weak RS6: +0.5% vs flat BTC (RS6 = +0.5pp < 1.5pp)
+        c_weak = Decimal("100.5") if i == 23 else Decimal("100")
+        sym_weak_rs.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=c_weak,
+                high=c_weak,
+                low=c_weak,
+                close=c_weak,
+                volume=Decimal("1000"),
+                quote_volume=qv_strong,
+                closed=True,
+            )
+        )
+        # Weak VA6: strong RS6 (+3.0pp) but dying volume (VA6 = 0.70x < 1.0x)
+        qv_weak = Decimal("70000") if i >= 18 else Decimal("100000")
+        sym_weak_va.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=c_strong,
+                high=c_strong,
+                low=c_strong,
+                close=c_strong,
+                volume=Decimal("1000"),
+                quote_volume=qv_weak,
+                closed=True,
+            )
+        )
+
+    ok = assess_t10_direct_admission(sym_strong, btc_bars, now=now)
+    assert ok.passed is True
+    assert ok.rs6_pp == Decimal("3.00")
+    assert ok.va6_ratio == Decimal("1.40")
+
+    bad_rs = assess_t10_direct_admission(sym_weak_rs, btc_bars, now=now)
+    assert bad_rs.passed is False
+    assert "t10_direct_admission_wait" in bad_rs.reason
+
+    bad_va = assess_t10_direct_admission(sym_weak_va, btc_bars, now=now)
+    assert bad_va.passed is False
+    assert "t10_direct_admission_wait" in bad_va.reason
+
+    # Fail-closed on gapped or unaligned bars
+    gapped = sym_strong[:10] + sym_strong[11:]
+    assert assess_t10_direct_admission(gapped, btc_bars, now=now).passed is False
+    unaligned_btc = [
+        Candle(
+            opened_at=c.opened_at - timedelta(hours=1),
+            closed_at=c.closed_at - timedelta(hours=1),
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+            quote_volume=c.quote_volume,
+            closed=True,
+        )
+        for c in btc_bars
+    ]
+    assert assess_t10_direct_admission(sym_strong, unaligned_btc, now=now).passed is False
+    assert assess_t10_direct_admission(sym_strong, [], now=now).passed is False
+
+    # Settings validation: T10 requires kinetic v33 routing
+    with pytest.raises(ValueError, match="t10 direct admission"):
+        Settings(kinetic_ignition_v33_enabled=False, t10_direct_admission_enabled=True)
 
 
+def test_crypto_screener_excludes_btcdom_and_defi_index_contracts() -> None:
+    """Index contracts BTCDOMUSDT and DEFIUSDT must be excluded at Stage-0 universe filtering."""
+    import asyncio
+
+    from algotrader.application.crypto_screener import CryptoOpportunityScreener
+    from algotrader.config import Settings
+    from algotrader.domain.models import AssetClass, Instrument, MarketKind, Quote
+
+    class _MacroStub:
+        async def get_context(self) -> object:
+            class _Ctx:
+                coi_score = None
+
+                def narrative(self) -> str:
+                    return "neutral"
+
+            return _Ctx()
+
+    class _MarketStub:
+        def __init__(self) -> None:
+            self.quoted_symbols: list[str] = []
+
+        async def instruments(self) -> list[Instrument]:
+            return [
+                Instrument(
+                    InstrumentId(Venue.BINANCE_USDM, "BTCDOMUSDT"),
+                    "BTCDOM",
+                    "USDT",
+                    AssetClass.CRYPTO,
+                    MarketKind.FUTURES,
+                    True,
+                    Decimal("0.1"),
+                    Decimal("0.001"),
+                    Decimal("0.001"),
+                    Decimal("5"),
+                ),
+                Instrument(
+                    InstrumentId(Venue.BINANCE_USDM, "DEFIUSDT"),
+                    "DEFI",
+                    "USDT",
+                    AssetClass.CRYPTO,
+                    MarketKind.FUTURES,
+                    True,
+                    Decimal("0.1"),
+                    Decimal("0.001"),
+                    Decimal("0.001"),
+                    Decimal("5"),
+                ),
+            ]
+
+        async def quotes(self, insts: list[Instrument]) -> list[Quote]:
+            self.quoted_symbols = [i.id.symbol for i in insts]
+            return []
+
+    market = _MarketStub()
+    screener = CryptoOpportunityScreener(Settings(_env_file=None), macro_provider=_MacroStub())  # type: ignore[arg-type]
+    opps = asyncio.run(screener.screen(market))  # type: ignore[arg-type]
+    assert opps == []
+    assert market.quoted_symbols == []
+    assert screener.scan_counts["eligible"] == 0

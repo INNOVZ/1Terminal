@@ -59,6 +59,98 @@ class KineticAssessment:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class T10AdmissionResult:
+    passed: bool
+    rs6_pp: Decimal | None
+    va6_ratio: Decimal | None
+    reason: str
+
+
+T10_MIN_RS6_PP = Decimal("1.5")
+T10_MIN_VA6_RATIO = Decimal("1.0")
+
+
+def _valid_contiguous_1h_window(
+    bars: Sequence[Candle],
+    *,
+    required: int,
+    now: datetime | None = None,
+) -> list[Candle] | None:
+    if len(bars) < required:
+        return None
+    window = list(bars[-required:])
+    for bar in window:
+        if (
+            not bar.closed
+            or bar.opened_at.tzinfo is None
+            or bar.closed_at.tzinfo is None
+            or not (3599.0 <= (bar.closed_at - bar.opened_at).total_seconds() <= 3601.0)
+            or not bar.close.is_finite()
+            or bar.close <= Decimal("0")
+            or not bar.quote_volume.is_finite()
+            or bar.quote_volume < Decimal("0")
+        ):
+            return None
+    for a, b in zip(window, window[1:], strict=False):
+        if abs((b.opened_at - a.opened_at).total_seconds() - 3600.0) > 1.0:
+            return None
+    if now is not None:
+        if now.tzinfo is None:
+            return None
+        age_s = (now - window[-1].closed_at).total_seconds()
+        if not (0.0 <= age_s <= 3900.0):
+            return None
+    return window
+
+
+def assess_t10_direct_admission(
+    closed_1h: Sequence[Candle],
+    closed_btc_1h: Sequence[Candle],
+    *,
+    now: datetime | None = None,
+    min_rs6_pp: Decimal = T10_MIN_RS6_PP,
+    min_va6_ratio: Decimal = T10_MIN_VA6_RATIO,
+) -> T10AdmissionResult:
+    """Fail-closed T10 filter (`RS6 >= +1.5pp` & `VA6 >= 1.0x`) for fresh Direct `ON_RADAR` longs.
+
+    Routes sub-threshold or telemetry-incomplete fresh longs to `WATCHLIST_COIL` without
+    loosening any 5/5 gate, touching Shorts, or affecting retained Radar re-verification.
+    """
+    sym_win = _valid_contiguous_1h_window(closed_1h, required=24, now=now)
+    if sym_win is None:
+        return T10AdmissionResult(False, None, None, "t10_telemetry_unavailable:symbol_1h")
+    btc_win = _valid_contiguous_1h_window(closed_btc_1h, required=7, now=now)
+    if btc_win is None:
+        return T10AdmissionResult(False, None, None, "t10_telemetry_unavailable:btc_1h")
+    if [c.opened_at for c in sym_win[-7:]] != [c.opened_at for c in btc_win]:
+        return T10AdmissionResult(False, None, None, "t10_telemetry_unavailable:unaligned_1h")
+
+    prior18 = sum((c.quote_volume for c in sym_win[-24:-6]), Decimal("0"))
+    recent6 = sum((c.quote_volume for c in sym_win[-6:]), Decimal("0"))
+    if prior18 <= Decimal("0") or not prior18.is_finite() or not recent6.is_finite():
+        return T10AdmissionResult(False, None, None, "t10_telemetry_unavailable:zero_prior_volume")
+
+    ret6 = (sym_win[-1].close / sym_win[-7].close - Decimal("1")) * Decimal("100")
+    btc_ret6 = (btc_win[-1].close / btc_win[-7].close - Decimal("1")) * Decimal("100")
+    rs6_pp = (ret6 - btc_ret6).quantize(Decimal("0.01"))
+    va6_ratio = (Decimal("3") * recent6 / prior18).quantize(Decimal("0.01"))
+
+    if rs6_pp >= min_rs6_pp and va6_ratio >= min_va6_ratio:
+        return T10AdmissionResult(
+            True,
+            rs6_pp,
+            va6_ratio,
+            f"t10_direct_confirmed(rs6={rs6_pp},va6={va6_ratio})",
+        )
+    return T10AdmissionResult(
+        False,
+        rs6_pp,
+        va6_ratio,
+        f"t10_direct_admission_wait(rs6={rs6_pp},va6={va6_ratio})",
+    )
+
+
 def compute_va6_ratio(closed_1h: Sequence[Candle]) -> Decimal:
     """Compute 6h mean quote turnover divided by prior 18h mean quote turnover."""
     if len(closed_1h) < 24:

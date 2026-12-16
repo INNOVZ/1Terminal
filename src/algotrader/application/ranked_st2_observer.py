@@ -27,6 +27,8 @@ NON_CRYPTO_PEGGED_BASES = frozenset({
     "PAXG", "XAU", "XAG", "XAUT", "COPPER", "SPY", "QQQ",
     "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
 })
+EXCLUDED_INDEX_SYMBOLS = frozenset({"BTCUSDT", "BTCDOMUSDT", "DEFIUSDT"})
+EXCLUDED_INDEX_BASES = frozenset({"BTCDOM", "DEFI"})
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,12 @@ class Leader:
 
 def _is_non_crypto_pegged(symbol: str) -> bool:
     base = symbol[:-4] if symbol.endswith("USDT") else symbol
-    return base in NON_CRYPTO_PEGGED_BASES or symbol in NON_CRYPTO_PEGGED_BASES
+    return (
+        symbol in EXCLUDED_INDEX_SYMBOLS
+        or base in EXCLUDED_INDEX_BASES
+        or base in NON_CRYPTO_PEGGED_BASES
+        or symbol in NON_CRYPTO_PEGGED_BASES
+    )
 
 
 def _btc_closed_history(bars: Sequence[Candle], at: datetime) -> list[Candle]:
@@ -105,6 +112,9 @@ def _leader(
         for back, value in enumerate(rs)
     ):
         return None, "rs6_or_ema20_not_persistent"
+    return_6h = (hourly[-1].close / hourly[-7].close - 1) * 100
+    if not return_6h.is_finite() or return_6h <= D("0"):
+        return None, "non_positive_6h_momentum"
     if hourly[-1].close < ema([c.close for c in four_hour[-60:]], 20)[-1]:
         return None, "below_4h_ema20"
     upper, _, lower, bandwidth = bollinger_bands([c.close for c in four_hour[-60:]], 20)
@@ -139,7 +149,7 @@ def _leader(
     target_1_5r = entry * (D("1") + TARGET_R_MULTIPLE * stop_pct)
     return Leader(
         symbol, rs[0], rs[0] - rs[3], sum(turnover[18:], D("0")) * 3 / sum(turnover[:18], D("0")),
-        (hourly[-1].close / hourly[-7].close - 1) * 100,
+        return_6h,
         max(c.high for c in hourly[-24:]), entry, atr_1h, stop_pct, structural_stop, target_1_5r, core_lane,
     ), "eligible"
 
@@ -209,6 +219,8 @@ class RankedST2Observer:
         report["btc_ret_1h_pct"] = str((btc_ret_1h * D("100")).quantize(D("0.01")))
         ranked_board = sorted(
             (q for q in quotes.values() if q.is_valid_book and q.instrument_id.symbol.endswith("USDT")
+             and q.instrument_id.symbol not in EXCLUDED_INDEX_SYMBOLS
+             and not _is_non_crypto_pegged(q.instrument_id.symbol)
              and q.quote_volume_24h >= 500_000 and q.price_change_pct_24h is not None
              and q.price_change_pct_24h.is_finite()),
             key=lambda q: (q.price_change_pct_24h or D("0"), q.instrument_id.symbol), reverse=True,
@@ -219,7 +231,7 @@ class RankedST2Observer:
         reasons: Counter[str] = Counter()
         decisions: dict[str, str] = {}
         pool: list[Leader] = []
-        for sym in sorted(selected - {"BTCUSDT"}):
+        for sym in sorted(selected - EXCLUDED_INDEX_SYMBOLS):
             if _is_non_crypto_pegged(sym):
                 decisions[sym] = "non_crypto_pegged_asset"
                 continue

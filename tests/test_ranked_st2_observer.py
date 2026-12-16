@@ -386,3 +386,171 @@ def test_shadow_service_preserves_full_stage0_board_on_scans_longer_than_60s(tmp
 
     summ = svc.build_summary(days=14, now=completed_at + timedelta(minutes=1))
     assert summ["observed_board_hours_5m"] == 1
+
+
+def test_st2_excludes_btcdom_and_rejects_non_positive_6h_momentum() -> None:
+    """ST2 v2 must exclude index contracts (BTCDOM/DEFI) and block falling-knife `return_6h <= 0`."""
+    obs = RankedST2Observer()
+    rec_idx = _record(AT, "BTCDOMUSDT")
+    rep_idx = obs.observe(rec_idx)
+    assert rep_idx["eligible_count"] == 0
+    assert rep_idx["alerts"] == {}
+
+    # Falling-knife relative-only: alt rallied +5% earlier (so ret24=+4% and above EMA20) then dipped -0.5%
+    # over last 6h while BTC fell -4.5% over 6h -> RS6 >= +4pp for 4 bars, yet return_6h = -0.5% <= 0!
+    obs2 = RankedST2Observer()
+    rec_rel = _record(AT, "KNIFEUSDT")
+    knife_1h = list(rec_rel.inputs[1].result)
+    btc_1h = list(rec_rel.inputs[3].result)
+    for i in range(len(btc_1h)):
+        c = btc_1h[i]
+        # BTC declines steadily over the last 6 bars (-0.75% per bar)
+        back_from_end = len(btc_1h) - 1 - i
+        px = D("100") - D("0.75") * max(0, 6 - back_from_end)
+        btc_1h[i] = replace(c, open=px, high=px + D("0.2"), low=px - D("0.2"), close=px)
+    for i in range(len(knife_1h) - 10, len(knife_1h)):
+        c = knife_1h[i]
+        # Alt jumped to 105.0 at -7h.. -4h, then slid to 104.5 at -1h (ret24=+4.5%, above EMA20, ret6=-0.48%)
+        px = D("105.0") if i < len(knife_1h) - 3 else D("104.5")
+        knife_1h[i] = replace(c, open=px, high=px + D("0.5"), low=px - D("0.5"), close=px)
+    rec_knife = replace(
+        rec_rel,
+        inputs=(
+            rec_rel.inputs[0],
+            replace(rec_rel.inputs[1], result=knife_1h),
+            rec_rel.inputs[2],
+            replace(rec_rel.inputs[3], result=btc_1h),
+            rec_rel.inputs[4],
+        ),
+    )
+    rep_knife = obs2.observe(rec_knife)
+    assert rep_knife["eligible_count"] == 0
+    assert rep_knife["symbol_decisions"]["KNIFEUSDT"] == "non_positive_6h_momentum"
+
+
+def test_st2_archive_only_24h_lifecycle_and_public_momentum_endpoint(tmp_path: Path) -> None:
+    """Verify archive-only 24h lifecycle (ACTIVE -> TARGET / STOP-first / EXPIRED_24H) and public feed."""
+    import asyncio
+
+    import algotrader.api.portal as portal_mod
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    db_path = tmp_path / "state.sqlite3"
+    svc = RankedST2ShadowService(db_path)
+
+    # Scan 1 (T0): AAAUSDT enrolled as ACTIVE RS6 leader (entry=105.55, stop~101.33, target~111.88)
+    rec1 = _record(AT, "AAAUSDT")
+    obs1 = svc.observe_record(rec1, recorded_at=AT + timedelta(seconds=10))
+    assert obs1 is not None and obs1["paired_alert"] is True
+    feed1 = svc.build_momentum_feed(days=14, now=AT + timedelta(minutes=5))
+    assert feed1["separate_from_core_radar"] is True
+    assert feed1["network_requests"] == 0
+    assert feed1["summary"]["active_count"] == 1
+    assert feed1["active"][0]["symbol"] == "AAAUSDT"
+    assert feed1["active"][0]["status"] == "ACTIVE"
+    target_px = D(str(feed1["active"][0]["target_price"]))
+    stop_px = D(str(feed1["active"][0]["stop_price"]))
+
+    # Scan 2 (T0 + 2h): archived 1h candle (inputs[1]) breaches target_px -> resolves TARGET_REACHED cleanly!
+    t2 = AT + timedelta(hours=2)
+    rec2 = _record(t2, "AAAUSDT")
+    hit_bars = list(rec2.inputs[1].result)
+    last_bar = hit_bars[-1]
+    hit_bars[-1] = replace(
+        last_bar,
+        open=D("106.0"),
+        high=target_px + D("1.0"),
+        low=stop_px + D("1.0"),
+        close=target_px + D("0.5"),
+    )
+    rec2_hit = replace(
+        rec2,
+        inputs=(
+            rec2.inputs[0],
+            replace(rec2.inputs[1], result=hit_bars),
+            rec2.inputs[2],
+            rec2.inputs[3],
+            rec2.inputs[4],
+        ),
+    )
+    svc.observe_record(rec2_hit, recorded_at=t2 + timedelta(seconds=10))
+    feed2 = svc.build_momentum_feed(days=14, now=t2 + timedelta(minutes=1))
+    assert feed2["summary"]["active_count"] == 0
+    assert feed2["summary"]["target_reached"] == 1
+    assert feed2["summary"]["cumulative_net_r"] > 1.3
+    assert feed2["resolved"][0]["status"] == "TARGET_REACHED"
+
+    # Scan 3 (T0 + 8h): enroll BBBUSDT, then Scan 4 (T0 + 10h) touches BOTH stop and target in same 1h bar -> conservative STOP_BREACHED!
+    t3 = AT + timedelta(hours=8)
+    rec3 = _record(t3, "BBBUSDT")
+    svc.observe_record(rec3, recorded_at=t3 + timedelta(seconds=10))
+    feed3 = svc.build_momentum_feed(days=14, now=t3 + timedelta(minutes=1))
+    assert feed3["summary"]["active_count"] == 1
+    b_stop = D(str(feed3["active"][0]["stop_price"]))
+    b_target = D(str(feed3["active"][0]["target_price"]))
+
+    t4 = AT + timedelta(hours=10)
+    rec4 = _record(t4, "BBBUSDT")
+    tie_bars = list(rec4.inputs[1].result)
+    tie_bars[-1] = replace(
+        tie_bars[-1],
+        open=D("105.0"),
+        high=b_target + D("2.0"),
+        low=b_stop - D("1.0"),
+        close=b_target + D("1.0"),
+    )
+    rec4_tie = replace(
+        rec4,
+        inputs=(
+            rec4.inputs[0],
+            replace(rec4.inputs[1], result=tie_bars),
+            rec4.inputs[2],
+            rec4.inputs[3],
+            rec4.inputs[4],
+        ),
+    )
+    svc.observe_record(rec4_tie, recorded_at=t4 + timedelta(seconds=10))
+    feed4 = svc.build_momentum_feed(days=14, now=t4 + timedelta(minutes=1))
+    assert feed4["summary"]["active_count"] == 0
+    assert feed4["summary"]["stop_breached"] == 1
+    assert feed4["resolved"][0]["symbol"] == "BBBUSDT"
+    assert feed4["resolved"][0]["status"] == "STOP_BREACHED"
+    assert feed4["resolved"][0]["realized_net_r"] < -1.0
+
+    # Scan 5 (T0 + 16h): enroll CCCUSDT, then Scan 6 (T0 + 41h, >24h later, flat inside bracket) resolves EXPIRED_24H cleanly!
+    t5 = AT + timedelta(hours=16)
+    rec5 = _record(t5, "CCCUSDT")
+    svc.observe_record(rec5, recorded_at=t5 + timedelta(seconds=10))
+    t6 = AT + timedelta(hours=41)
+    rec6 = _record(t6, "CCCUSDT")
+    flat_bars = [
+        replace(b, open=D("105.5"), high=D("107.0"), low=D("104.0"), close=D("106.5"))
+        for b in rec6.inputs[1].result
+    ]
+    rec6_flat = replace(
+        rec6,
+        inputs=(
+            rec6.inputs[0],
+            replace(rec6.inputs[1], result=flat_bars),
+            rec6.inputs[2],
+            rec6.inputs[3],
+            rec6.inputs[4],
+        ),
+    )
+    svc.observe_record(rec6_flat, recorded_at=t6 + timedelta(seconds=10))
+    feed6 = svc.build_momentum_feed(days=14, now=t6 + timedelta(minutes=1))
+    assert feed6["summary"]["expired_24h"] == 1
+    assert any(ep["symbol"] == "CCCUSDT" and ep["status"] == "EXPIRED_24H" for ep in feed6["resolved"])
+
+    # Verify public /api/screener/st2-momentum endpoint handler works cleanly off-thread
+    prev_svc = portal_mod._st2_shadow_service
+    try:
+        portal_mod._st2_shadow_service = svc
+        body = asyncio.run(portal_mod.get_st2_momentum(days=30, limit=20))
+        assert body["schema_version"] == "atlas-st2-momentum-v1"
+        assert body["separate_from_core_radar"] is True
+        assert body["summary"]["target_reached"] == 1
+        assert body["summary"]["stop_breached"] == 1
+        assert body["summary"]["expired_24h"] == 1
+    finally:
+        portal_mod._st2_shadow_service = prev_svc

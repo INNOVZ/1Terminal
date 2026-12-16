@@ -1269,10 +1269,12 @@ test("exact routing, Watchlist tab URL helpers, burst coalescing, and URL inject
   assert.equal(parseWatchlistTab(""), "auto");
   assert.equal(parseWatchlistTab("auto"), "auto");
   assert.equal(parseWatchlistTab("unknown"), "auto");
+  assert.equal(parseWatchlistTab("st2"), "st2");
   assert.equal(parseWatchlistTab("shadow"), "shadow");
   assert.equal(parseWatchlistTab("personal"), "personal");
 
   assert.equal(watchlistTabHref("auto"), "/watchlist");
+  assert.equal(watchlistTabHref("st2"), "/watchlist?tab=st2");
   assert.equal(watchlistTabHref("shadow"), "/watchlist?tab=shadow");
   assert.equal(watchlistTabHref("personal"), "/watchlist?tab=personal");
 

@@ -2405,6 +2405,22 @@ async def get_st2_shadow(
     )
 
 
+@portal_router.get("/screener/st2-momentum")
+async def get_st2_momentum(
+    days: int = 14,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Public read-only feed for the dedicated ST2 Momentum (Beta) lane (0 extra exchange calls)."""
+    bounded_days = max(1, min(30, days))
+    bounded_limit = max(1, min(200, limit))
+    service = _get_st2_shadow_service()
+    return await asyncio.to_thread(
+        service.build_momentum_feed,
+        days=bounded_days,
+        limit=bounded_limit,
+    )
+
+
 @portal_router.post("/alerts/telegram/test")
 async def trigger_telegram_test_alert(
     authorization: str | None = Header(default=None),

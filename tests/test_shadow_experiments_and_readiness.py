@@ -1005,7 +1005,7 @@ def test_t2_grading_reuses_unchanged_scheduled_scout_fetches(
     db_path = tmp_path / "state.sqlite3"
     aw = AutoWatchlistService(db_path)
     shadow = ShadowExperimentsService(db_path)
-    t0 = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
     tick_now = t0 + timedelta(hours=1, minutes=16)
 
     # Enroll an active ON_RADAR long + its pending T2 runner receipt AND an aged unrecoverable receipt.

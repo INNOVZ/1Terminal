@@ -84,6 +84,7 @@ from algotrader.domain.indicators import (
 )
 from algotrader.domain.kinetic_readiness import (
     assess_kinetic_readiness,
+    assess_t10_direct_admission,
     evaluate_v33_local_base_or_flag,
     has_recent_bearish_divergence_below_support,
 )
@@ -358,6 +359,7 @@ class CryptoOpportunityScreener:
         toxic_symbols = {
             "PAXG", "XAU", "XAG", "XAUT", "XAUTUSDT", "COPPER", "SPY", "QQQ", "WLFI", "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
             "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DAIUSDT",
+            "BTCDOM", "BTCDOMUSDT", "DEFI", "DEFIUSDT",
         }
         excluded = set(self._settings.excluded_base_assets) | benchmark_exclusions | toxic_symbols
         eligible_instruments = [
@@ -1922,6 +1924,33 @@ class CryptoOpportunityScreener:
                 publication_lane=kin.target_lane,
                 kinetic_reason=kin.reason,
             )
+            if (
+                self._settings.t10_direct_admission_enabled
+                and accum_opp.publication_lane == "ON_RADAR"
+            ):
+                closed_btc_1h = sorted(
+                    (c for c in btc_candles if c.closed),
+                    key=lambda c: c.closed_at,
+                )
+                t10 = assess_t10_direct_admission(
+                    closed_1h,
+                    closed_btc_1h,
+                    now=decision_at,
+                )
+                self._note(
+                    inst.id.symbol,
+                    "t10_direct_admission",
+                    t10.reason,
+                    passed=t10.passed,
+                    rs6_pp=str(t10.rs6_pp) if t10.rs6_pp is not None else None,
+                    va6_ratio=str(t10.va6_ratio) if t10.va6_ratio is not None else None,
+                )
+                if not t10.passed:
+                    accum_opp = replace(
+                        accum_opp,
+                        publication_lane="WATCHLIST_COIL",
+                        kinetic_reason=t10.reason,
+                    )
             trigger_context = self._coil_trigger_context.get(inst.id.symbol)
             if trigger_context is not None and accum_opp.publication_lane == "WATCHLIST_COIL":
                 bars_15m, spot_evidence, frozen_trigger = trigger_context
