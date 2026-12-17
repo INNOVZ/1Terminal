@@ -9,11 +9,17 @@ import {
   type PbuWatchlistStage,
 } from "../lib/pbuEpisode";
 import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
+import {
+  filterDisjointActiveSt2Episodes,
+  formatSt2Remaining,
+  st2EpisodeHref,
+  type ST2Episode,
+} from "../lib/st2Episode";
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useMemo, useCallback, memo } from "react";
-import { Search, ShieldCheck, X } from "lucide-react";
+import { Search, ShieldCheck, TrendingUp, X } from "lucide-react";
 import type { Candle } from "./TradingChart";
 import type { PlanDiagnostics } from "./PlanDiagnosticsPanel";
 
@@ -1034,19 +1040,172 @@ const PbuStageCard = memo(function PbuStageCard({
   );
 });
 
+const ST2EpisodeCard = memo(function ST2EpisodeCard({
+  ep,
+  isSelected,
+  livePrice,
+  onSelect,
+}: {
+  ep: ST2Episode;
+  isSelected: boolean;
+  livePrice?: number;
+  onSelect?: (ep: ST2Episode) => void;
+}) {
+  const displayPrice =
+    livePrice !== undefined && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : ep.last_price;
+  const liveReturn =
+    ep.entry_price > 0
+      ? ((displayPrice - ep.entry_price) / ep.entry_price) * 100
+      : ep.current_return_pct;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect?.(ep)}
+      style={{
+        display: "block",
+        width: "100%",
+        textAlign: "left",
+        padding: "11px 13px",
+        borderRadius: "10px",
+        marginBottom: "8px",
+        cursor: "pointer",
+        background: isSelected ? "rgba(56, 189, 248, 0.14)" : "var(--bg-card)",
+        border: `1px solid ${isSelected ? "#38bdf8" : "rgba(56, 189, 248, 0.28)"}`,
+        transition: "all 0.15s ease",
+      }}
+    >
+      {/* Row 1: Symbol + LONG + ST2 Badge + Live Return */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, flexWrap: "wrap" }}>
+          <span style={{ fontWeight: 800, fontSize: "13.5px", color: "var(--text-primary)" }}>
+            {ep.symbol}
+          </span>
+          <span
+            style={{
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "var(--accent-emerald)",
+              background: "rgba(16, 185, 129, 0.15)",
+              border: "1px solid rgba(16, 185, 129, 0.3)",
+            }}
+          >
+            LONG
+          </span>
+          <span
+            title={`ST2 Momentum (Beta) · #1 of ${ep.pool_size} · RS6 +${ep.rs6_pp.toFixed(2)}pp`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "3px",
+              fontSize: "9px",
+              fontWeight: 800,
+              padding: "1px 5px",
+              borderRadius: "4px",
+              letterSpacing: "0.04em",
+              color: "#38bdf8",
+              background: "rgba(56, 189, 248, 0.14)",
+              border: "1px solid rgba(56, 189, 248, 0.35)",
+            }}
+          >
+            <TrendingUp size={10} /> ST2
+          </span>
+        </div>
+        <span
+          title="Directional move from frozen ST2 entry ask"
+          style={{
+            fontFamily: "var(--font-mono)",
+            fontSize: "12px",
+            fontWeight: 800,
+            color: liveReturn >= 0 ? "var(--accent-emerald)" : "var(--accent-crimson)",
+            flexShrink: 0,
+          }}
+        >
+          {liveReturn >= 0 ? "+" : ""}
+          {liveReturn.toFixed(2)}%
+        </span>
+      </div>
+
+      {/* Row 2: ST2 Rank/RS6 + Live Price */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: "8px",
+          marginTop: "4px",
+        }}
+      >
+        <div
+          style={{
+            fontSize: "10px",
+            fontWeight: 600,
+            color: "#38bdf8",
+            letterSpacing: "0.03em",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          ST2 · #1/{ep.pool_size} · RS6 +{ep.rs6_pp.toFixed(1)}pp
+        </div>
+        <span
+          style={{
+            fontFamily: "var(--font-mono)",
+            fontSize: "12.5px",
+            fontWeight: 800,
+            color: "var(--text-primary)",
+            flexShrink: 0,
+          }}
+        >
+          ${formatCandidatePrice(displayPrice)}
+        </span>
+      </div>
+
+      {/* Row 3: Bracket summary + Remaining 24h */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: "6px",
+          marginTop: "6px",
+          fontSize: "10px",
+          fontFamily: "var(--font-mono)",
+        }}
+      >
+        <span style={{ color: "var(--text-muted)" }}>
+          T1 ${formatCandidatePrice(ep.target_price)} · SL -{ep.stop_distance_pct.toFixed(1)}%
+        </span>
+        <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+          {formatSt2Remaining(ep.expires_at, ep.remaining_seconds)} left
+        </span>
+      </div>
+    </button>
+  );
+});
+
 export interface CandidateSidebarProps {
   opportunities: Opportunity[];
   watchlistEpisodes?: SidebarWatchlistEpisode[];
   shadowShorts?: PbuShadowEpisode[];
   pbuWatchlistStages?: PbuWatchlistStage[];
+  st2Momentum?: ST2Episode[];
   selectedPbuId?: string | null;
   selectedPbuStageSymbol?: string | null;
+  selectedSt2Id?: string | null;
   openShorts?: boolean;
   universeTokens?: UniverseToken[];
   activeSymbol: string;
   onSelect: (opp: Opportunity) => void;
   onSelectWatchlist?: (ep: SidebarWatchlistEpisode) => void;
   onSelectPbuStage?: (stage: PbuWatchlistStage) => void;
+  onSelectSt2?: (ep: ST2Episode) => void;
   onInspectSymbol?: (symbol: string) => void;
   livePrices?: Record<string, number>;
   priceChanges24h?: Record<string, number>;
@@ -1057,14 +1216,17 @@ function CandidateSidebar({
   watchlistEpisodes = [],
   shadowShorts = [],
   pbuWatchlistStages = [],
+  st2Momentum = [],
   selectedPbuId,
   selectedPbuStageSymbol,
+  selectedSt2Id,
   openShorts,
   universeTokens = [],
   activeSymbol,
   onSelect,
   onSelectWatchlist,
   onSelectPbuStage,
+  onSelectSt2,
   onInspectSymbol,
   livePrices,
   priceChanges24h,
@@ -1088,17 +1250,29 @@ function CandidateSidebar({
     opportunities.map((opportunity) => opportunity.symbol),
   ), [opportunities, pbuWatchlistStages, shadowShorts]);
 
+  const disjointSt2 = useMemo(
+    () =>
+      filterDisjointActiveSt2Episodes(
+        st2Momentum,
+        opportunities.map((opportunity) => opportunity.symbol),
+      ),
+    [opportunities, st2Momentum],
+  );
+
   const selectedPbuIsWatchlist = Boolean(
     selectedPbuStageSymbol ||
       (selectedPbuId && pbuCards.some((card) => card.kind === "active" && card.episode.episode_id === selectedPbuId)),
   );
+  const selectedSt2IsWatchlist = Boolean(
+    selectedSt2Id && disjointSt2.some((ep) => ep.episode_id === selectedSt2Id),
+  );
   const filter: SidebarFilter = manualFilter ?? (
-    selectedPbuIsWatchlist
+    selectedPbuIsWatchlist || selectedSt2IsWatchlist
       ? "WATCHLIST"
       : selectedPbuId || openShorts
         ? "SHORTS"
         : opportunities.length === 0
-          && (disjointWatchlist.length > 0 || pbuCards.length > 0)
+          && (disjointWatchlist.length > 0 || pbuCards.length > 0 || disjointSt2.length > 0)
           ? "WATCHLIST"
           : "ALL"
   );
@@ -1118,12 +1292,13 @@ function CandidateSidebar({
       all: opportunities.length,
       longs,
       shorts: radarShorts5of5,
-      watchlist: disjointWatchlist.length + pbuCards.length,
+      watchlist: disjointWatchlist.length + pbuCards.length + disjointSt2.length,
     };
   }, [
     opportunities,
     disjointWatchlist.length,
     pbuCards.length,
+    disjointSt2.length,
   ]);
 
   // Filtered 5/5 Radar opportunities
@@ -1156,6 +1331,13 @@ function CandidateSidebar({
       || (card.kind === "active" && card.episode.base_asset.toLowerCase().includes(normalizedQuery)));
   }, [pbuCards, normalizedQuery, isSearching, filter]);
 
+  const filteredSt2Cards = useMemo(() => {
+    if (!isSearching && filter !== "WATCHLIST") return [];
+    return disjointSt2.filter((ep) =>
+      normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : true,
+    );
+  }, [disjointSt2, normalizedQuery, isSearching, filter]);
+
   // Global search across the Binance USD-M Futures token universe (excluding Radar/Watchlist duplicates)
   const filteredUniverse = useMemo(() => {
     if (!isSearching || universeTokens.length === 0) return [];
@@ -1163,6 +1345,7 @@ function CandidateSidebar({
     for (const opp of opportunities) seen.add(opp.symbol.toUpperCase());
     for (const ep of disjointWatchlist) seen.add(ep.symbol.toUpperCase());
     for (const card of pbuCards) seen.add(card.symbol.toUpperCase());
+    for (const st2 of disjointSt2) seen.add(st2.symbol.toUpperCase());
 
     const matches: { token: UniverseToken; rank: number }[] = [];
     for (const token of universeTokens) {
@@ -1180,7 +1363,7 @@ function CandidateSidebar({
     }
     matches.sort((a, b) => a.rank - b.rank || a.token.symbol.localeCompare(b.token.symbol));
     return matches.slice(0, 30).map((m) => m.token);
-  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, pbuCards]);
+  }, [isSearching, normalizedQuery, universeTokens, opportunities, disjointWatchlist, pbuCards, disjointSt2]);
 
   const handleSelectStage = useCallback(
     (stage: PbuWatchlistStage) => {
@@ -1212,6 +1395,23 @@ function CandidateSidebar({
     )
   ));
 
+  const renderSt2Cards = () =>
+    filteredSt2Cards.map((ep) => (
+      <ST2EpisodeCard
+        key={ep.episode_id}
+        ep={ep}
+        isSelected={selectedSt2Id === ep.episode_id}
+        livePrice={livePrices?.[ep.symbol]}
+        onSelect={(selected) => {
+          if (onSelectSt2) {
+            onSelectSt2(selected);
+          } else {
+            router.push(st2EpisodeHref(selected.episode_id), { scroll: false });
+          }
+        }}
+      />
+    ));
+
   const handleSearchKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === "Escape") {
@@ -1221,6 +1421,9 @@ function CandidateSidebar({
       if (e.key === "Enter" && isSearching) {
         if (filteredOpps.length > 0) {
           onSelect(filteredOpps[0]);
+        } else if (filteredSt2Cards.length > 0) {
+          if (onSelectSt2) onSelectSt2(filteredSt2Cards[0]);
+          else router.push(st2EpisodeHref(filteredSt2Cards[0].episode_id), { scroll: false });
         } else if (filteredWatchlist.length > 0 && onSelectWatchlist) {
           onSelectWatchlist(filteredWatchlist[0]);
         } else if (filteredPbuCards.length > 0) {
@@ -1235,11 +1438,13 @@ function CandidateSidebar({
     [
       isSearching,
       filteredOpps,
+      filteredSt2Cards,
       filteredWatchlist,
       filteredPbuCards,
       router,
       filteredUniverse,
       onSelect,
+      onSelectSt2,
       onSelectWatchlist,
       handleSelectStage,
       onInspectSymbol,
@@ -1249,7 +1454,7 @@ function CandidateSidebar({
   const renderWatchlistEpisodeCard = (ep: SidebarWatchlistEpisode) => {
     const isShort = ep.direction?.toLowerCase() === "short";
     const isPreIgnition = ep.radar_status_label === "PRE-IGNITION COIL" || ep.gates_passed === ep.gates_total;
-    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
+    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
     const livePx = livePrices?.[ep.symbol] ?? ep.last_price;
     const liveRet =
       ep.signal_price > 0
@@ -1370,7 +1575,7 @@ function CandidateSidebar({
   const showRadarSection = !isSearching && filter !== "WATCHLIST";
   const showWatchlistSection = !isSearching && filter === "WATCHLIST";
   const totalRadarShown = filteredOpps.length;
-  const totalWatchlistShown = filteredWatchlist.length + filteredPbuCards.length;
+  const totalWatchlistShown = filteredWatchlist.length + filteredPbuCards.length + filteredSt2Cards.length;
 
   return (
     <aside
@@ -1535,7 +1740,7 @@ function CandidateSidebar({
                     <CandidateCard
                       key={opp.symbol}
                       opp={opp}
-                      isActive={!selectedPbuId && !selectedPbuStageSymbol && opp.symbol.toUpperCase() === activeSymbol.toUpperCase()}
+                      isActive={!selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && opp.symbol.toUpperCase() === activeSymbol.toUpperCase()}
                       onSelect={onSelect}
                       price={livePrices?.[opp.symbol]}
                       priceChange24h={priceChanges24h?.[opp.symbol]}
@@ -1558,6 +1763,7 @@ function CandidateSidebar({
                   >
                     WATCHLIST ({totalWatchlistShown})
                   </div>
+                  {renderSt2Cards()}
                   {filteredWatchlist.map(renderWatchlistEpisodeCard)}
                   {renderPbuCards()}
                 </div>
@@ -1655,7 +1861,7 @@ function CandidateSidebar({
                       <CandidateCard
                         key={opp.symbol}
                         opp={opp}
-                        isActive={!selectedPbuId && !selectedPbuStageSymbol && opp.symbol === activeSymbol}
+                        isActive={!selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && opp.symbol === activeSymbol}
                         onSelect={onSelect}
                         price={livePrices?.[opp.symbol]}
                         priceChange24h={priceChanges24h?.[opp.symbol]}
@@ -1674,6 +1880,7 @@ function CandidateSidebar({
                   </div>
                 ) : (
                   <>
+                    {renderSt2Cards()}
                     {filteredWatchlist.map(renderWatchlistEpisodeCard)}
                     {renderPbuCards()}
                   </>

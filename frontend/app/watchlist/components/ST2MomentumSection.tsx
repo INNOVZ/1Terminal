@@ -15,40 +15,9 @@ import {
 } from "lucide-react";
 import { formatCandidatePrice } from "../../components/CandidateSidebar";
 import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsights";
+import { st2EpisodeHref, type ST2Episode } from "../../lib/st2Episode";
 
-export interface ST2Episode {
-  episode_id: string;
-  scan_id: string;
-  slot: number;
-  symbol: string;
-  direction: "long";
-  decision_at: string;
-  expires_at: string;
-  remaining_seconds: number;
-  entry_price: number;
-  stop_price: number;
-  target_price: number;
-  stop_distance_pct: number;
-  target_r_multiple: number;
-  rs6_pp: number;
-  delta_rs6_3h_pp: number | null;
-  return_6h_pct: number;
-  turnover_acceleration: number | null;
-  pool_size: number;
-  core_lane_in_scan: string | null;
-  status: "ACTIVE" | "TARGET_REACHED" | "STOP_BREACHED" | "EXPIRED_24H" | "EXPIRED_PENDING_SCAN" | string;
-  last_price: number;
-  last_observed_at: string;
-  current_return_pct: number;
-  peak_mfe_pct: number;
-  worst_mae_pct: number;
-  resolved_at: string | null;
-  resolved_price: number | null;
-  resolved_return_pct: number | null;
-  realized_net_r: number | null;
-  resolution_reason: string | null;
-  coverage_note: string | null;
-}
+export type { ST2Episode };
 
 interface ST2LatestScan {
   scan_id: string;
@@ -692,7 +661,7 @@ export default function ST2MomentumSection() {
                       {ep.core_lane_in_scan ? `Core lane: ${ep.core_lane_in_scan}` : "Incremental (not in Core)"}
                     </span>
                     <Link
-                      href={`/?symbol=${encodeURIComponent(ep.symbol)}`}
+                      href={st2EpisodeHref(ep.episode_id)}
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
