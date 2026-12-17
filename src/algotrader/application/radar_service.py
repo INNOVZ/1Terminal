@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -34,14 +35,17 @@ from algotrader.domain.early_recovery import (
 from algotrader.domain.early_recovery import (
     TITLES as RECOVERY_TITLES,
 )
-from algotrader.domain.execution_brackets import extract_overhead_shelves_4h
+from algotrader.domain.execution_brackets import (
+    extract_overhead_shelves_4h,
+    valid_execution_prices,
+)
 from algotrader.domain.indicators import (
     bollinger_bands,
     ema,
     hybrid_volume_profile,
     volume_contraction_metrics,
 )
-from algotrader.domain.models import Candle, DerivativesSnapshot, Quote
+from algotrader.domain.models import Candle, DerivativesSnapshot, Direction, Quote
 from algotrader.domain.radar_insights import radar_quote_snapshot
 from algotrader.domain.radar_lifecycle import evaluate_radar_candidate_lifecycle
 from algotrader.domain.resistance_absorption import assess_long_resistance_context
@@ -353,36 +357,61 @@ async def reconcile_radar_cohort(
                 if rec_ev.get("policy_version") == EARLY_RECOVERY_POLICY_VERSION:
                     try:
                         rec_plan = EarlyRecoveryPlan.from_dict(rec_ev["plan"])
-                        rec_discovered = datetime.fromisoformat(
-                            str(prev.get("first_seen_at") or prev["evaluated_at"])
-                        )
-                        rec_wait_deadline = rec_plan.break_bar_at + timedelta(
-                            hours=DEFAULT_EARLY_RECOVERY_POLICY.trigger_wait_hours
-                        )
-                        recovery_horizon = max(
-                            0.0, (rec_wait_deadline - rec_discovered).total_seconds() / 3600.0
-                        )
-                        rec_observed = evaluate_radar_candidate_lifecycle(
-                            updated,
-                            current_price=live_price,
-                            recent_candles_1h=candles_payload,
-                            ema50_4h=ema50,
-                            now=checked_at,
-                            max_age_hours=recovery_horizon,
-                        )
-                        rec_trigger_at = (
-                            datetime.fromisoformat(rec_observed.triggered_at)
-                            if rec_observed.triggered_at
-                            else None
-                        )
-                        rec_is_triggered = (
-                            rec_observed.retained
-                            and rec_trigger_at is not None
-                            and rec_plan.break_bar_at <= rec_trigger_at <= rec_wait_deadline
-                            and rec_observed.trigger_basis in ("breakout", "retest")
-                            and rec_observed.trigger_entry_price is not None
-                            and rec_observed.trigger_stop_price is not None
-                        )
+                        grad_ev = prev.get("coil_graduation_evidence")
+                        if isinstance(grad_ev, dict) and grad_ev.get("verified") is True:
+                            grad_entry = Decimal(str(grad_ev["entry_price"]))
+                            grad_stop = Decimal(str(grad_ev["breakout_stop"]))
+                            grad_at = datetime.fromisoformat(str(grad_ev["confirmed_at"]))
+                            if (
+                                grad_at.tzinfo is None
+                                or grad_at > checked_at
+                                or grad_stop < rec_plan.stop
+                                or not valid_execution_prices(
+                                    Direction.LONG, grad_entry, grad_stop, rec_plan.targets
+                                )
+                            ):
+                                raise ValueError("invalid_g2_graduated_recovery_evidence")
+                            rec_plan = replace(
+                                rec_plan,
+                                entry=grad_entry,
+                                stop=grad_stop,
+                                break_bar_at=grad_at,
+                            )
+                            recovery_horizon = 48.0
+                            rec_is_triggered = True
+                            rec_trigger_entry: Decimal | None = grad_entry
+                        else:
+                            rec_discovered = datetime.fromisoformat(
+                                str(prev.get("first_seen_at") or prev["evaluated_at"])
+                            )
+                            rec_wait_deadline = rec_plan.break_bar_at + timedelta(
+                                hours=DEFAULT_EARLY_RECOVERY_POLICY.trigger_wait_hours
+                            )
+                            recovery_horizon = max(
+                                0.0, (rec_wait_deadline - rec_discovered).total_seconds() / 3600.0
+                            )
+                            rec_observed = evaluate_radar_candidate_lifecycle(
+                                updated,
+                                current_price=live_price,
+                                recent_candles_1h=candles_payload,
+                                ema50_4h=ema50,
+                                now=checked_at,
+                                max_age_hours=recovery_horizon,
+                            )
+                            rec_trigger_at = (
+                                datetime.fromisoformat(rec_observed.triggered_at)
+                                if rec_observed.triggered_at
+                                else None
+                            )
+                            rec_is_triggered = (
+                                rec_observed.retained
+                                and rec_trigger_at is not None
+                                and rec_plan.break_bar_at <= rec_trigger_at <= rec_wait_deadline
+                                and rec_observed.trigger_basis in ("breakout", "retest")
+                                and rec_observed.trigger_entry_price is not None
+                                and rec_observed.trigger_stop_price is not None
+                            )
+                            rec_trigger_entry = rec_observed.trigger_entry_price
                         current_rec = evaluate_early_recovery(
                             closed_1h,
                             closed_4h,
@@ -393,7 +422,7 @@ async def reconcile_radar_cohort(
                             derivatives=deriv_snap,
                             existing_plan=rec_plan,
                             is_triggered=rec_is_triggered,
-                            trigger_entry_price=rec_observed.trigger_entry_price,
+                            trigger_entry_price=rec_trigger_entry,
                         )
                         recovery_gates = current_rec.gates
                         recovery_details = current_rec.details

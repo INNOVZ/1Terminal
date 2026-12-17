@@ -69,21 +69,37 @@ class MacroIntelligenceService:
         excluded_bases = {
             "PAXG", "XAU", "XAG", "XAUT", "COPPER", "SPY", "QQQ", "WLFI",
             "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
+            "BTCDOM", "DEFI",
         }
         try:
             info = await self._fetch_url_json("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=5.0)
             symbols = info.get("symbols", []) if isinstance(info, dict) else []
-            active = {
-                str(s["symbol"])
-                for s in symbols
-                if isinstance(s, dict)
-                and s.get("status") == "TRADING"
-                and s.get("contractType") == "PERPETUAL"
-                and s.get("quoteAsset") == "USDT"
-                and isinstance(s.get("baseAsset"), str)
-                and s["baseAsset"].isascii()
-                and s["baseAsset"] not in excluded_bases
-            }
+            active: set[str] = set()
+            for s in symbols:
+                if not isinstance(s, dict):
+                    continue
+                if (
+                    s.get("status") != "TRADING"
+                    or s.get("contractType") != "PERPETUAL"
+                    or s.get("quoteAsset") != "USDT"
+                ):
+                    continue
+                underlying_type = str(s.get("underlyingType") or "").upper()
+                raw_subtypes = s.get("underlyingSubType")
+                subtypes = {
+                    str(tag).upper()
+                    for tag in (raw_subtypes if isinstance(raw_subtypes, (list, tuple, set)) else ())
+                    if isinstance(tag, str)
+                }
+                if (
+                    (bool(underlying_type) and underlying_type != "COIN")
+                    or "TRADFI" in subtypes
+                    or "INDEX" in subtypes
+                ):
+                    continue
+                base = s.get("baseAsset")
+                if isinstance(base, str) and base.isascii() and base not in excluded_bases:
+                    active.add(str(s["symbol"]))
             if active:
                 self._cached_active_perps = active
                 self._active_perps_time = now

@@ -2052,17 +2052,20 @@ async def get_screener_universe() -> dict[str, Any]:
 
     instruments_snapshot = _cached_instruments or []
 
+    from algotrader.domain.models import AssetClass
+
     toxic_symbols = {
         "PAXG", "XAU", "XAG", "XAUT", "XAUTUSDT", "COPPER", "SPY", "QQQ", "WLFI",
         "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
         "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DAIUSDT",
+        "BTCDOM", "BTCDOMUSDT", "DEFI", "DEFIUSDT",
     }
     excluded = set(settings.excluded_base_assets) | toxic_symbols
 
     # Canonical single-pair-per-base-asset deduplication (prefer USDT over USDC)
     by_base: dict[str, Any] = {}
     for inst in instruments_snapshot:
-        if not inst.trading:
+        if not inst.trading or inst.asset_class is not AssetClass.CRYPTO:
             continue
         if inst.quote_asset not in ("USDT", "USDC"):
             continue

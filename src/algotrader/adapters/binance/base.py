@@ -26,6 +26,50 @@ def _filter(filters: Sequence[Mapping[str, Any]], name: str) -> Mapping[str, Any
     return next((item for item in filters if item.get("filterType") == name), {})
 
 
+def classify_binance_instrument(
+    market_kind: MarketKind, item: Mapping[str, Any]
+) -> tuple[AssetClass, bool]:
+    """Classify Binance spot/USD-M instruments and gate futures strictly to COIN perpetuals.
+
+    Binance USD-M `exchangeInfo` lists TradFi equity/commodity/FX perpetuals (`TRADIFI_PERPETUAL`)
+    as well as crypto-index perpetuals (`underlyingType == "INDEX"`, e.g. `BTCDOMUSDT`, `ALLUSDT`).
+    Non-COIN underlyings and non-PERPETUAL contracts are marked non-trading so they cannot consume
+    Stage-0 liquidity slots, pollute Top-10 boards, or enter ST2 cross-sectional rankings.
+    When `underlyingType` / `underlyingSubType` are omitted (e.g. minimal fixtures or Spot),
+    classification stays backward-compatible (`AssetClass.CRYPTO`).
+    """
+    is_status_trading = item.get("status") == "TRADING"
+    if market_kind is MarketKind.SPOT:
+        return AssetClass.CRYPTO, is_status_trading
+
+    contract_type = str(item.get("contractType") or "").upper()
+    underlying_type = str(item.get("underlyingType") or "").upper()
+    raw_subtypes = item.get("underlyingSubType")
+    underlying_subtypes = {
+        str(tag).upper()
+        for tag in (raw_subtypes if isinstance(raw_subtypes, (list, tuple, set)) else ())
+        if isinstance(tag, str)
+    }
+    is_index = underlying_type == "INDEX" or "INDEX" in underlying_subtypes
+    is_equity = "EQUITY" in underlying_type
+    is_non_coin_underlying = (
+        (bool(underlying_type) and underlying_type != "COIN")
+        or "TRADFI" in underlying_subtypes
+        or is_index
+    )
+    if is_index:
+        asset_class = AssetClass.INDEX
+    elif is_equity:
+        asset_class = AssetClass.EQUITY
+    elif is_non_coin_underlying:
+        asset_class = AssetClass.FUTURE
+    else:
+        asset_class = AssetClass.CRYPTO
+
+    trading = is_status_trading and contract_type == "PERPETUAL" and not is_non_coin_underlying
+    return asset_class, trading
+
+
 class BinanceMarketDataBase:
     venue: Venue
     market_kind: MarketKind
@@ -46,14 +90,14 @@ class BinanceMarketDataBase:
         price_filter = _filter(filters, "PRICE_FILTER")
         lot_filter = _filter(filters, "LOT_SIZE")
         notional_filter = _filter(filters, "NOTIONAL") or _filter(filters, "MIN_NOTIONAL")
+        asset_class, trading = classify_binance_instrument(self.market_kind, item)
         return Instrument(
             id=InstrumentId(self.venue, str(item["symbol"])),
             base_asset=str(item["baseAsset"]),
             quote_asset=str(item["quoteAsset"]),
-            asset_class=AssetClass.CRYPTO,
+            asset_class=asset_class,
             market_kind=self.market_kind,
-            trading=item.get("status") == "TRADING"
-            and (self.market_kind is MarketKind.SPOT or item.get("contractType") == "PERPETUAL"),
+            trading=trading,
             price_tick=_decimal(price_filter.get("tickSize", "0.00000001")),
             quantity_step=_decimal(lot_filter.get("stepSize", "0.00000001")),
             min_quantity=_decimal(lot_filter.get("minQty", "0")),

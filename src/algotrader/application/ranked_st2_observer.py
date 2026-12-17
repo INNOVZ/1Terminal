@@ -11,7 +11,14 @@ from decimal import Decimal
 
 from algotrader.application.crypto_screener import _btc_cascade_context
 from algotrader.domain.indicators import atr, bollinger_bands, ema, keltner_channels
-from algotrader.domain.models import Candle, DerivativesSnapshot, Instrument, Quote, Venue
+from algotrader.domain.models import (
+    AssetClass,
+    Candle,
+    DerivativesSnapshot,
+    Instrument,
+    Quote,
+    Venue,
+)
 from algotrader.domain.scan_observations import ScanRecord
 
 D = Decimal
@@ -27,7 +34,7 @@ NON_CRYPTO_PEGGED_BASES = frozenset({
     "PAXG", "XAU", "XAG", "XAUT", "COPPER", "SPY", "QQQ",
     "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
 })
-EXCLUDED_INDEX_SYMBOLS = frozenset({"BTCUSDT", "BTCDOMUSDT", "DEFIUSDT"})
+EXCLUDED_INDEX_SYMBOLS = frozenset({"BTCUSDT", "BTCDOMUSDT", "DEFIUSDT", "ALLUSDT"})
 EXCLUDED_INDEX_BASES = frozenset({"BTCDOM", "DEFI"})
 
 
@@ -184,9 +191,18 @@ class RankedST2Observer:
         quotes: dict[str, Quote] = {}
         history: dict[tuple[str, str], Sequence[Candle]] = {}
         derivatives: dict[str, DerivativesSnapshot] = {}
+        non_crypto_symbols: set[str] = set()
         for call in record.inputs:
             if call.error:
                 continue
+            if call.method == "instruments" and isinstance(call.result, (list, tuple)):
+                for item in call.result:
+                    if (
+                        isinstance(item, Instrument)
+                        and item.id.venue is Venue.BINANCE_USDM
+                        and (not item.trading or item.asset_class is not AssetClass.CRYPTO)
+                    ):
+                        non_crypto_symbols.add(item.id.symbol)
             if call.method == "quotes" and isinstance(call.result, (list, tuple)):
                 for q in call.result:
                     if isinstance(q, Quote) and q.instrument_id.venue is Venue.BINANCE_USDM:
@@ -220,6 +236,7 @@ class RankedST2Observer:
         ranked_board = sorted(
             (q for q in quotes.values() if q.is_valid_book and q.instrument_id.symbol.endswith("USDT")
              and q.instrument_id.symbol not in EXCLUDED_INDEX_SYMBOLS
+             and q.instrument_id.symbol not in non_crypto_symbols
              and not _is_non_crypto_pegged(q.instrument_id.symbol)
              and q.quote_volume_24h >= 500_000 and q.price_change_pct_24h is not None
              and q.price_change_pct_24h.is_finite()),
@@ -232,7 +249,7 @@ class RankedST2Observer:
         decisions: dict[str, str] = {}
         pool: list[Leader] = []
         for sym in sorted(selected - EXCLUDED_INDEX_SYMBOLS):
-            if _is_non_crypto_pegged(sym):
+            if sym in non_crypto_symbols or _is_non_crypto_pegged(sym):
                 decisions[sym] = "non_crypto_pegged_asset"
                 continue
             q = quotes.get(sym)

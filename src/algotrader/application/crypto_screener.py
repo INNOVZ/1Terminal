@@ -90,6 +90,7 @@ from algotrader.domain.kinetic_readiness import (
 )
 from algotrader.domain.liquidity import SymbolLiquidityMetrics, compute_ili_ranks
 from algotrader.domain.models import (
+    AssetClass,
     Candle,
     DerivativesSnapshot,
     Direction,
@@ -366,6 +367,7 @@ class CryptoOpportunityScreener:
             inst
             for inst in instruments
             if inst.trading
+            and inst.asset_class is AssetClass.CRYPTO
             and inst.base_asset not in excluded
             and inst.id.symbol not in toxic_symbols
             and inst.base_asset.isascii()
