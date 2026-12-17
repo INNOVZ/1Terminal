@@ -287,3 +287,36 @@ test("dead-cat bounces below +15% net 72h pump are excluded from Watchlist sideb
   const cards = rankPbuWatchlistCards([dcbEpisode, trueBlowoffEpisode], [dcbStage], [], now);
   assert.deepEqual(cards.map((c) => c.symbol), ["STRKUSDT"]);
 });
+
+test("v4.2 unifies TIER B blow-offs onto Watchlist and blocks stale lower-highs (peak_vs_98h < 0.90)", () => {
+  const tierBStage = {
+    symbol: "GIGGLEUSDT",
+    stage: "exhaustion_staging",
+    reason: "awaiting_ordered_ema20_retest",
+    observed_at: "2026-12-17T05:00:00+00:00",
+    expires_at: "2026-12-17T06:15:00+00:00",
+    radar_lane: "WATCHLIST",
+    conviction_tier: "tier_b",
+    pre_peak_pump_pct: 40.9,
+    net_pump_vs_72h_open_pct: 39.95,
+    peak_vs_98h_high_ratio: 1.0,
+    below_ema80: false,
+    volume_decay_ratio: 1.45,
+    rsi_1h: 44.0,
+    drawdown_from_peak_pct: -24.0,
+    rel_ret_6h_vs_btc: -2.0,
+    last_price: 1.0,
+    ema20_1h: 1.04,
+  };
+  assert.equal(isPbuMainWatchlistStage(tierBStage), true);
+  // MIRAUSDT specimen: net72 >= +15% but peak_vs_98h_high_ratio = 0.6026 (< 0.90) -> excluded!
+  assert.equal(isPbuMainWatchlistStage({ ...tierBStage, symbol: "MIRAUSDT", peak_vs_98h_high_ratio: 0.6026 }), false);
+  assert.equal(
+    isPbuMainWatchlistEpisode({ ...baseEpisode, symbol: "MIRAUSDT", radar_lane: "WATCHLIST", peak_vs_98h_high_ratio: 0.6026 }),
+    false,
+  );
+  assert.equal(
+    isPbuMainWatchlistEpisode({ ...baseEpisode, symbol: "SKYAIUSDT", conviction_tier: "tier_b", radar_lane: "WATCHLIST", peak_vs_98h_high_ratio: 1.0 }),
+    true,
+  );
+});

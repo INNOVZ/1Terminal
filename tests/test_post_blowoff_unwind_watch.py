@@ -160,7 +160,7 @@ def _blowoff_unwind_candles(
             else:
                 o, c = final_close * 1.055, final_close
                 h, lo = final_close * 1.09, final_close * 0.992
-        if i == 10:
+        if i == max(10, bars_count - 60):
             lo = min(lo, low_base)
         candles.append(
             Candle(
@@ -555,7 +555,9 @@ def test_pbu_rejects_quiet_range_illiquid_and_non_rolling_setups() -> None:
     # Deeply oversold flush (RSI < 30) stays in EXHAUSTION_STAGING (anti-flush-chasing!)
     flush_seq: list[tuple[float, float, float, float]] = []
     for i in range(56):
-        if i < 30:
+        if i < 10:
+            flush_seq.append((1.20, 1.24, 1.18, 1.22))
+        elif i < 30:
             flush_seq.append((1.60, 1.62, 1.58, 1.60))
         else:
             px = 1.60 - (i - 29) * 0.024
@@ -2427,13 +2429,20 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
     assert pre_checks[-1]["title"] == "Independent Radar Qualification"
     assert pre_checks[-1]["passed"] is False
 
-    # 3b. TIER B, non-top-gainer (<20% 72h & no >=30% 14d pump), rebound veto (>= +3pp), legacy missing-trigger stay SHADOW_ONLY
+    # 3b. Unified v4.2 promotes TIER B blow-offs to WATCHLIST; non-top-gainer (<20% 72h),
+    # stale lower-high (peak_vs_98h < 0.90), rebound veto (>= +3pp), and missing-trigger stay SHADOW_ONLY.
     tier_b_lane, tier_b_reason, _ = evaluate_pbu_radar_graduation(
         replace(ep, conviction_tier="tier_b"),
         current_policy_version=ep.policy_version,
         now=T0 + timedelta(minutes=5),
     )
-    assert tier_b_lane == "SHADOW_ONLY" and tier_b_reason == "tier_b_shadow_only"
+    assert tier_b_lane == "WATCHLIST" and tier_b_reason == "awaiting_closed_bar_breakdown"
+    stale_lh_lane, stale_lh_reason, _ = evaluate_pbu_radar_graduation(
+        replace(ep, symbol="MIRAUSDT", peak_vs_98h_high_ratio=D("0.6026")),
+        current_policy_version=ep.policy_version,
+        now=T0 + timedelta(minutes=5),
+    )
+    assert stale_lh_lane == "SHADOW_ONLY" and stale_lh_reason == "stale_lower_high_below_98h_peak"
     low_pump_lane, low_pump_reason, _ = evaluate_pbu_radar_graduation(
         replace(ep, pre_peak_pump_pct=D("8.5"), htf_pump_14d_pct=D("12.0")),
         current_policy_version=ep.policy_version,
@@ -2578,11 +2587,19 @@ def test_pbu_target_ladder_checklist_and_watchlist_to_radar_graduation(tmp_path:
         "rsi_1h": 34.3, "drawdown_from_peak_pct": -18.4, "rel_ret_6h_vs_btc": 0.18,
         "last_price": 0.8255, "ema20_1h": 0.8415,
     }) is False
-    # TIER B (volume_decay_ratio > 0.70) is blocked!
+    # Unified v4.2 allows TIER B high-volume blow-off unwinds (volume_decay_ratio > 0.70) on Watchlist!
     assert is_actionable_pbu_watchlist_stage({
         "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
         "pre_peak_pump_pct": 35.0, "below_ema80": True, "volume_decay_ratio": 1.25,
         "rsi_1h": 40.0, "drawdown_from_peak_pct": -22.0, "rel_ret_6h_vs_btc": -1.0,
+        "last_price": 1.00, "ema20_1h": 1.03,
+    }) is True
+    # Stale lower-high (peak_vs_98h_high_ratio < 0.90, MIRAUSDT class) is blocked from Watchlist!
+    assert is_actionable_pbu_watchlist_stage({
+        "stage": "exhaustion_staging", "reason": "awaiting_ordered_ema20_retest",
+        "pre_peak_pump_pct": 35.0, "net_pump_vs_72h_open_pct": 22.7, "peak_vs_98h_high_ratio": 0.6026,
+        "below_ema80": True, "volume_decay_ratio": 0.29,
+        "rsi_1h": 43.0, "drawdown_from_peak_pct": -21.0, "rel_ret_6h_vs_btc": -1.0,
         "last_price": 1.00, "ema20_1h": 1.03,
     }) is False
     # Oversold vertical capitulation cliff (AIAUSDT class: RSI 18.6, -55.7% dd, -16.3% below EMA20) is blocked!
@@ -2949,10 +2966,11 @@ def test_pbu_summary_by_quality_overlays_and_graduation_readiness() -> None:
     assert q["partial50_t1_be"]["positive_resolved"] == 2
     assert q["partial50_t1_be"]["positive_rate_pct"] == 66.7
     assert q["partial50_t1_be"]["profit_factor"] == round((0.490 + 1.480) / 1.020, 3)
+    assert s_small["graduation_readiness"]["cohort"] == "unified_blowoff"
     assert s_small["graduation_readiness"]["status"] == "collecting_sample"
-    assert s_small["graduation_readiness"]["remaining_for_sample"] == 27
-    assert s_small["graduation_readiness"]["paired_measured_count"] == 3
-    assert s_small["graduation_readiness"]["remaining_for_paired_sample"] == 27
+    assert s_small["graduation_readiness"]["remaining_for_sample"] == 26
+    assert s_small["graduation_readiness"]["paired_measured_count"] == 4
+    assert s_small["graduation_readiness"]["remaining_for_paired_sample"] == 26
     assert s_small["graduation_readiness"]["baseline_eligible"] is False
     assert s_small["graduation_readiness"]["exit_comparison_ready"] is False
     assert s_small["graduation_readiness"]["ready_for_dedicated_radar_arm"] is False
@@ -3022,7 +3040,11 @@ async def test_pbu_slot_reservation_and_enrollment_derivatives_telemetry(tmp_pat
 
     db = tmp_path / "slot_deriv.sqlite3"
     store = PostBlowoffUnwindWatchStore(db)
-    policy = PbuWatchPolicy(max_active_watches=20, non_priority_max_active_watches=8)
+    policy = PbuWatchPolicy(
+        max_active_watches=20,
+        non_priority_max_active_watches=8,
+        enforce_prior_blowoff_pump_enrollment=False,
+    )
     svc = PostBlowoffUnwindWatchService(
         store,
         Settings(_env_file=None, state_db_path=db, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
@@ -3079,11 +3101,8 @@ async def test_pbu_slot_reservation_and_enrollment_derivatives_telemetry(tmp_pat
         dc_replace(bar, volume=D("2000000")) if 63 <= idx <= 66 else bar
         for idx, bar in enumerate(raw_ta)
     ]
-    # New Non-Priority TIER B candidate (high recent volume -> volume_decay > 0.70 -> tier_b)
-    tb_bars = [
-        dc_replace(bar, volume=D("2000000")) if idx >= 84 else bar
-        for idx, bar in enumerate(raw_ta)
-    ]
+    # New Non-Priority low-pump candidate (< 20% prior pump under broad policy -> non-priority)
+    tb_bars = _blowoff_unwind_candles(T0, peak=1.10, low_base=1.00, final_close=0.82, bars_count=90)
 
     insts = [_inst("BTCUSDT"), _inst("NEWB1USDT"), _inst("NEWA1USDT")] + [
         _inst(f"OLD{i}USDT") for i in range(10)
@@ -3401,6 +3420,7 @@ async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_
     from algotrader.domain.post_blowoff_unwind_watch import (
         PBU_ADMISSION_POLICY_BROAD,
         PBU_ADMISSION_POLICY_PUMP20,
+        PBU_ADMISSION_POLICY_V42_UNIFIED,
     )
 
     # Low-pump bearish failed retest (~10% pre_peak_pump_pct < 20%) vs >= 20% blow-off.
@@ -3408,10 +3428,15 @@ async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_
     blowoff_bars = _blowoff_unwind_candles(T0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=90)
     btc_bars = _blowoff_unwind_candles(T0, peak=62000.0, low_base=61000.0, final_close=61800.0, bars_count=90)
 
-    # 1. Prospective shadow challenger mode (default enforce=False): admits both, logs counterfactual block & admission_policy_id.
+    # 1. Broad shadow challenger mode (enforce=False): admits both, logs counterfactual block & admission_policy_id.
     db_shadow = tmp_path / "f3_shadow.sqlite3"
     store_shadow = PostBlowoffUnwindWatchStore(db_shadow)
-    settings_shadow = Settings(state_db_path=db_shadow, post_blowoff_unwind_watch_enabled=True)
+    settings_shadow = Settings(
+        state_db_path=db_shadow,
+        post_blowoff_unwind_watch_enabled=True,
+        pbu_enforce_prior_pump_enrollment=False,
+        pbu_enforce_rebound_veto_enrollment=False,
+    )
     svc_shadow = PostBlowoffUnwindWatchService(store_shadow, settings_shadow)
     assert svc_shadow.policy.enforce_prior_blowoff_pump_enrollment is False
     assert svc_shadow.policy.admission_policy_id == PBU_ADMISSION_POLICY_BROAD
@@ -3438,20 +3463,21 @@ async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_
     assert snap_shadow["summary"]["by_quality"]["prior_pump_lt_20"]["total_episodes"] == 1
     assert all(ep["admission_policy_id"] == PBU_ADMISSION_POLICY_BROAD for ep in snap_shadow["active"])
 
-    # 2. Enforced mode (enforce=True): rejects <20% new enrollments with no_prior_blowoff_pump_72h,
-    #    admits >=20%, and preserves any pre-existing active <20% episodes without eviction.
+    # 2. v4.2 default enforced mode (enforce=True): rejects <20% new enrollments with no_prior_blowoff_pump_72h,
+    #    admits >=20%, and tags v4.2 unified admission policy.
     db_enf = tmp_path / "f3_enforced.sqlite3"
     store_enf = PostBlowoffUnwindWatchStore(db_enf)
     settings_enf = Settings(
         state_db_path=db_enf,
         post_blowoff_unwind_watch_enabled=True,
-        pbu_enforce_prior_pump_enrollment=True,
     )
     svc_enf = PostBlowoffUnwindWatchService(store_enf, settings_enf)
     assert svc_enf.policy.enforce_prior_blowoff_pump_enrollment is True
-    assert svc_enf.policy.admission_policy_id == PBU_ADMISSION_POLICY_PUMP20
+    assert svc_enf.policy.enforce_rebound_veto_enrollment is True
+    assert svc_enf.policy.admission_policy_id == PBU_ADMISSION_POLICY_V42_UNIFIED
+    assert PbuWatchPolicy(enforce_rebound_veto_enrollment=False).admission_policy_id == PBU_ADMISSION_POLICY_PUMP20
     cyc_enf = await svc_enf.run_cycle(market, evaluated_at=T0)
     assert cyc_enf["enrolled_count"] == 1
     assert cyc_enf["rejection_counts"].get("no_prior_blowoff_pump_72h") == 1
     assert [ep.symbol for ep in store_enf.active_episodes()] == ["BLOWOFFUSDT"]
-    assert store_enf.active_episodes()[0].admission_policy_id == PBU_ADMISSION_POLICY_PUMP20
+    assert store_enf.active_episodes()[0].admission_policy_id == PBU_ADMISSION_POLICY_V42_UNIFIED

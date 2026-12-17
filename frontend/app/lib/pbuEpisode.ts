@@ -155,8 +155,13 @@ function isDeadCatBounceBelowNet72hPump(netPump72h?: number | null): boolean {
   return typeof netPump72h === "number" && Number.isFinite(netPump72h) && netPump72h < 15;
 }
 
+function isStaleLowerHighBelow98hPeak(peakRatio98h?: number | null): boolean {
+  return typeof peakRatio98h === "number" && Number.isFinite(peakRatio98h) && peakRatio98h < 0.9;
+}
+
 export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
   if (isDeadCatBounceBelowNet72hPump(episode.net_pump_vs_72h_open_pct)) return false;
+  if (isStaleLowerHighBelow98hPeak(episode.peak_vs_98h_high_ratio)) return false;
   return episode.state === "watching" && episode.direction === "short"
     && episode.shadow_only === true && episode.coverage_complete === true
     && episode.radar_lane === "WATCHLIST";
@@ -172,17 +177,7 @@ export function isPbuMainWatchlistStage(stage: PbuWatchlistStage): boolean {
   if (stage.reason !== "awaiting_ordered_ema20_retest") return false;
   if (!hasVerifiedPbuPriorPump(stage.pre_peak_pump_pct)) return false;
   if (isDeadCatBounceBelowNet72hPump(stage.net_pump_vs_72h_open_pct)) return false;
-  const isTierA =
-    stage.conviction_tier === "tier_a" ||
-    (stage.below_ema80 === true &&
-      typeof stage.volume_decay_ratio === "number" &&
-      stage.volume_decay_ratio <= 0.7);
-  if (
-    (stage.conviction_tier !== undefined && stage.conviction_tier !== null) ||
-    stage.below_ema80 !== undefined
-  ) {
-    if (!isTierA) return false;
-  }
+  if (isStaleLowerHighBelow98hPeak(stage.peak_vs_98h_high_ratio)) return false;
   if (typeof stage.rsi_1h === "number" && stage.rsi_1h < 30) return false;
   if (typeof stage.drawdown_from_peak_pct === "number" && stage.drawdown_from_peak_pct < -50) return false;
   if (typeof stage.rel_ret_6h_vs_btc === "number" && stage.rel_ret_6h_vs_btc >= 3) return false;
@@ -282,9 +277,16 @@ export function pbuEffectiveChecklist(episode: PbuShadowEpisode, currentPolicyVe
     },
     {
       title: "Recent Blow-Off & Conviction",
-      passed: hasVerifiedPbuPriorPump(episode.pre_peak_pump_pct) && episode.conviction_tier === "tier_a",
+      passed:
+        hasVerifiedPbuPriorPump(episode.pre_peak_pump_pct)
+        && !isDeadCatBounceBelowNet72hPump(episode.net_pump_vs_72h_open_pct)
+        && !isStaleLowerHighBelow98hPeak(episode.peak_vs_98h_high_ratio),
       status: episode.pre_peak_pump_pct == null ? "unknown"
-        : hasVerifiedPbuPriorPump(episode.pre_peak_pump_pct) && episode.conviction_tier === "tier_a" ? "passed" : "failed",
+        : (
+            hasVerifiedPbuPriorPump(episode.pre_peak_pump_pct)
+            && !isDeadCatBounceBelowNet72hPump(episode.net_pump_vs_72h_open_pct)
+            && !isStaleLowerHighBelow98hPeak(episode.peak_vs_98h_high_ratio)
+          ) ? "passed" : "failed",
       detail: `${episode.conviction_tier === "tier_a" ? "TIER A" : "TIER B"} · 6h vs BTC ${episode.rel_ret_6h_vs_btc === null ? "N/A" : `${episode.rel_ret_6h_vs_btc > 0 ? "+" : ""}${episode.rel_ret_6h_vs_btc} pp`}`,
     },
     {

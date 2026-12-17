@@ -39,9 +39,10 @@ from algotrader.domain.precision import ceil_to_increment, floor_to_increment
 
 ZERO = Decimal("0")
 HUNDRED = Decimal("100")
-POLICY_VERSION = "pbu-shadow-watch-v4.1-fast-blowoff"
+POLICY_VERSION = "pbu-shadow-watch-v4.2-unified-blowoff"
 PBU_ADMISSION_POLICY_BROAD = "pbu-adm-v1-broad"
 PBU_ADMISSION_POLICY_PUMP20 = "pbu-adm-v2-pump20"
+PBU_ADMISSION_POLICY_V42_UNIFIED = "pbu-adm-v3-unified-blowoff"
 PBU_PRIOR_PUMP_WINDOW_SPEC = "48h_peak_vs_low_from_up_to_72h_closed_1h_history"
 BREAKDOWN_RULE_VERSION = "ordered-retest-floor-1h-close-v1"
 
@@ -145,6 +146,44 @@ def passes_pbu_breadth_cap(
     if not val.is_finite():
         return None
     return val <= max_pct
+
+
+def passes_pbu_breadth_floor(
+    market_breadth_24h_pct: Decimal | float | str | None,
+    *,
+    min_pct: Decimal = Decimal("25.0"),
+) -> bool | None:
+    """Return True/False when enrollment 24h market breadth is recorded, else None (anti-washout challenger)."""
+    if market_breadth_24h_pct is None or isinstance(market_breadth_24h_pct, bool):
+        return None
+    try:
+        val = Decimal(str(market_breadth_24h_pct))
+    except Exception:
+        return None
+    if not val.is_finite():
+        return None
+    return val >= min_pct
+
+
+def has_verified_pbu_peak_98h_freshness(
+    peak_vs_98h_high_ratio: Decimal | float | int | str | None,
+    *,
+    min_ratio: Decimal = PBU_PEAK_VS_98H_HIGH_MIN_RATIO,
+) -> bool | None:
+    """Return True/False when 48h peak vs 98h high ratio is recorded, else None (short/legacy history).
+
+    Blocks stale lower-high bounces inside an earlier multi-day crash (e.g. MIRAUSDT at 0.6026)
+    from surfacing on the main Watchlist.
+    """
+    if peak_vs_98h_high_ratio is None or isinstance(peak_vs_98h_high_ratio, bool):
+        return None
+    try:
+        val = Decimal(str(peak_vs_98h_high_ratio))
+    except Exception:
+        return None
+    if not val.is_finite():
+        return None
+    return val >= min_ratio
 
 
 def compute_pbu_closed_4h_ema50_state(
@@ -262,29 +301,33 @@ class PbuWatchPolicy:
     friction_fraction: Decimal = Decimal("0.002")
     horizon_hours: int = 24
     cooldown_hours: int = 48
+    # Reset active cooldown after a STOP_BREACHED episode if the symbol makes a fresh parabolic peak
+    # >= 1.15x the prior episode's peak (prevents being locked out of the real blow-off leg).
+    cooldown_reset_new_peak_multiplier: Decimal = Decimal("1.15")
     # Bounded capacities
     max_active_watches: int = 20
-    # Reserve 12/20 slots for verified TIER A Blow-Off new admissions; non-priority capped at 8/20.
+    # Reserve 12/20 slots for verified unified blow-off new admissions; non-priority capped at 8/20.
     non_priority_max_active_watches: int = 8
     max_candidates_per_cycle: int = 40
     stage0_loser_slots: int = 25
     stage0_gainer_slots: int = 10
     stage0_fresh_gainer_reserve: int = 6
     stage0_gainer_min_24h_pct: Decimal = Decimal("10.0")
-    # F3 prospective challenger flag (default False: log counterfactual blocks via
-    # has_verified_pbu_prior_pump single source of truth; set True to enforce >=20% prior pump).
-    enforce_prior_blowoff_pump_enrollment: bool = False
+    # v4.2 unified blow-off admission gates: enforce >=20% prior pump and <+3pp 6h rebound veto
+    # by default (cuts empirically proven -11.7R combined bleed across 59 live episodes).
+    enforce_prior_blowoff_pump_enrollment: bool = True
+    enforce_rebound_veto_enrollment: bool = True
     min_closed_1h_bars: int = 50
     quote_max_age_seconds: float = 300.0
     quote_max_future_seconds: float = 60.0
 
     @property
     def admission_policy_id(self) -> str:
-        return (
-            PBU_ADMISSION_POLICY_PUMP20
-            if self.enforce_prior_blowoff_pump_enrollment
-            else PBU_ADMISSION_POLICY_BROAD
-        )
+        if self.enforce_prior_blowoff_pump_enrollment and self.enforce_rebound_veto_enrollment:
+            return PBU_ADMISSION_POLICY_V42_UNIFIED
+        if self.enforce_prior_blowoff_pump_enrollment:
+            return PBU_ADMISSION_POLICY_PUMP20
+        return PBU_ADMISSION_POLICY_BROAD
 
     def __post_init__(self) -> None:
         if self.confirmation_mode not in ("htf_failed_retest", "legacy_pbu_3track"):
@@ -1488,7 +1531,7 @@ def has_verified_pbu_net_pump(
 
 
 def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
-    """Return True iff a staged PBU candidate is a Tier-A post-blowoff top gainer coiled near 1H EMA20."""
+    """Return True iff a staged PBU candidate is a fresh unified post-blowoff top gainer coiled near 1H EMA20."""
     if row.get("stage") != PbuFunnelStage.EXHAUSTION_STAGING.value:
         return False
     if row.get("reason") != "awaiting_ordered_ema20_retest":
@@ -1497,22 +1540,11 @@ def is_actionable_pbu_watchlist_stage(row: Mapping[str, Any]) -> bool:
     pump_val = row.get("pre_peak_pump_pct")
     if not has_verified_pbu_prior_pump(pump_val):
         return False
-    # Block dead-cat bounces inside deeper crashes (h48 < open_72h * 1.15) from Watchlist.
+    # Block dead-cat bounces inside deeper crashes (h48 < open_72h * 1.15) and stale lower-highs
+    # (h48 < max_high_98h * 0.90) from the main Watchlist.
     if has_verified_pbu_net_pump(row.get("net_pump_vs_72h_open_pct")) is False:
         return False
-    # Require TIER A exhaustion quality (< 1H EMA80 & volume decay <= 0.70)
-    tier = row.get("conviction_tier")
-    below_ema80 = row.get("below_ema80")
-    vol_decay = row.get("volume_decay_ratio")
-    is_tier_a = (
-        tier == "tier_a"
-        or (
-            below_ema80 is True
-            and isinstance(vol_decay, (int, float))
-            and Decimal(str(vol_decay)) <= DEFAULT_PBU_POLICY.tier_a_max_volume_decay
-        )
-    )
-    if not is_tier_a:
+    if has_verified_pbu_peak_98h_freshness(row.get("peak_vs_98h_high_ratio")) is False:
         return False
     rsi_val = row.get("rsi_1h")
     if isinstance(rsi_val, (int, float)) and rsi_val < 30.0:
@@ -1586,12 +1618,12 @@ def evaluate_pbu_radar_graduation(
         return "SHADOW_ONLY", "coverage_or_policy_ineligible", rem_rr
     if episode.breakdown_trigger is None:
         return "SHADOW_ONLY", "no_frozen_breakdown_trigger", rem_rr
-    if episode.conviction_tier != "tier_a":
-        return "SHADOW_ONLY", "tier_b_shadow_only", rem_rr
     if not has_verified_pbu_prior_pump(episode.pre_peak_pump_pct):
         return "SHADOW_ONLY", "prior_pump_below_threshold", rem_rr
     if has_verified_pbu_net_pump(episode.net_pump_vs_72h_open_pct) is False:
         return "SHADOW_ONLY", "dead_cat_bounce_below_net_72h_pump", rem_rr
+    if has_verified_pbu_peak_98h_freshness(episode.peak_vs_98h_high_ratio) is False:
+        return "SHADOW_ONLY", "stale_lower_high_below_98h_peak", rem_rr
     if (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
@@ -1679,6 +1711,7 @@ def build_pbu_episode_checklist(
     has_prior_pump = has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
     net_pump_check = has_verified_pbu_net_pump(episode.net_pump_vs_72h_open_pct)
     dead_cat_bounce = net_pump_check is False
+    stale_lower_high = has_verified_pbu_peak_98h_freshness(episode.peak_vs_98h_high_ratio) is False
     decay_txt = (
         f"Vol decay {float(episode.volume_decay_ratio):.2f}×"
         if episode.volume_decay_ratio is not None
@@ -1694,16 +1727,21 @@ def build_pbu_episode_checklist(
         if episode.net_pump_vs_72h_open_pct is not None
         else ""
     )
+    pk_98h_txt = (
+        f" · 98h peak {float(episode.peak_vs_98h_high_ratio):.2f}×"
+        if episode.peak_vs_98h_high_ratio is not None
+        else ""
+    )
     pump_txt = (
-        f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt} (14d +{float(episode.htf_pump_14d_pct):.1f}%)"
+        f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt}{pk_98h_txt} (14d +{float(episode.htf_pump_14d_pct):.1f}%)"
         if episode.htf_pump_14d_pct is not None
-        else f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt}"
+        else f"Pump +{float(episode.pre_peak_pump_pct):.1f}%{net_72h_txt}{pk_98h_txt}"
     )
     rebound_vetoed = (
         episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
     )
-    gate3_ok = is_tier_a and has_prior_pump and not dead_cat_bounce and not rebound_vetoed
+    gate3_ok = has_prior_pump and not dead_cat_bounce and not stale_lower_high and not rebound_vetoed
     gate3 = {
         "title": "Tier-A Blow-Off & Rebound Guard",
         "passed": gate3_ok,
@@ -1714,7 +1752,11 @@ def build_pbu_episode_checklist(
             else (
                 f"Dead-cat bounce (72h net < +15%) · {pump_txt} · {decay_txt} · {btc_txt}"
                 if dead_cat_bounce
-                else f"{'TIER A' if is_tier_a else 'TIER B (Shadow only)'} · {pump_txt} · {decay_txt} · {btc_txt}"
+                else (
+                    f"Stale lower-high (98h peak ratio < 0.90) · {pump_txt} · {decay_txt} · {btc_txt}"
+                    if stale_lower_high
+                    else f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {decay_txt} · {btc_txt}"
+                )
             )
         ),
     }
@@ -1804,20 +1846,23 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     has_pump = has_verified_pbu_prior_pump(pump_val)
     net_pump_val = row.get("net_pump_vs_72h_open_pct")
     dead_cat_bounce = has_verified_pbu_net_pump(net_pump_val) is False
+    peak_98h_val = row.get("peak_vs_98h_high_ratio")
+    stale_lower_high = has_verified_pbu_peak_98h_freshness(peak_98h_val) is False
     rebound_vetoed = isinstance(btc_val, (int, float)) and Decimal(str(btc_val)) >= PBU_GRADUATION_MAX_REL_6H_PP
     gate3_ok = (
         is_staging
-        and is_tier_a
         and has_pump
         and not dead_cat_bounce
+        and not stale_lower_high
         and not rebound_vetoed
         and row.get("reason") not in ("broad_market_rally_guard", "market_breadth_unavailable")
     )
     net_txt = f" · 72h net {net_pump_val:+.1f}%" if isinstance(net_pump_val, (int, float)) else ""
+    pk98_txt = f" · 98h peak {peak_98h_val:.2f}×" if isinstance(peak_98h_val, (int, float)) else ""
     pump_txt = (
-        f"Pump +{pump_val:.1f}%{net_txt} (14d +{htf_pump_val:.1f}%)"
+        f"Pump +{pump_val:.1f}%{net_txt}{pk98_txt} (14d +{htf_pump_val:.1f}%)"
         if isinstance(pump_val, (int, float)) and isinstance(htf_pump_val, (int, float))
-        else f"Pump +{pump_val:.1f}%{net_txt}"
+        else f"Pump +{pump_val:.1f}%{net_txt}{pk98_txt}"
         if isinstance(pump_val, (int, float))
         else "Pump N/A"
     )
@@ -1830,7 +1875,11 @@ def build_pbu_stage_checklist(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         "detail": (
             f"Dead-cat bounce (72h net < +15%) · {pump_txt} · {dec_txt} · {btc_txt}"
             if dead_cat_bounce
-            else f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {dec_txt} · {btc_txt}"
+            else (
+                f"Stale lower-high (98h peak ratio < 0.90) · {pump_txt} · {dec_txt} · {btc_txt}"
+                if stale_lower_high
+                else f"{'TIER A' if is_tier_a else 'TIER B'} · {pump_txt} · {dec_txt} · {btc_txt}"
+            )
         ),
     }
     has_proj = isinstance(proj_trigger, (int, float)) and proj_trigger > 0
@@ -2066,6 +2115,17 @@ def evaluate_pbu_candidate(
                     qualified=False,
                     stage=PbuFunnelStage.UNQUALIFIED,
                     reason="no_prior_blowoff_pump_72h",
+                    **base_kwargs,
+                )
+            if (
+                policy.enforce_rebound_veto_enrollment
+                and rel_ret_6h_vs_btc is not None
+                and rel_ret_6h_vs_btc >= PBU_GRADUATION_MAX_REL_6H_PP
+            ):
+                return PbuEvaluation(
+                    qualified=False,
+                    stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                    reason="rebound_veto_rel6h_above_3pp",
                     **base_kwargs,
                 )
             if rsi_1h < policy.retest_min_rsi_1h:
@@ -3590,33 +3650,30 @@ def compute_pbu_conviction_score_raw(episode: PbuWatchEpisode) -> int:
     )
 
 
-def is_pbu_tier_a_blowoff(episode: PbuWatchEpisode) -> bool:
-    """Empirically validated primary PBU cohort (TIER A + >=20% 72h pump + verified RS6 < +3pp)."""
+def is_pbu_unified_blowoff(episode: PbuWatchEpisode) -> bool:
+    """Unified PBU v4.2 blow-off cohort (TIER A + TIER B with >=20% 72h pump and RS6 < +3pp)."""
     return (
-        episode.conviction_tier == "tier_a"
-        and has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
+        has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
         and episode.rel_ret_6h_vs_btc is not None
         and episode.rel_ret_6h_vs_btc.is_finite()
         and episode.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
     )
+
+
+def is_pbu_tier_a_blowoff(episode: PbuWatchEpisode) -> bool:
+    """Empirically tracked TIER A blow-off sub-cohort (TIER A + >=20% 72h pump + verified RS6 < +3pp)."""
+    return episode.conviction_tier == "tier_a" and is_pbu_unified_blowoff(episode)
 
 
 def is_pbu_tier_b_blowoff(episode: PbuWatchEpisode) -> bool:
-    """Secondary shadow-only cohort (TIER B + >=20% 72h pump + verified RS6 < +3pp)."""
-    return (
-        episode.conviction_tier == "tier_b"
-        and has_verified_pbu_prior_pump(episode.pre_peak_pump_pct)
-        and episode.rel_ret_6h_vs_btc is not None
-        and episode.rel_ret_6h_vs_btc.is_finite()
-        and episode.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
-    )
+    """Empirically tracked TIER B blow-off sub-cohort (TIER B + >=20% 72h pump + verified RS6 < +3pp)."""
+    return episode.conviction_tier == "tier_b" and is_pbu_unified_blowoff(episode)
 
 
 def is_pbu_priority_evaluation(evaluation: PbuEvaluation) -> bool:
-    """Explicit priority cohort check for new admissions (matches `is_pbu_tier_a_blowoff`)."""
+    """Priority cohort check for new admissions (unified TIER A + TIER B blow-offs)."""
     return (
-        evaluation.conviction_tier == "tier_a"
-        and has_verified_pbu_prior_pump(evaluation.pre_peak_pump_pct)
+        has_verified_pbu_prior_pump(evaluation.pre_peak_pump_pct)
         and evaluation.rel_ret_6h_vs_btc is not None
         and evaluation.rel_ret_6h_vs_btc.is_finite()
         and evaluation.rel_ret_6h_vs_btc < PBU_GRADUATION_MAX_REL_6H_PP
@@ -3737,13 +3794,47 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         for tier in ("tier_a", "tier_b")
     }
     tier_a_blowoff = _summarize_subset([e for e in episodes if is_pbu_tier_a_blowoff(e)])
+    unified_blowoff = _summarize_subset([e for e in episodes if is_pbu_unified_blowoff(e)])
 
     def _raw_score(ep: PbuWatchEpisode) -> int:
         return ep.conviction_score_raw if ep.conviction_score_raw is not None else compute_pbu_conviction_score_raw(ep)
 
     by_quality = {
+        "unified_blowoff": unified_blowoff,
         "tier_a_blowoff": tier_a_blowoff,
         "tier_b_blowoff": _summarize_subset([e for e in episodes if is_pbu_tier_b_blowoff(e)]),
+        "unified_blowoff_breadth_ge_25": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and passes_pbu_breadth_floor(e.enrollment_market_breadth_24h_pct) is True
+            ]
+        ),
+        "unified_blowoff_breadth_lt_25": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and passes_pbu_breadth_floor(e.enrollment_market_breadth_24h_pct) is False
+            ]
+        ),
+        "unified_blowoff_pump_ge_40": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and e.pre_peak_pump_pct.is_finite()
+                and e.pre_peak_pump_pct >= Decimal("40.0")
+            ]
+        ),
+        "unified_blowoff_above_closed_4h_ema50": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e) and e.below_closed_4h_ema50 is False
+            ]
+        ),
         "score_ge_75_raw": _summarize_subset(
             [e for e in episodes if _raw_score(e) >= PBU_CONVICTION_SCORE_RAW_CHALLENGER_THRESHOLD]
         ),
@@ -3820,13 +3911,15 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
                 and passes_pbu_ema20_distance_cap(e.dist_below_1h_ema20_pct) is True
             ]
         ),
-        "other": _summarize_subset([e for e in episodes if not is_pbu_tier_a_blowoff(e)]),
+        "other": _summarize_subset([e for e in episodes if not is_pbu_unified_blowoff(e)]),
     }
-    measured = int(tier_a_blowoff["measured_count"])
-    paired = tier_a_blowoff["paired_exits"]
+    measured = int(unified_blowoff["measured_count"])
+    paired = unified_blowoff["paired_exits"]
     paired_count = int(paired["paired_measured_count"])
-    wr = tier_a_blowoff["positive_rate_pct"]
-    pf = tier_a_blowoff["profit_factor"]
+    wr = unified_blowoff["positive_rate_pct"]
+    pf = unified_blowoff["profit_factor"]
+    p33_paired = paired["partial33_t1_075r_be"]
+    p50_paired = paired["partial50_t1_be"]
     # Require defined PF (downside observed & bounded), verified WR, and full sample size.
     baseline_eligible = (
         measured >= PBU_RADAR_ARM_MIN_MEASURED
@@ -3834,22 +3927,39 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         and wr >= PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT
         and pf is not None
         and pf >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR
-        and int(tier_a_blowoff["positive_resolved"]) > 0
+        and int(unified_blowoff["positive_resolved"]) > 0
+    )
+    partial33_eligible = (
+        int(p33_paired["measured_count"]) >= PBU_RADAR_ARM_MIN_MEASURED
+        and p33_paired["positive_rate_pct"] is not None
+        and p33_paired["positive_rate_pct"] >= PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT
+        and p33_paired["profit_factor"] is not None
+        and p33_paired["profit_factor"] >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR
+        and int(p33_paired["positive_resolved"]) > 0
+    )
+    partial50_eligible = (
+        int(p50_paired["measured_count"]) >= PBU_RADAR_ARM_MIN_MEASURED
+        and p50_paired["positive_rate_pct"] is not None
+        and p50_paired["positive_rate_pct"] >= PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT
+        and p50_paired["profit_factor"] is not None
+        and p50_paired["profit_factor"] >= PBU_RADAR_ARM_MIN_PROFIT_FACTOR
+        and int(p50_paired["positive_resolved"]) > 0
     )
     # Exit-policy selection requires 30 complete 4-arm paired rows across identical episode IDs.
     exit_comparison_ready = paired_count >= PBU_RADAR_ARM_MIN_MEASURED
-    ready = baseline_eligible and exit_comparison_ready
+    any_arm_eligible = baseline_eligible or partial33_eligible or partial50_eligible
+    ready = any_arm_eligible and exit_comparison_ready
     if ready:
         status = "ready_for_flag_review"
     elif measured < PBU_RADAR_ARM_MIN_MEASURED:
         status = "collecting_sample"
-    elif baseline_eligible and not exit_comparison_ready:
+    elif any_arm_eligible and not exit_comparison_ready:
         status = "collecting_paired_exit_sample"
     else:
         status = "below_edge_threshold"
     graduation_readiness = {
-        "cohort": "tier_a_blowoff",
-        "criteria": "tier_a + pre_peak_pump_pct >= 20% + verified rel_ret_6h_vs_btc < +3pp",
+        "cohort": "unified_blowoff",
+        "criteria": "unified blow-off (tier_a + tier_b) + pre_peak_pump_pct >= 20% + verified rel_ret_6h_vs_btc < +3pp",
         "min_required_measured": PBU_RADAR_ARM_MIN_MEASURED,
         "min_positive_rate_pct": PBU_RADAR_ARM_MIN_POSITIVE_RATE_PCT,
         "min_profit_factor": PBU_RADAR_ARM_MIN_PROFIT_FACTOR,
@@ -3858,14 +3968,16 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
         "paired_measured_count": paired_count,
         "remaining_for_paired_sample": max(0, PBU_RADAR_ARM_MIN_MEASURED - paired_count),
         "baseline_eligible": baseline_eligible,
+        "partial33_eligible": partial33_eligible,
+        "partial50_eligible": partial50_eligible,
         "exit_comparison_ready": exit_comparison_ready,
         "baseline_positive_rate_pct": wr,
         "baseline_profit_factor": pf,
-        "be_075r_profit_factor": tier_a_blowoff["be_075r"]["profit_factor"],
-        "partial50_t1_be_positive_rate_pct": tier_a_blowoff["partial50_t1_be"]["positive_rate_pct"],
-        "partial50_t1_be_profit_factor": tier_a_blowoff["partial50_t1_be"]["profit_factor"],
-        "partial33_t1_075r_be_positive_rate_pct": tier_a_blowoff["partial33_t1_075r_be"]["positive_rate_pct"],
-        "partial33_t1_075r_be_profit_factor": tier_a_blowoff["partial33_t1_075r_be"]["profit_factor"],
+        "be_075r_profit_factor": unified_blowoff["be_075r"]["profit_factor"],
+        "partial50_t1_be_positive_rate_pct": unified_blowoff["partial50_t1_be"]["positive_rate_pct"],
+        "partial50_t1_be_profit_factor": unified_blowoff["partial50_t1_be"]["profit_factor"],
+        "partial33_t1_075r_be_positive_rate_pct": unified_blowoff["partial33_t1_075r_be"]["positive_rate_pct"],
+        "partial33_t1_075r_be_profit_factor": unified_blowoff["partial33_t1_075r_be"]["profit_factor"],
         "paired_exits": {
             "baseline": paired["baseline"],
             "be_075r": paired["be_075r"],

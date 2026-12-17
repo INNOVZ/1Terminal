@@ -584,6 +584,28 @@ class PostBlowoffUnwindWatchStore:
             for row in rows
         }
 
+    def latest_cooldown_state_by_symbol(self) -> dict[str, tuple[datetime, PbuWatchState, Decimal]]:
+        """Return latest `(enrolled_at, state, peak_price)` per symbol for parabolic cooldown resets."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.symbol, e.enrolled_at, e.state, e.payload
+                FROM pbu_shadow_episodes e
+                INNER JOIN (
+                    SELECT symbol, MAX(enrolled_at) AS max_enrolled
+                    FROM pbu_shadow_episodes
+                    GROUP BY symbol
+                ) latest
+                ON e.symbol = latest.symbol AND e.enrolled_at = latest.max_enrolled
+                """
+            ).fetchall()
+        out: dict[str, tuple[datetime, PbuWatchState, Decimal]] = {}
+        for row in rows:
+            sym = str(row["symbol"])
+            ep = self._deserialize_episode(row["payload"])
+            out[sym] = (ep.enrolled_at, ep.state, ep.peak_price)
+        return out
+
     def list_episodes(self, limit: int = 100) -> list[PbuWatchEpisode]:
         with self._lock, self._connect() as conn:
             return self._read_recent_episodes(conn, limit)

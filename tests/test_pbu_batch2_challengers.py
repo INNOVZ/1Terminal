@@ -559,3 +559,196 @@ def test_net_72h_pump_and_98h_peak_ratio_require_full_contiguous_lookback() -> N
     )
     assert ev98.net_pump_vs_72h_open_pct is not None
     assert ev98.peak_vs_98h_high_ratio is not None
+
+
+@pytest.mark.asyncio
+async def test_v42_rebound_veto_enrollment_and_unified_tier_b_blowoff_watchlist(tmp_path: Path) -> None:
+    from dataclasses import replace as dc_replace
+    from algotrader.domain.post_blowoff_unwind_watch import (
+        POLICY_VERSION,
+        evaluate_pbu_candidate,
+        evaluate_pbu_radar_graduation,
+        create_pbu_episode,
+        summarize_pbu_episodes,
+    )
+    from tests.test_post_blowoff_unwind_watch import _blowoff_unwind_candles
+
+    t0 = datetime(2026, 12, 17, 5, 0, tzinfo=UTC)
+    raw = _blowoff_unwind_candles(t0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=98)
+    # High recent volume -> volume_decay > 0.70 -> tier_b blow-off
+    tb_bars = [
+        dc_replace(bar, volume=Decimal("2000000")) if idx >= 92 else bar
+        for idx, bar in enumerate(raw)
+    ]
+    q = Quote(
+        instrument_id=InstrumentId(Venue.BINANCE_USDM, "SKYAIUSDT"),
+        bid=Decimal("1.1200"),
+        ask=Decimal("1.1202"),
+        last=Decimal("1.1200"),
+        quote_volume_24h=Decimal("45000000"),
+        price_change_pct_24h=Decimal("-18.0"),
+        observed_at=t0,
+        received_at=t0,
+        exchange_observed_at=t0,
+        book_observed_at=t0,
+        ticker_observed_at=t0,
+    )
+
+    # 1. Rebound veto (>= +3pp vs BTC) is enforced at enrollment in v4.2!
+    ev_rebound = evaluate_pbu_candidate(
+        "SKYAIUSDT",
+        tb_bars,
+        now=t0,
+        quote=q,
+        tick_size=Decimal("0.0001"),
+        market_breadth_24h_pct=Decimal("45.0"),
+        btc_ret_6h_pct=Decimal("-10.0"),  # coin ret_6h > -7% -> rel_6h >= +3pp
+    )
+    assert ev_rebound.qualified is False
+    assert ev_rebound.reason == "rebound_veto_rel6h_above_3pp"
+
+    # 2. Clean TIER B blow-off qualifies and graduates directly to WATCHLIST under v4.2!
+    ev_ok = evaluate_pbu_candidate(
+        "SKYAIUSDT",
+        tb_bars,
+        now=t0,
+        quote=q,
+        tick_size=Decimal("0.0001"),
+        market_breadth_24h_pct=Decimal("45.0"),
+        btc_ret_6h_pct=Decimal("5.0"),
+    )
+    assert ev_ok.qualified is True
+    assert ev_ok.conviction_tier == "tier_b"
+    ep = create_pbu_episode(symbol="SKYAIUSDT", base_asset="SKYAI", evaluation=ev_ok, now=t0)
+    lane, reason, _ = evaluate_pbu_radar_graduation(
+        ep, current_policy_version=POLICY_VERSION, now=t0 + timedelta(minutes=5)
+    )
+    assert lane == "WATCHLIST"
+    assert reason == "awaiting_closed_bar_breakdown"
+    s = summarize_pbu_episodes([ep])
+    assert s["by_quality"]["unified_blowoff"]["total_episodes"] == 1
+    assert s["by_quality"]["tier_b_blowoff"]["total_episodes"] == 1
+    assert s["by_quality"]["unified_blowoff_breadth_ge_25"]["total_episodes"] == 1
+    assert s["graduation_readiness"]["cohort"] == "unified_blowoff"
+
+
+@pytest.mark.asyncio
+async def test_v42_parabolic_new_peak_resets_stop_breached_cooldown(tmp_path: Path) -> None:
+    """POWERUSDT regression: STOP_BREACHED cooldown resets when a fresh parabolic peak >= 1.15x old peak forms."""
+    from tests.test_post_blowoff_unwind_watch import _FakePbuMarket, _blowoff_unwind_candles, _inst, _quote
+
+    t0 = datetime(2026, 12, 17, 5, 0, tzinfo=UTC)
+    db = tmp_path / "power_cooldown.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        state_db_path=db,
+        post_blowoff_unwind_watch_enabled=True,
+    )
+    svc = PostBlowoffUnwindWatchService(store, settings)
+
+    # Seed two recently resolved episodes inside 48h cooldown (12h ago):
+    # - POWERUSDT: STOP_BREACHED at old peak 1.00 -> now ripped to 1.90 (>= 1.15x!) -> cooldown MUST reset!
+    # - NORMALUSDT: STOP_BREACHED at old peak 1.80 -> new peak 1.90 (< 1.15x) -> cooldown MUST hold!
+    # - EXPIREDUSDT: EXPIRED_24H at old peak 1.00 -> new peak 1.90 -> cooldown MUST hold (not STOP_BREACHED)!
+    def _seed(sym: str, base: str, state: PbuWatchState, peak: str) -> PbuWatchEpisode:
+        return PbuWatchEpisode(
+            episode_id=f"seed-{sym}",
+            symbol=sym,
+            base_asset=base,
+            state=state,
+            enrolled_at=t0 - timedelta(hours=12),
+            expires_at=t0 + timedelta(hours=12),
+            updated_at=t0 - timedelta(hours=10),
+            entry_price=Decimal("0.80"),
+            stop_price=Decimal("0.92"),
+            target_price=Decimal("0.56"),
+            atr_1h=Decimal("0.03"),
+            risk_fraction=Decimal("0.15"),
+            range_48h_pct=Decimal("40.0"),
+            drawdown_from_peak_pct=Decimal("-20.0"),
+            pos_in_range_48h=Decimal("0.25"),
+            quote_volume_24h=Decimal("50000000"),
+            latest_price=Decimal("0.93"),
+            peak_price=Decimal(peak),
+            pre_peak_pump_pct=Decimal("30.0"),
+            rel_ret_6h_vs_btc=Decimal("-2.0"),
+            resolved_at=t0 - timedelta(hours=10),
+            resolved_price=Decimal("0.93"),
+            realized_r=Decimal("-1.013"),
+        )
+
+    store.save_cycle(
+        {"cycle_id": "seed-cd", "evaluated_at": (t0 - timedelta(hours=10)).isoformat()},
+        [
+            _seed("POWERUSDT", "POWER", PbuWatchState.STOP_BREACHED, "1.00"),
+            _seed("NORMALUSDT", "NORMAL", PbuWatchState.STOP_BREACHED, "1.80"),
+            _seed("EXPIREDUSDT", "EXPIRED", PbuWatchState.EXPIRED_24H, "1.00"),
+        ],
+    )
+
+    new_bars = _blowoff_unwind_candles(t0, peak=1.90, low_base=1.00, final_close=1.12, bars_count=98)
+    btc_bars = _blowoff_unwind_candles(t0, peak=62000.0, low_base=61000.0, final_close=61800.0, bars_count=98)
+    market = _FakePbuMarket(
+        [_inst("BTCUSDT"), _inst("POWERUSDT", "POWER"), _inst("NORMALUSDT", "NORMAL"), _inst("EXPIREDUSDT", "EXPIRED")],
+        [
+            _quote("BTCUSDT", "61800", now=t0, vol_24h="5000000000", chg_24h="0.5"),
+            _quote("POWERUSDT", "1.1200", now=t0, vol_24h="80000000", chg_24h="-24.0"),
+            _quote("NORMALUSDT", "1.1200", now=t0, vol_24h="80000000", chg_24h="-18.0"),
+            _quote("EXPIREDUSDT", "1.1200", now=t0, vol_24h="80000000", chg_24h="-18.0"),
+        ],
+        {"BTCUSDT": btc_bars, "POWERUSDT": new_bars, "NORMALUSDT": new_bars, "EXPIREDUSDT": new_bars},
+    )
+    cyc = await svc.run_cycle(market, evaluated_at=t0)
+    assert cyc["cooldown_reset_new_peak_symbols"] == ["POWERUSDT"]
+    assert cyc["rejection_counts"].get("cooldown_active") == 2
+    assert [ep.symbol for ep in store.active_episodes()] == ["POWERUSDT"]
+
+
+def test_v42_snapshot_computes_full_summary_beyond_100_episodes(tmp_path: Path) -> None:
+    """Ensure snapshot() summarizes all stored episodes (>100) without silently truncating at 100."""
+    t0 = datetime(2026, 12, 17, 5, 0, tzinfo=UTC)
+    db = tmp_path / "over100.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        state_db_path=db,
+        post_blowoff_unwind_watch_enabled=True,
+    )
+    svc = PostBlowoffUnwindWatchService(store, settings)
+    eps = [
+        PbuWatchEpisode(
+            episode_id=f"ep-{i:03d}",
+            symbol=f"T{i:03d}USDT",
+            base_asset=f"T{i:03d}",
+            state=PbuWatchState.TARGET_REACHED if i % 2 == 0 else PbuWatchState.STOP_BREACHED,
+            enrolled_at=t0 - timedelta(hours=200 - i),
+            expires_at=t0 - timedelta(hours=176 - i),
+            updated_at=t0 - timedelta(hours=176 - i),
+            entry_price=Decimal("1.00"),
+            stop_price=Decimal("1.10"),
+            target_price=Decimal("0.80"),
+            atr_1h=Decimal("0.03"),
+            risk_fraction=Decimal("0.10"),
+            range_48h_pct=Decimal("45.0"),
+            drawdown_from_peak_pct=Decimal("-20.0"),
+            pos_in_range_48h=Decimal("0.25"),
+            quote_volume_24h=Decimal("50000000"),
+            latest_price=Decimal("0.80") if i % 2 == 0 else Decimal("1.10"),
+            pre_peak_pump_pct=Decimal("45.0"),
+            rel_ret_6h_vs_btc=Decimal("-2.0"),
+            resolved_at=t0 - timedelta(hours=176 - i),
+            resolved_price=Decimal("0.80") if i % 2 == 0 else Decimal("1.10"),
+            resolved_return_pct=Decimal("20.0") if i % 2 == 0 else Decimal("-10.0"),
+            realized_r=Decimal("1.98") if i % 2 == 0 else Decimal("-1.02"),
+        )
+        for i in range(115)
+    ]
+    store.save_cycle({"cycle_id": "bulk", "evaluated_at": t0.isoformat()}, eps)
+    snap = svc.snapshot()
+    assert snap["summary"]["measured_count"] == 115
+    assert snap["summary"]["by_quality"]["unified_blowoff"]["measured_count"] == 115
+    assert len(snap["resolved"]) == 115
+    snap_capped = svc.snapshot(resolved_limit=50)
+    assert snap_capped["summary"]["measured_count"] == 115
+    assert len(snap_capped["resolved"]) == 50

@@ -53,7 +53,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     has_verified_pbu_prior_pump,
     is_actionable_pbu_watchlist_stage,
     is_pbu_priority_evaluation,
-    is_pbu_tier_a_blowoff,
+    is_pbu_unified_blowoff,
     passes_pbu_breadth_cap,
     passes_pbu_ema20_distance_cap,
     plan_pbu_stage0_instruments,
@@ -89,8 +89,11 @@ class PostBlowoffUnwindWatchService:
         self.settings = settings
         self.policy = policy or PbuWatchPolicy(
             enforce_prior_blowoff_pump_enrollment=bool(
-                getattr(settings, "pbu_enforce_prior_pump_enrollment", False)
-            )
+                getattr(settings, "pbu_enforce_prior_pump_enrollment", True)
+            ),
+            enforce_rebound_veto_enrollment=bool(
+                getattr(settings, "pbu_enforce_rebound_veto_enrollment", True)
+            ),
         )
         self.top_gainer_store = top_gainer_store
         self._concurrency = max(1, int(concurrency))
@@ -317,15 +320,27 @@ class PostBlowoffUnwindWatchService:
         def _load_store_state() -> tuple[
             list[PbuWatchEpisode],
             list[PbuWatchEpisode],
-            dict[str, datetime],
+            dict[str, tuple[datetime, PbuWatchState | None, Decimal | None]],
             tuple[str, ...],
             dict[str, dict[str, Any]],
             dict[str, dict[str, Any]],
         ]:
+            cooldown_loader = getattr(self.store, "latest_cooldown_state_by_symbol", None)
+            cooldown_state: dict[str, tuple[datetime, PbuWatchState | None, Decimal | None]]
+            if callable(cooldown_loader):
+                cooldown_state = {
+                    sym: (enrolled_at, state, peak_price)
+                    for sym, (enrolled_at, state, peak_price) in cooldown_loader().items()
+                }
+            else:
+                cooldown_state = {
+                    sym: (enrolled_at, None, None)
+                    for sym, enrolled_at in self.store.latest_enrolled_by_symbol().items()
+                }
             return (
                 self.store.active_episodes(),
                 self.store.pending_25r_runner_episodes(),
-                self.store.latest_enrolled_by_symbol(),
+                cooldown_state,
                 self._active_top_gainer_handoff_symbols(),
                 self.store.recent_staging_records(now=now, max_age_hours=24),
                 self.store.recent_staging_records(now=now, max_age_hours=6),
@@ -334,7 +349,7 @@ class PostBlowoffUnwindWatchService:
         (
             active,
             pending_25r_runners,
-            latest_enrolled,
+            latest_cooldown,
             handoff_symbols,
             prior_staging,
             recent_6h_staging,
@@ -568,15 +583,41 @@ class PostBlowoffUnwindWatchService:
         enrollment_4h_ema50_missing = 0
 
         # 2. Evaluate Stage-0 selected symbols across the Watchlist -> Confirmed Short funnel.
+        cooldown_reset_new_peak_symbols: list[str] = []
         for inst in selected:
             sym = inst.id.symbol
             if sym in active_symbols_after or inst.base_asset in active_bases_after:
                 continue
-            prev_enrolled = latest_enrolled.get(sym)
-            if prev_enrolled is not None and (now - prev_enrolled) < cooldown_delta:
-                rejection_counts["cooldown_active"] += 1
-                continue
             bars = candles_by_symbol.get(sym)
+            cooldown_info = latest_cooldown.get(sym)
+            if cooldown_info is not None:
+                prev_enrolled, prev_state, prev_peak = cooldown_info
+                if (now - prev_enrolled) < cooldown_delta:
+                    # Reset cooldown if a previously STOP_BREACHED episode was blown away by a
+                    # fresh parabolic peak >= 1.15x the prior episode's peak (e.g. POWERUSDT).
+                    reset_cooldown = False
+                    if (
+                        prev_state is PbuWatchState.STOP_BREACHED
+                        and prev_peak is not None
+                        and prev_peak.is_finite()
+                        and prev_peak > Decimal("0")
+                        and bars
+                    ):
+                        closed_48h = [
+                            c for c in bars if c.closed and c.closed_at.astimezone(UTC) <= now
+                        ][-48:]
+                        if closed_48h:
+                            new_h48 = max(c.high for c in closed_48h)
+                            if (
+                                new_h48.is_finite()
+                                and new_h48 >= prev_peak * self.policy.cooldown_reset_new_peak_multiplier
+                            ):
+                                reset_cooldown = True
+                    if reset_cooldown:
+                        cooldown_reset_new_peak_symbols.append(sym)
+                    else:
+                        rejection_counts["cooldown_active"] += 1
+                        continue
             if not bars:
                 rejection_counts["candles_unavailable"] += 1
                 continue
@@ -660,7 +701,7 @@ class PostBlowoffUnwindWatchService:
         non_priority_cap = min(
             self.policy.non_priority_max_active_watches, self.policy.max_active_watches
         )
-        non_priority_active = sum(1 for ep in active_after if not is_pbu_tier_a_blowoff(ep))
+        non_priority_active = sum(1 for ep in active_after if not is_pbu_unified_blowoff(ep))
         deriv_fetches_used = 0
         pending_deriv_slots: list[tuple[int, int, Instrument]] = []
         ema50_4h_fetches_used = 0
@@ -754,7 +795,7 @@ class PostBlowoffUnwindWatchService:
                 non_priority_active += 1
             active_symbols_after.add(sym)
             active_bases_after.add(inst.base_asset)
-            latest_enrolled[sym] = now
+            latest_cooldown[sym] = (now, new_ep.state, new_ep.peak_price)
             enrolled_this_cycle += 1
             enrolled_symbols.append(sym)
             enrolled_by_track[new_ep.track.value] += 1
@@ -967,8 +1008,9 @@ class PostBlowoffUnwindWatchService:
             "enrolled_by_priority": dict(sorted(enrolled_by_priority.items())),
             "resolved_count": resolved_this_cycle,
             "active_count": len(active_after),
-            "active_priority_count": sum(1 for ep in active_after if is_pbu_tier_a_blowoff(ep)),
+            "active_priority_count": sum(1 for ep in active_after if is_pbu_unified_blowoff(ep)),
             "active_non_priority_count": non_priority_active,
+            "cooldown_reset_new_peak_symbols": cooldown_reset_new_peak_symbols,
             "non_priority_cap": non_priority_cap,
             "capacity_blocked_count": len(capacity_blocked_candidates),
             "capacity_blocked_candidates": capacity_blocked_candidates[:20],
@@ -1058,8 +1100,10 @@ class PostBlowoffUnwindWatchService:
             "episode": self._decorate_episode(episode, datetime.now(UTC)),
         }
 
-    def snapshot(self, *, limit: int = 100) -> dict[str, Any]:
+    def snapshot(self, *, limit: int = 1000, resolved_limit: int = 150) -> dict[str, Any]:
         # Include active episodes independently of terminal-history pagination.
+        # Compute summaries over full history (up to `limit`, default 1000) while keeping the
+        # serialized `resolved` list bounded for fast HTTP snapshots.
         now = datetime.now(UTC)
         active_eps, recent_eps, latest, staging_records = self.store.read_snapshot_state(
             limit=limit,
@@ -1073,10 +1117,11 @@ class PostBlowoffUnwindWatchService:
                 combined.append(ep)
                 seen.add(ep.episode_id)
         active = [self._decorate_episode(ep, now) for ep in active_eps]
+        resolved_cap = max(1, min(limit, resolved_limit))
         resolved = [
             self._decorate_episode(ep, now)
             for ep in combined if ep.state is not PbuWatchState.WATCHING
-        ]
+        ][:resolved_cap]
         early_watch = (
             list(latest.get("early_watch_candidates") or ())
             if isinstance(latest, dict) and latest.get("status") != "failed"
@@ -1123,6 +1168,9 @@ class PostBlowoffUnwindWatchService:
                         "risk_reward_ratio": row.get("risk_reward_ratio"),
                         "conviction_tier": row.get("conviction_tier"),
                         "pre_peak_pump_pct": row.get("pre_peak_pump_pct"),
+                        "net_pump_vs_72h_open_pct": row.get("net_pump_vs_72h_open_pct"),
+                        "peak_vs_98h_high_ratio": row.get("peak_vs_98h_high_ratio"),
+                        "true_net_pump_ge_15": row.get("true_net_pump_ge_15"),
                         "htf_pump_14d_pct": row.get("htf_pump_14d_pct"),
                         "htf_dd_14d_pct": row.get("htf_dd_14d_pct"),
                         "htf_pos_14d": row.get("htf_pos_14d"),
