@@ -97,7 +97,7 @@ export default function ST2EpisodePanel({
           gap: "6px",
         }}
       >
-        <TrendingUp size={13} /> ST2 MOMENTUM (BETA) · SEPARATE FROM 5/5 RADAR
+        <TrendingUp size={13} /> ST2 MOMENTUM (BETA)
       </div>
 
       {/* Header */}

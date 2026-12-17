@@ -18,8 +18,18 @@ import {
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, useMemo, useCallback, memo } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef, memo } from "react";
 import { Search, ShieldCheck, TrendingUp, X } from "lucide-react";
+import {
+  oppNavId,
+  pbuActiveNavId,
+  pbuStagedNavId,
+  resolveNextCandidateIndex,
+  shouldHandleCandidateArrowKey,
+  st2NavId,
+  universeNavId,
+  watchlistNavId,
+} from "../lib/candidateNavigation";
 import type { Candle } from "./TradingChart";
 import type { PlanDiagnostics } from "./PlanDiagnosticsPanel";
 
@@ -391,6 +401,7 @@ const CandidateCard = memo(function CandidateCard({
 
   return (
     <div
+      data-candidate-nav-id={oppNavId(opp.symbol)}
       onClick={handleClick}
       style={{
         padding: "12px 14px",
@@ -738,6 +749,7 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
     <Link
       href={pbuEpisodeHref(ep.episode_id)}
       scroll={false}
+      data-candidate-nav-id={pbuActiveNavId(ep.episode_id)}
       aria-current={isSelected ? "true" : undefined}
       style={{
         display: "block",
@@ -914,6 +926,7 @@ const PbuStageCard = memo(function PbuStageCard({
     <button
       type="button"
       className="pbu-staged-card"
+      data-candidate-nav-id={pbuStagedNavId(item.symbol)}
       aria-current={isSelected ? "true" : undefined}
       onClick={() => onSelect(item)}
     >
@@ -1063,6 +1076,7 @@ const ST2EpisodeCard = memo(function ST2EpisodeCard({
   return (
     <button
       type="button"
+      data-candidate-nav-id={st2NavId(ep.episode_id)}
       onClick={() => onSelect?.(ep)}
       style={{
         display: "block",
@@ -1234,6 +1248,9 @@ function CandidateSidebar({
   const router = useRouter();
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollNavIdRef = useRef<string | null>(null);
 
   const normalizedQuery = search.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -1376,6 +1393,162 @@ function CandidateSidebar({
     [onSelectPbuStage, onInspectSymbol],
   );
 
+  const navigableItems = useMemo(() => {
+    type NavItem =
+      | { id: string; isSelected: boolean; select: () => void }
+      | never;
+    const items: NavItem[] = [];
+    const activeUpper = activeSymbol.toUpperCase();
+    const hasSpecialSelection = Boolean(selectedPbuId || selectedPbuStageSymbol || selectedSt2Id);
+
+    for (const opp of filteredOpps) {
+      items.push({
+        id: oppNavId(opp.symbol),
+        isSelected: !hasSpecialSelection && opp.symbol.toUpperCase() === activeUpper,
+        select: () => onSelect(opp),
+      });
+    }
+
+    for (const ep of filteredSt2Cards) {
+      items.push({
+        id: st2NavId(ep.episode_id),
+        isSelected: Boolean(selectedSt2Id && selectedSt2Id === ep.episode_id),
+        select: () => {
+          if (onSelectSt2) {
+            onSelectSt2(ep);
+          } else {
+            router.replace(st2EpisodeHref(ep.episode_id), { scroll: false });
+          }
+        },
+      });
+    }
+
+    for (const ep of filteredWatchlist) {
+      items.push({
+        id: watchlistNavId(ep.episode_id),
+        isSelected: !hasSpecialSelection && ep.symbol.toUpperCase() === activeUpper,
+        select: () => {
+          onSelectWatchlist?.(ep);
+        },
+      });
+    }
+
+    for (const card of filteredPbuCards) {
+      if (card.kind === "active") {
+        items.push({
+          id: pbuActiveNavId(card.episode.episode_id),
+          isSelected: Boolean(selectedPbuId && selectedPbuId === card.episode.episode_id),
+          select: () => {
+            router.replace(pbuEpisodeHref(card.episode.episode_id), { scroll: false });
+          },
+        });
+      } else {
+        items.push({
+          id: pbuStagedNavId(card.symbol),
+          isSelected: Boolean(
+            !selectedPbuId &&
+              selectedPbuStageSymbol &&
+              selectedPbuStageSymbol.toUpperCase() === card.symbol.toUpperCase(),
+          ),
+          select: () => handleSelectStage(card.stage),
+        });
+      }
+    }
+
+    for (const token of filteredUniverse) {
+      items.push({
+        id: universeNavId(token.symbol),
+        isSelected: !hasSpecialSelection && token.symbol.toUpperCase() === activeUpper,
+        select: () => {
+          onInspectSymbol?.(token.symbol);
+        },
+      });
+    }
+
+    return items;
+  }, [
+    activeSymbol,
+    selectedPbuId,
+    selectedPbuStageSymbol,
+    selectedSt2Id,
+    filteredOpps,
+    filteredSt2Cards,
+    filteredWatchlist,
+    filteredPbuCards,
+    filteredUniverse,
+    onSelect,
+    onSelectSt2,
+    onSelectWatchlist,
+    router,
+    handleSelectStage,
+    onInspectSymbol,
+  ]);
+
+  const scrollCardIntoView = useCallback((navId: string) => {
+    const container = listContainerRef.current;
+    if (!container) return;
+    const nodes = container.querySelectorAll<HTMLElement>("[data-candidate-nav-id]");
+    for (const node of nodes) {
+      if (node.dataset.candidateNavId === navId) {
+        node.scrollIntoView({ block: "nearest" });
+        break;
+      }
+    }
+  }, []);
+
+  const selectedNavId = useMemo(
+    () => navigableItems.find((item) => item.isSelected)?.id ?? null,
+    [navigableItems],
+  );
+
+  useEffect(() => {
+    const pendingId = pendingScrollNavIdRef.current;
+    if (!pendingId) return;
+    if (selectedNavId === pendingId) {
+      scrollCardIntoView(pendingId);
+      pendingScrollNavIdRef.current = null;
+    }
+  }, [selectedNavId, scrollCardIntoView]);
+
+  useEffect(() => {
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const direction = shouldHandleCandidateArrowKey({
+        key: e.key,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        defaultPrevented: e.defaultPrevented,
+        targetTagName: target?.tagName ?? null,
+        targetIsContentEditable: Boolean(target?.isContentEditable),
+        isSidebarSearchInput: Boolean(searchInputRef.current && target === searchInputRef.current),
+        hasOpenModal: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+      });
+      if (!direction || navigableItems.length === 0) return;
+
+      const currentIndex = navigableItems.findIndex((item) => item.isSelected);
+      const nextIndex = resolveNextCandidateIndex(currentIndex, navigableItems.length, direction);
+      e.preventDefault();
+      if (nextIndex === null) return;
+
+      const targetItem = navigableItems[nextIndex];
+      if (!targetItem) return;
+
+      // Preserve the active tab when keyboard-stepping across mixed Watchlist card types
+      if (manualFilter === null && !isSearching) {
+        setManualFilter(filter);
+      }
+
+      pendingScrollNavIdRef.current = targetItem.id;
+      scrollCardIntoView(targetItem.id);
+      targetItem.select();
+    };
+
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown);
+  }, [navigableItems, manualFilter, isSearching, filter, scrollCardIntoView]);
+
   const renderPbuCards = () => filteredPbuCards.map((card) => (
     card.kind === "active" ? (
       <PbuEpisodeCard
@@ -1465,6 +1638,7 @@ function CandidateSidebar({
     return (
       <div
         key={ep.episode_id}
+        data-candidate-nav-id={watchlistNavId(ep.episode_id)}
         onClick={() => onSelectWatchlist?.(ep)}
         style={{
           padding: "11px 12px",
@@ -1605,6 +1779,7 @@ function CandidateSidebar({
         >
           <Search size={15} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           <input
+            ref={searchInputRef}
             type="text"
             placeholder={
               universeTokens.length > 0
@@ -1714,7 +1889,7 @@ function CandidateSidebar({
       </div>
 
       {/* Candidate List */}
-      <div className="candidate-list-container" style={{ flex: 1, overflowY: "auto", padding: "10px" }}>
+      <div ref={listContainerRef} className="candidate-list-container" style={{ flex: 1, overflowY: "auto", padding: "10px" }}>
         {isSearching ? (
           totalRadarShown === 0 && totalWatchlistShown === 0 && filteredUniverse.length === 0 ? (
             <div style={{ textAlign: "center", padding: "36px 14px", color: "var(--text-muted)", fontSize: "12px" }}>
@@ -1784,10 +1959,11 @@ function CandidateSidebar({
                     UNIVERSE ({filteredUniverse.length})
                   </div>
                   {filteredUniverse.map((token) => {
-                    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && token.symbol.toUpperCase() === activeSymbol.toUpperCase();
+                    const isSelected = !selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && token.symbol.toUpperCase() === activeSymbol.toUpperCase();
                     return (
                       <div
                         key={token.symbol}
+                        data-candidate-nav-id={universeNavId(token.symbol)}
                         onClick={() => onInspectSymbol?.(token.symbol)}
                         style={{
                           padding: "9px 12px",
@@ -1861,7 +2037,7 @@ function CandidateSidebar({
                       <CandidateCard
                         key={opp.symbol}
                         opp={opp}
-                        isActive={!selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && opp.symbol === activeSymbol}
+                        isActive={!selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && opp.symbol.toUpperCase() === activeSymbol.toUpperCase()}
                         onSelect={onSelect}
                         price={livePrices?.[opp.symbol]}
                         priceChange24h={priceChanges24h?.[opp.symbol]}
