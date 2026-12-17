@@ -189,7 +189,7 @@ def _staged_episode(
         entry_price=D("0.9700"),
         trigger_price=trigger if trigger is not None else D("1.0000"),
         stop_price=stop if stop is not None else D("0.9100"),
-        target_1=t1 if t1 is not None else D("1.0300"),
+        target_1=t1 if t1 is not None else D("1.0480"),
         target_2=t2 if t2 is not None else D("1.0750"),
         target_3=t3 if t3 is not None else D("1.1400"),
         poc_price=D("0.9600"),
@@ -268,7 +268,7 @@ def test_typed_graduation_evidence_blocks_string_prefix_spoofing() -> None:
         breakout_trigger=trigger,
         suggested_stop=D("0.9100"),
         breakout_stop=D("0.9100"),
-        suggested_targets=(D("1.0300"), D("1.0720"), D("1.1200")),
+        suggested_targets=(D("1.0480"), D("1.0720"), D("1.1200")),
         taker_ratio_4h=D("1.12"),
         oi_change_7d=D("0.05"),
     )
@@ -303,7 +303,7 @@ def test_recovery_family_eligibility_is_strictly_separated_from_shelf_stop() -> 
         breakout_trigger=trigger,
         suggested_stop=D("0.9100"),
         breakout_stop=D("0.9100"),
-        suggested_targets=(D("1.0300"), D("1.0800"), D("1.1400")),
+        suggested_targets=(D("1.0480"), D("1.0800"), D("1.1400")),
     )
     quote = Quote(opp.instrument.id, D("1.0089"), D("1.0091"), D("1.0090"), D("5000000"), observed_at=NOW)
 
@@ -351,14 +351,14 @@ def test_staged_episode_graduation_is_fail_closed_and_preserves_original_bracket
     assert has_verified_coil_graduation(promoted)
     assert promoted.coil_graduation_evidence is not None
     assert promoted.coil_graduation_evidence.staging_episode_id == ep.episode_id
-    assert ep.entry_price == D("0.9700") and ep.stop_price == D("0.9100") and ep.target_1 == D("1.0300")
+    assert ep.entry_price == D("0.9700") and ep.stop_price == D("0.9100") and ep.target_1 == D("1.0480")
 
     # Reject expired episode
     expired_ep = _staged_episode(expires_at=NOW - timedelta(seconds=1))
     assert graduate_staged_episode_futures(expired_ep, current, quote, bars, deriv, now=NOW) is None
 
     # Reject if T1 was already touched on an earlier post-publication 15m bar
-    t1_touched_bars = _make_hold_bars(pre_high=D("1.0350"))
+    t1_touched_bars = _make_hold_bars(pre_high=D("1.0500"))
     assert graduate_staged_episode_futures(ep, current, quote, t1_touched_bars, deriv, now=NOW) is None
 
     # Reject if stop was already breached on an earlier post-publication 15m bar

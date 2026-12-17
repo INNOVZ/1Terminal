@@ -444,6 +444,9 @@ async def reconcile_radar_cohort(
                     if is_continuation
                     else recovery_horizon
                     if is_recovery
+                    else 24.0
+                    if prev.get("setup_label")
+                    in ("VCP_DISTRIBUTION_SHORT", "EXHAUSTION_REVERSAL_SHORT")
                     else 72.0
                 ),
             )

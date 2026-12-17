@@ -26,9 +26,10 @@ from algotrader.domain.spot_lead import SpotLeadEvidence
 
 D = Decimal
 MAX_HOLD_EXTENSION_RATIO = D("1.025")
-MIN_BREAKOUT_RISK_PCT = D("0.015")
-MAX_BREAKOUT_RISK_PCT = D("0.055")
+MIN_BREAKOUT_RISK_PCT = D("0.020")
+MAX_BREAKOUT_RISK_PCT = D("0.065")
 SHELF_STOP_BUFFER_PCT = D("0.005")
+MIN_GRADUATION_NET_RR_T1 = D("1.00")
 MIN_GRADUATION_NET_RR_T2 = D("1.50")
 GRADUATION_FRICTION_RATIO = D("0.002")
 
@@ -48,6 +49,30 @@ EXTENDED_COIL_FAMILIES = COIL_FAMILIES | frozenset(
 RECOVERY_GRADUATION_FAMILIES = EXTENDED_COIL_FAMILIES | frozenset(
     (SetupLabel.RECOVERY_RECLAIM_LONG,)
 )
+GRADUATION_COMPATIBLE_BREAKOUT_LABELS = EXTENDED_COIL_FAMILIES | frozenset(
+    (
+        SetupLabel.BREAKOUT_LONG,
+        SetupLabel.MOMENTUM_EMERGING_LONG,
+    )
+)
+_EXTENDED_COIL_FAMILY_NAMES = frozenset(f.value for f in EXTENDED_COIL_FAMILIES)
+
+
+def is_graduation_label_compatible(staged_label: str, current_label: SetupLabel) -> bool:
+    """Return True iff `current_label` is a valid breakout continuation of `staged_label`.
+
+    - `RECOVERY_RECLAIM_LONG` requires an exact match so its dedicated recovery_evidence
+      and 5-gate recovery checks are never bypassed.
+    - Standard staged coil families (`EXTENDED_COIL_FAMILIES`) may reclassify into another
+      standard coil or breakout/emerging long archetype on the breakout candle while
+      retaining full 5/5 current gates and frozen staging geometry.
+    - Non-coil families (e.g. `MOMENTUM_EMERGING_LONG` in shadow) require exact match.
+    """
+    if staged_label == SetupLabel.RECOVERY_RECLAIM_LONG.value:
+        return current_label is SetupLabel.RECOVERY_RECLAIM_LONG
+    if staged_label in _EXTENDED_COIL_FAMILY_NAMES:
+        return current_label in GRADUATION_COMPATIBLE_BREAKOUT_LABELS
+    return current_label.value == staged_label
 
 
 def confirmed_coil_cross(bars: Sequence[Candle], trigger: Decimal, *, now: datetime) -> bool:
@@ -166,10 +191,13 @@ def has_verified_coil_graduation(opportunity: CryptoOpportunity) -> bool:
     if not (ev.breakout_stop < ev.entry_price < ev.target_1 < ev.target_2):
         return False
     friction = ev.entry_price * GRADUATION_FRICTION_RATIO
+    recomputed_net_t1 = (ev.target_1 - ev.entry_price - friction) / (
+        ev.entry_price - ev.breakout_stop + friction
+    )
     recomputed_net = (ev.target_2 - ev.entry_price - friction) / (
         ev.entry_price - ev.breakout_stop + friction
     )
-    return recomputed_net >= MIN_GRADUATION_NET_RR_T2
+    return recomputed_net_t1 >= MIN_GRADUATION_NET_RR_T1 and recomputed_net >= MIN_GRADUATION_NET_RR_T2
 
 
 def graduate_coil(
@@ -212,8 +240,9 @@ def graduate_coil(
     ):
         return None
     friction = entry * GRADUATION_FRICTION_RATIO
+    net_rr_t1 = ((targets[0] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
     net_rr_t2 = ((targets[1] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
-    if net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
+    if net_rr_t1 < MIN_GRADUATION_NET_RR_T1 or net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
         return None
     risk = entry - stop
     gross_rr_t2 = ((targets[1] - entry) / risk).quantize(D(".01"))
@@ -375,8 +404,9 @@ def graduate_coil_futures(
     ):
         return None
     friction = entry * GRADUATION_FRICTION_RATIO
+    net_rr_t1 = ((targets[0] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
     net_rr_t2 = ((targets[1] - entry - friction) / (entry - stop + friction)).quantize(D(".01"))
-    if net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
+    if net_rr_t1 < MIN_GRADUATION_NET_RR_T1 or net_rr_t2 < MIN_GRADUATION_NET_RR_T2:
         return None
     risk = entry - stop
     gross_rr_t2 = ((targets[1] - entry) / risk).quantize(D(".01"))
@@ -468,7 +498,7 @@ def graduate_staged_episode_futures(
         or current.instrument.id != quote.instrument_id
         or current.instrument.id.symbol != episode.symbol
         or current.direction is not Direction.LONG
-        or current.setup_label.value != episode.setup_label
+        or not is_graduation_label_compatible(episode.setup_label, current.setup_label)
         or current.publication_lane != "WATCHLIST_COIL"
         or len(current.checklist) != 5
         or not all(item[1] is True for item in current.checklist)
@@ -490,7 +520,11 @@ def graduate_staged_episode_futures(
         if allowed_families_override is not None
         else (RECOVERY_GRADUATION_FAMILIES if include_recovery_family else EXTENDED_COIL_FAMILIES)
     )
-    if current.setup_label not in allowed_families:
+    try:
+        staged_setup_label = SetupLabel(episode.setup_label)
+    except ValueError:
+        return None
+    if staged_setup_label not in allowed_families:
         return None
 
     trig = episode.trigger_price
@@ -590,9 +624,10 @@ def graduate_staged_episode_futures(
         return None
 
     targets: tuple[Decimal, ...] = (t1, t2, t3) if (t3 is not None and t3 > t2) else (t1, t2)
-    # Freeze the staged geometry while carrying current gates and score into publication.
+    # Freeze the staged geometry and staged family while carrying current 5/5 gates and score into publication.
     base_opp = replace(
         current,
+        setup_label=staged_setup_label,
         suggested_entry=episode.entry_price,
         pullback_entry=episode.entry_price,
         breakout_trigger=trig,

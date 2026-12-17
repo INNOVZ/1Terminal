@@ -577,13 +577,15 @@ class AutoWatchlistService:
         *,
         now: datetime | None = None,
         cooldown_hours: float = 12.0,
+        short_cooldown_hours: float = 48.0,
     ) -> dict[tuple[str, str], str]:
         """Return `(symbol, direction)` pairs locked out of re-entering ON_RADAR.
 
-        Prevents the 1h Radar <-> Watchlist ping-pong loop:
+        Prevents the 1h Radar <-> Watchlist ping-pong loop and repeated short-squeeze churn:
         1. Any episode currently in `WATCHLIST` with `was_promoted_to_watchlist=True` (already
            demoted from Radar) or `graduation_count >= 1` stays locked in Watchlist.
-        2. Any resolved episode (except `replaced_by_new_thesis`) within `cooldown_hours`
+        2. Any resolved episode (except `replaced_by_new_thesis` or policy change) within
+           `cooldown_hours` (longs, default 12h) or `short_cooldown_hours` (shorts, default 48h)
            cannot statically recycle onto ON_RADAR.
         Pre-ignition coils (`status == WATCHLIST`, `was_promoted_to_watchlist == False`,
         `graduation_count == 0`) remain eligible for their 1-time kinetic graduation.
@@ -611,8 +613,9 @@ class AutoWatchlistService:
             ):
                 res_dt = ep.resolved_at or ep.last_checked_at
                 if res_dt is not None:
+                    eff_cooldown = short_cooldown_hours if ep.direction == "short" else cooldown_hours
                     age_sec = (ref_now - res_dt).total_seconds()
-                    if 0.0 <= age_sec < cooldown_hours * 3600.0:
+                    if 0.0 <= age_sec < eff_cooldown * 3600.0:
                         blocked[key] = f"resolved_cooldown:{ep.status.value}"
         return blocked
 
@@ -685,6 +688,11 @@ class AutoWatchlistService:
                 "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?",
                 (ep.episode_id,),
             ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM radar_auto_watchlist WHERE radar_episode_id = ? LIMIT 1",
+                    (ep.episode_id,),
+                ).fetchone()
             if row is not None:
                 existing_exact = self._row_to_episode(row)
                 if existing_exact.status is AutoWatchStatus.WATCHLIST and (

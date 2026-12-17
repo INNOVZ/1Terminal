@@ -38,6 +38,7 @@ from algotrader.domain.coil_graduation import (
     confirmed_coil_cross,
     confirmed_coil_cross_and_hold,
     graduate_staged_episode_futures,
+    is_graduation_label_compatible,
 )
 from algotrader.domain.crypto_screener_models import ScreenerMode, SetupLabel
 from algotrader.domain.discovery_selection import scout_features, scout_selection
@@ -538,7 +539,9 @@ class KineticScoutService:
                             or current.evaluated_at.tzinfo is None
                             or current.evaluated_at < decision_now
                             or current.direction is not Direction.LONG
-                            or current.setup_label.value != coil_episodes[sym].setup_label
+                            or not is_graduation_label_compatible(
+                                coil_episodes[sym].setup_label, current.setup_label
+                            )
                             or len(current.checklist) != 5
                             or not all(item[1] is True for item in current.checklist)
                         ):
