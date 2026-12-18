@@ -236,6 +236,7 @@ class CryptoOpportunity:
     overhead_vpvr_status: str | None = None
     resistance_state: str | None = None
     coil_graduation_evidence: CoilGraduationEvidence | None = None
+    t10_admission_receipt: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, object]:
         tick = self.instrument.price_tick
@@ -364,6 +365,8 @@ class CryptoOpportunity:
             result["activation_evidence"] = self.activation_evidence
         if self.coil_graduation_evidence is not None:
             result["coil_graduation_evidence"] = self.coil_graduation_evidence.as_dict()
+        if self.t10_admission_receipt is not None:
+            result["t10_admission_receipt"] = dict(self.t10_admission_receipt)
         return result
 
 

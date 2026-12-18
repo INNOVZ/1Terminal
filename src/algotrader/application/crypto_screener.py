@@ -2070,20 +2070,46 @@ class CryptoOpportunityScreener:
                     closed_btc_1h,
                     now=decision_at,
                 )
+                t10_receipt: dict[str, Any] = {
+                    "enabled": True,
+                    "evaluated": True,
+                    "passed": t10.passed,
+                    "rs6_pp": str(t10.rs6_pp) if t10.rs6_pp is not None else None,
+                    "va6_ratio": str(t10.va6_ratio) if t10.va6_ratio is not None else None,
+                    "reason": t10.reason,
+                }
                 self._note(
                     inst.id.symbol,
                     "t10_direct_admission",
                     t10.reason,
                     passed=t10.passed,
-                    rs6_pp=str(t10.rs6_pp) if t10.rs6_pp is not None else None,
-                    va6_ratio=str(t10.va6_ratio) if t10.va6_ratio is not None else None,
+                    rs6_pp=t10_receipt["rs6_pp"],
+                    va6_ratio=t10_receipt["va6_ratio"],
                 )
                 if not t10.passed:
                     accum_opp = replace(
                         accum_opp,
                         publication_lane="WATCHLIST_COIL",
                         kinetic_reason=t10.reason,
+                        t10_admission_receipt=t10_receipt,
                     )
+                else:
+                    accum_opp = replace(
+                        accum_opp,
+                        t10_admission_receipt=t10_receipt,
+                    )
+            elif accum_opp.publication_lane == "ON_RADAR":
+                accum_opp = replace(
+                    accum_opp,
+                    t10_admission_receipt={
+                        "enabled": False,
+                        "evaluated": False,
+                        "passed": None,
+                        "rs6_pp": None,
+                        "va6_ratio": None,
+                        "reason": "t10_disabled",
+                    },
+                )
             trigger_context = self._coil_trigger_context.get(inst.id.symbol)
             if trigger_context is not None and accum_opp.publication_lane == "WATCHLIST_COIL":
                 bars_15m, spot_evidence, frozen_trigger = trigger_context

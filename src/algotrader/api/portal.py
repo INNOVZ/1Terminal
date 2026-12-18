@@ -28,6 +28,7 @@ from algotrader.application.kinetic_scout_service import KineticScoutService
 from algotrader.application.post_blowoff_unwind_watch import PostBlowoffUnwindWatchService
 from algotrader.application.radar_service import reconcile_radar_cohort
 from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+from algotrader.application.scan_recording import screening_configuration, screening_identity
 from algotrader.application.shadow_experiments_service import ShadowExperimentsService
 from algotrader.application.symbol_insights import (
     InsightsBusy,
@@ -51,7 +52,11 @@ from algotrader.domain.crypto_screener_models import (
 from algotrader.domain.errors import ConfigurationError, VenueError
 from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
 from algotrader.domain.models import Quote
-from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
+from algotrader.domain.radar_insights import (
+    build_decision_evidence_record,
+    radar_quote_snapshot,
+    record_radar_publication,
+)
 from algotrader.domain.radar_lifecycle import (
     RadarLifecycleState,
     same_radar_episode,
@@ -88,6 +93,34 @@ _watchlist_service = WatchlistService()
 _auto_watchlist_service: AutoWatchlistService | None = None
 _auto_watchlist_backfilled: bool = False
 _shadow_experiments_service: ShadowExperimentsService | None = None
+_cached_process_source_hash: str | None = None
+
+
+def _process_source_hash(settings: Settings | None) -> str:
+    global _cached_process_source_hash
+    if _cached_process_source_hash is None:
+        _cached_process_source_hash = str(screening_identity(settings).get("source_hash") or "")
+    return _cached_process_source_hash
+
+
+def _enrich_radar_events_with_evidence(
+    events: list[dict[str, Any]],
+    settings: Settings,
+    *,
+    default_route: str,
+) -> list[dict[str, Any]]:
+    t10_enabled = bool(getattr(settings, "t10_direct_admission_enabled", False))
+    return [
+        {
+            **event,
+            "evidence_record": build_decision_evidence_record(
+                event,
+                t10_enabled=t10_enabled,
+                default_route=default_route,
+            ),
+        }
+        for event in events
+    ]
 _st2_shadow_service: RankedST2ShadowService | None = None
 _st2_shadow_task_lock = asyncio.Lock()
 _short_watch_lock = asyncio.Lock()
@@ -1247,6 +1280,21 @@ async def _do_crypto_screen_locked(
         # Persist every reconciliation, including removals, independently of the sidebar.
         # This is an operational audit trail, not prospective study enrollment.
         try:
+            event_settings = runtime.settings
+            cfg_snapshot = (
+                screening_configuration(event_settings)
+                if isinstance(event_settings, Settings)
+                else {}
+            )
+            enriched_events = _enrich_radar_events_with_evidence(
+                radar_events,
+                event_settings,
+                default_route="direct_core",
+            )
+            source_hash = await asyncio.to_thread(
+                _process_source_hash,
+                event_settings if isinstance(event_settings, Settings) else None,
+            )
             await asyncio.to_thread(
                 atomic_write_json,
                 Path("data/radar_events") / f"{uuid4()}.json",
@@ -1254,7 +1302,10 @@ async def _do_crypto_screen_locked(
                     "schema": "atlas-radar-events-v2",
                     "scan_id": run.receipt.scan_id,
                     "at": now.isoformat(),
-                    "events": radar_events,
+                    "policy": active_policy_ver,
+                    "source_hash": source_hash,
+                    "screening_configuration": cfg_snapshot,
+                    "events": enriched_events,
                 },
             )
             result["radar_audit_status"] = "persisted"
@@ -1777,6 +1828,13 @@ async def _merge_scout_promotions(
         for candidate in accepted
     ]
     with contextlib.suppress(Exception):
+        scout_policy = screening_policy_version_for(settings)
+        scout_source_hash = await asyncio.to_thread(_process_source_hash, settings)
+        enriched_scout_events = _enrich_radar_events_with_evidence(
+            scout_events,
+            settings,
+            default_route="scout_promotion",
+        )
         await asyncio.to_thread(
             atomic_write_json,
             Path("data/radar_events") / f"{uuid4()}.json",
@@ -1784,7 +1842,10 @@ async def _merge_scout_promotions(
                 "schema": "atlas-radar-events-v2",
                 "scan_id": scan_id,
                 "at": promoted_at.isoformat(),
-                "events": scout_events,
+                "policy": scout_policy,
+                "source_hash": scout_source_hash,
+                "screening_configuration": screening_configuration(settings),
+                "events": enriched_scout_events,
             },
         )
     with contextlib.suppress(Exception):

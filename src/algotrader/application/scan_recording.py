@@ -71,6 +71,8 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["early_recovery_enabled"] = True
     if settings.kinetic_ignition_v33_enabled:
         config["kinetic_ignition_v33_enabled"] = True
+    if settings.t10_direct_admission_enabled:
+        config["t10_direct_admission_enabled"] = True
     if settings.kinetic_local_base_enabled:
         config["kinetic_local_base_enabled"] = True
     if settings.coil_trigger_15m_enabled:
@@ -94,6 +96,7 @@ def supported_screening_configuration(
     allow_continuation: bool = False,
     allow_early_recovery: bool = False,
     allow_kinetic_v33: bool = False,
+    allow_t10: bool = False,
 ) -> bool:
     """Strict research allowlist including the recorded allocation rollback switch."""
     required = {"excluded_base_assets", "support_resistance_lookback_bars"}
@@ -104,6 +107,8 @@ def supported_screening_configuration(
         optional.add("early_recovery_enabled")
     if allow_kinetic_v33:
         optional.add("kinetic_ignition_v33_enabled")
+    if allow_t10:
+        optional.add("t10_direct_admission_enabled")
     return required <= config.keys() <= required | optional and all(
         type(config[key]) is bool for key in optional & config.keys()
     )
