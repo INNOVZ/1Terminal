@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from algotrader.application.crypto_screener import _btc_cascade_context
-from algotrader.domain.indicators import atr, bollinger_bands, ema, keltner_channels
+from algotrader.domain.indicators import atr
 from algotrader.domain.models import (
     AssetClass,
     Candle,
@@ -20,22 +20,30 @@ from algotrader.domain.models import (
     Venue,
 )
 from algotrader.domain.scan_observations import ScanRecord
+from algotrader.domain.st2_prequal import (
+    EXCLUDED_INDEX_BASES as EXCLUDED_INDEX_BASES,
+)
+from algotrader.domain.st2_prequal import (
+    EXCLUDED_INDEX_SYMBOLS,
+    HOUR,
+    btc_closed_history,
+    closed_window,
+    evaluate_st2_ohlcv_prequal,
+    is_non_crypto_pegged,
+    observed_top10_symbols,
+)
+from algotrader.domain.st2_prequal import (
+    NON_CRYPTO_PEGGED_BASES as NON_CRYPTO_PEGGED_BASES,
+)
 
 D = Decimal
 POLICY_VERSION = "ranked-st2-observer-v2"
 ARMS = ("rotation", "rs6")
-HOUR = timedelta(hours=1)
 STOP_ATR_MULT = D("2.5")
 STOP_MIN_PCT = D("0.04")
 STOP_MAX_PCT = D("0.08")
 TARGET_R_MULTIPLE = D("1.5")
 HORIZON_HOURS = 24
-NON_CRYPTO_PEGGED_BASES = frozenset({
-    "PAXG", "XAU", "XAG", "XAUT", "COPPER", "SPY", "QQQ",
-    "USDT", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR",
-})
-EXCLUDED_INDEX_SYMBOLS = frozenset({"BTCUSDT", "BTCDOMUSDT", "DEFIUSDT", "ALLUSDT"})
-EXCLUDED_INDEX_BASES = frozenset({"BTCDOM", "DEFI"})
 
 
 @dataclass(frozen=True)
@@ -54,44 +62,9 @@ class Leader:
     core_lane: str | None
 
 
-def _is_non_crypto_pegged(symbol: str) -> bool:
-    base = symbol[:-4] if symbol.endswith("USDT") else symbol
-    return (
-        symbol in EXCLUDED_INDEX_SYMBOLS
-        or base in EXCLUDED_INDEX_BASES
-        or base in NON_CRYPTO_PEGGED_BASES
-        or symbol in NON_CRYPTO_PEGGED_BASES
-    )
-
-
-def _btc_closed_history(bars: Sequence[Candle], at: datetime) -> list[Candle]:
-    for required, limit in ((200, 240), (25, 25), (10, 10)):
-        window = _closed_window(bars, at, HOUR, required=required, limit=limit)
-        if window:
-            return window
-    return []
-
-
-def _closed_window(
-    bars: Sequence[Candle], at: datetime, interval: timedelta, *, required: int, limit: int,
-) -> list[Candle]:
-    closed = sorted(
-        (c for c in bars if c.closed and c.closed_at.tzinfo is not None and c.closed_at <= at),
-        key=lambda c: c.closed_at,
-    )[-limit:]
-    if len(closed) < required or not timedelta(0) <= at - closed[-1].closed_at < interval:
-        return []
-    for c in closed:
-        if (
-            c.opened_at.tzinfo is None
-            or not interval - timedelta(seconds=1) <= c.closed_at - c.opened_at <= interval
-            or not all(p.is_finite() and p > 0 for p in (c.open, c.high, c.low, c.close))
-            or not c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high
-        ):
-            return []
-    if any(b.opened_at - a.opened_at != interval for a, b in zip(closed, closed[1:], strict=False)):
-        return []
-    return closed
+_is_non_crypto_pegged = is_non_crypto_pegged
+_btc_closed_history = btc_closed_history
+_closed_window = closed_window
 
 
 def _leader(
@@ -104,33 +77,12 @@ def _leader(
     decision: datetime,
     core_lane: str | None,
 ) -> tuple[Leader | None, str]:
-    if not hourly or not four_hour or [c.opened_at for c in hourly[-10:]] != [c.opened_at for c in btc[-10:]]:
-        return None, "closed_history_missing_or_unaligned"
-    ret24 = hourly[-1].close / hourly[-25].close - 1
-    if not D("-0.02") <= ret24 <= D("0.085") or hourly[-1].close / hourly[-169].close - 1 <= D("-0.15"):
-        return None, "outside_return_band"
-
-    def relative(back: int) -> Decimal:
-        return (hourly[-1-back].close / hourly[-7-back].close - btc[-1-back].close / btc[-7-back].close) * 100
-
-    rs = [relative(back) for back in range(4)]
-    if any(
-        value < 2 or hourly[-1-back].close < ema([c.close for c in hourly[-60-back:][:60]], 20)[-1]
-        for back, value in enumerate(rs)
-    ):
-        return None, "rs6_or_ema20_not_persistent"
-    return_6h = (hourly[-1].close / hourly[-7].close - 1) * 100
-    if not return_6h.is_finite() or return_6h <= D("0"):
-        return None, "non_positive_6h_momentum"
-    if hourly[-1].close < ema([c.close for c in four_hour[-60:]], 20)[-1]:
-        return None, "below_4h_ema20"
-    upper, _, lower, bandwidth = bollinger_bands([c.close for c in four_hour[-60:]], 20)
-    keltner_upper, _, keltner_lower = keltner_channels(four_hour[-60:], 20)
-    if not (
-        (bandwidth and bandwidth[-1] <= D("0.22"))
-        or (upper and keltner_upper and upper[-1] <= keltner_upper[-1] and lower[-1] >= keltner_lower[-1])
-    ):
-        return None, "compression_missing"
+    prequal, prequal_reason = evaluate_st2_ohlcv_prequal(
+        hourly, four_hour, btc, check_turnover=False,
+    )
+    if prequal is None:
+        return None, prequal_reason
+    rs0, delta_rs6, return_6h = prequal
     if derivatives is None or not derivatives.is_fresh_at(decision) or any(
         timestamp is not None and (timestamp.tzinfo is None or timestamp > decision)
         for timestamp in (derivatives.component_observed_at or {}).values()
@@ -155,7 +107,7 @@ def _leader(
     structural_stop = entry * (D("1") - stop_pct)
     target_1_5r = entry * (D("1") + TARGET_R_MULTIPLE * stop_pct)
     return Leader(
-        symbol, rs[0], rs[0] - rs[3], sum(turnover[18:], D("0")) * 3 / sum(turnover[:18], D("0")),
+        symbol, rs0, delta_rs6, sum(turnover[18:], D("0")) * 3 / sum(turnover[:18], D("0")),
         return_6h,
         max(c.high for c in hourly[-24:]), entry, atr_1h, stop_pct, structural_stop, target_1_5r, core_lane,
     ), "eligible"
@@ -233,16 +185,7 @@ class RankedST2Observer:
         btc_ret_1h, is_btc_cascade = _btc_cascade_context(btc)
         report["btc_cascade_active"] = is_btc_cascade
         report["btc_ret_1h_pct"] = str((btc_ret_1h * D("100")).quantize(D("0.01")))
-        ranked_board = sorted(
-            (q for q in quotes.values() if q.is_valid_book and q.instrument_id.symbol.endswith("USDT")
-             and q.instrument_id.symbol not in EXCLUDED_INDEX_SYMBOLS
-             and q.instrument_id.symbol not in non_crypto_symbols
-             and not _is_non_crypto_pegged(q.instrument_id.symbol)
-             and q.quote_volume_24h >= 500_000 and q.price_change_pct_24h is not None
-             and q.price_change_pct_24h.is_finite()),
-            key=lambda q: (q.price_change_pct_24h or D("0"), q.instrument_id.symbol), reverse=True,
-        )
-        top10 = {q.instrument_id.symbol for q in ranked_board[:10] if (q.price_change_pct_24h or 0) >= 10}
+        top10 = observed_top10_symbols(list(quotes.values()), excluded_symbols=non_crypto_symbols)
         core = {str(o["symbol"]): str(o.get("publication_lane", "ON_RADAR")) for o in record.opportunities
                 if o.get("direction") == "long" and o.get("symbol")}
         reasons: Counter[str] = Counter()

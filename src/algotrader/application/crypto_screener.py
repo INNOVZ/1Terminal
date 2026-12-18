@@ -131,6 +131,20 @@ from algotrader.domain.screening_gates import (
     evaluate_short_gates,
 )
 from algotrader.domain.spot_lead import SpotLeadEvidence
+from algotrader.domain.st2_prequal import (
+    EXCLUDED_INDEX_SYMBOLS as ST2_EXCLUDED_INDEX_SYMBOLS,
+)
+from algotrader.domain.st2_prequal import (
+    HOUR as ST2_HOUR,
+)
+from algotrader.domain.st2_prequal import (
+    ST2_PROBE_CAP,
+    btc_closed_history,
+    closed_window,
+    evaluate_st2_ohlcv_prequal,
+    is_non_crypto_pegged,
+    observed_top10_symbols,
+)
 from algotrader.domain.stage2_allocation import (
     DISCOVERY_PROBE_LIMIT,
     ENRICHMENT_CONCURRENCY,
@@ -328,6 +342,9 @@ class CryptoOpportunityScreener:
         self._stage1_ready_symbols.clear()
         self._vvi_symbols.clear()
         self._emerging_symbols.clear()
+        scan_started_at = self._decision_at or self._evaluated_at or datetime.now(UTC)
+        if scan_started_at.tzinfo is None:
+            scan_started_at = scan_started_at.replace(tzinfo=UTC)
         self.scan_counts = {
             "eligible": 0,
             "liquid": 0,
@@ -735,8 +752,62 @@ class CryptoOpportunityScreener:
                 ranked_probes.append(((probe_class, within_class_score, q.quote_volume_24h, inst.id.symbol), inst))
             ranked_probes.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[0][3]))
             probe_limit = capacity.probe_limit
+            st2_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
+            if self._feature_contract == "discovery_v2" and target_direction is not Direction.SHORT:
+                btc_st2 = btc_closed_history(btc_candles_1h, scan_started_at)
+                if btc_st2:
+                    non_crypto_syms = {
+                        i.id.symbol
+                        for i in instruments
+                        if not i.trading or i.asset_class is not AssetClass.CRYPTO
+                    }
+                    st2_top10 = observed_top10_symbols(
+                        list(quotes_by_symbol.values()),
+                        excluded_symbols=non_crypto_syms,
+                    )
+                    for inst in selected_instruments:
+                        sym = inst.id.symbol
+                        if (
+                            sym in shortlisted_symbols
+                            or sym in st2_top10
+                            or sym in ST2_EXCLUDED_INDEX_SYMBOLS
+                            or sym in non_crypto_syms
+                            or is_non_crypto_pegged(sym)
+                            or not sym.endswith("USDT")
+                        ):
+                            continue
+                        q = quotes_by_symbol[sym]
+                        if self._probe_rejection_reason(q, target_direction) is not None:
+                            continue
+                        if (
+                            not q.is_valid_book
+                            or q.price_change_pct_24h is None
+                            or not q.price_change_pct_24h.is_finite()
+                            or q.quote_volume_24h < Decimal("500000")
+                            or q.spread_bps > Decimal("25")
+                        ):
+                            continue
+                        cached = candle_cache.get(sym)
+                        if not cached or len(cached) < 2:
+                            continue
+                        hourly = closed_window(
+                            cached[0], scan_started_at, ST2_HOUR, required=169, limit=169,
+                        )
+                        four_hour = closed_window(
+                            cached[1], scan_started_at, 4 * ST2_HOUR, required=50, limit=60,
+                        )
+                        prequal, _ = evaluate_st2_ohlcv_prequal(
+                            hourly, four_hour, btc_st2, check_turnover=True,
+                        )
+                        if prequal is not None:
+                            st2_candidates.append(((prequal[0], q.quote_volume_24h, sym), inst))
+                    st2_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2]))
+
+            rec_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
+            rec_admitted: list[Instrument] = []
+            rec_admitted_ids: set[str] = set()
+            rec_overflow_ids: list[str] = []
             if self._settings.early_recovery_enabled:
-                rec_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
                 for inst in selected_instruments:
                     sym = inst.id.symbol
                     if sym in shortlisted_symbols or sym not in self._recovery_ready_scores:
@@ -759,15 +830,58 @@ class CryptoOpportunityScreener:
                 rec_admitted = [inst for _, inst in rec_candidates[:rec_cap]]
                 rec_admitted_ids = {inst.id.symbol for inst in rec_admitted}
                 rec_overflow_ids = [inst.id.symbol for _, inst in rec_candidates[rec_cap:]]
-                rem_slots = max(0, probe_limit - len(rec_admitted))
-                remaining_baseline = [
-                    inst for _, inst in ranked_probes if inst.id.symbol not in rec_admitted_ids
+
+            hp_slots = max(0, probe_limit - len(rec_admitted))
+            high_priority_baseline = [
+                inst
+                for key, inst in ranked_probes
+                if key[0] >= 1 and inst.id.symbol not in rec_admitted_ids
+            ]
+            hp_admitted = high_priority_baseline[:hp_slots]
+            used_probe_ids = rec_admitted_ids | {inst.id.symbol for inst in hp_admitted}
+
+            st2_pool = [
+                (key, inst) for key, inst in st2_candidates if inst.id.symbol not in used_probe_ids
+            ]
+            st2_slots = min(ST2_PROBE_CAP, max(0, probe_limit - len(used_probe_ids)))
+            st2_admitted = [inst for _, inst in st2_pool[:st2_slots]]
+            st2_overflow_items = st2_pool[st2_slots:]
+            used_probe_ids |= {inst.id.symbol for inst in st2_admitted}
+
+            lp_slots = max(0, probe_limit - len(used_probe_ids))
+            low_priority_baseline = [
+                inst
+                for key, inst in ranked_probes
+                if key[0] == 0 and inst.id.symbol not in used_probe_ids
+            ]
+            lp_admitted = low_priority_baseline[:lp_slots]
+
+            stage2_probes = rec_admitted + hp_admitted + st2_admitted + lp_admitted
+            final_probe_ids = {inst.id.symbol for inst in stage2_probes}
+
+            if self._settings.early_recovery_enabled:
+                no_rec_hp = [inst for key, inst in ranked_probes if key[0] >= 1][:probe_limit]
+                no_rec_used = {inst.id.symbol for inst in no_rec_hp}
+                no_rec_st2 = [
+                    inst
+                    for _, inst in st2_candidates
+                    if inst.id.symbol not in no_rec_used
+                ][: min(ST2_PROBE_CAP, max(0, probe_limit - len(no_rec_used)))]
+                no_rec_used |= {inst.id.symbol for inst in no_rec_st2}
+                no_rec_lp = [
+                    inst
+                    for key, inst in ranked_probes
+                    if key[0] == 0 and inst.id.symbol not in no_rec_used
+                ][: max(0, probe_limit - len(no_rec_used))]
+                without_rec_baseline_ids = {
+                    inst.id.symbol for inst in (no_rec_hp + no_rec_lp)
+                }
+                displaced_ids = [
+                    inst.id.symbol
+                    for _, inst in ranked_probes
+                    if inst.id.symbol in without_rec_baseline_ids
+                    and inst.id.symbol not in final_probe_ids
                 ]
-                baseline_admitted = remaining_baseline[:rem_slots]
-                stage2_probes = rec_admitted + baseline_admitted
-                final_probe_ids = {inst.id.symbol for inst in stage2_probes}
-                baseline_would_admit = [inst.id.symbol for _, inst in ranked_probes[:probe_limit]]
-                displaced_ids = [s for s in baseline_would_admit if s not in final_probe_ids]
                 self.scan_counts["recovery_stage1_ready"] = len(self._recovery_ready_scores)
                 self.scan_counts["recovery_probe_admitted"] = len(rec_admitted)
                 self.scan_counts["recovery_probe_cap_overflow"] = len(rec_overflow_ids)
@@ -795,23 +909,40 @@ class CryptoOpportunityScreener:
                         "displaced_baseline_probe",
                         cap=RECOVERY_PROBE_CAP,
                     )
-                if self._feature_contract == "discovery_v2":
-                    total_unique_probes = len(
-                        {inst.id.symbol for _, inst in ranked_probes}
-                        | {inst.id.symbol for _, inst in rec_candidates}
+
+            if self._feature_contract == "discovery_v2":
+                self.scan_counts["st2_ohlcv_ready"] = len(st2_candidates)
+                self.scan_counts["st2_probe_admitted"] = len(st2_admitted)
+                for key, inst in st2_pool[:st2_slots]:
+                    self._note(
+                        inst.id.symbol,
+                        "st2_probe_allocation",
+                        "admitted_within_cap",
+                        cap=ST2_PROBE_CAP,
+                        rs6=key[0],
                     )
-                    self.scan_counts["stage2_probe_overflow"] = max(
-                        0, total_unique_probes - len(stage2_probes)
+                for key, inst in st2_overflow_items:
+                    self._note(
+                        inst.id.symbol,
+                        "st2_probe_allocation",
+                        "cap_overflow",
+                        cap=ST2_PROBE_CAP,
+                        rs6=key[0],
                     )
-                probe_overflow_symbols = (
-                    {i.id.symbol for _, i in ranked_probes if i.id.symbol not in final_probe_ids}
-                    | set(rec_overflow_ids)
+                total_unique_probes = len(
+                    {inst.id.symbol for _, inst in ranked_probes}
+                    | {inst.id.symbol for _, inst in rec_candidates}
+                    | {inst.id.symbol for _, inst in st2_candidates}
                 )
-            else:
-                stage2_probes = [inst for _, inst in ranked_probes[:probe_limit]]
-                if self._feature_contract == "discovery_v2":
-                    self.scan_counts["stage2_probe_overflow"] = max(0, len(ranked_probes) - probe_limit)
-                probe_overflow_symbols = {i.id.symbol for _, i in ranked_probes[probe_limit:]}
+                self.scan_counts["stage2_probe_overflow"] = max(
+                    0, total_unique_probes - len(stage2_probes)
+                )
+
+            probe_overflow_symbols = (
+                {i.id.symbol for _, i in ranked_probes if i.id.symbol not in final_probe_ids}
+                | set(rec_overflow_ids)
+                | {i.id.symbol for _, i in st2_overflow_items}
+            )
         self.scan_counts["stage2_probes"] = len(stage2_probes)
         self.scan_counts["stage2_rollover_admitted"] = (
             max(0, len(stage2_probes) - DISCOVERY_PROBE_LIMIT) if capacity.rollover_slots else 0
