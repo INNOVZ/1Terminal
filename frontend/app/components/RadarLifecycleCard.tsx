@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import type { Opportunity } from "./CandidateSidebar";
 import { formatCandidatePrice } from "./CandidateSidebar";
-import { radarInsights, timestamp, type RadarQuote } from "../lib/radarInsights";
+import { directLongAskPayoffT1, radarInsights, timestamp, type RadarQuote } from "../lib/radarInsights";
 
 const COLORS = {
   white: "#ffffff",
@@ -21,13 +21,23 @@ function utc(value?: string | null) {
   return t === null ? "Not recorded" : new Date(t).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
-export default function RadarLifecycleCard({ opportunity, quote }: { opportunity: Opportunity; quote?: RadarQuote }) {
-  const [now, setNow] = useState(() => Date.now());
+export default function RadarLifecycleCard({
+  opportunity,
+  quote,
+  quoteClock,
+}: {
+  opportunity: Opportunity;
+  quote?: RadarQuote;
+  quoteClock?: number;
+}) {
+  const [tickNow, setTickNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 2000);
+    const timer = setInterval(() => setTickNow(Date.now()), 2000);
     return () => clearInterval(timer);
   }, []);
+  const now = Math.max(tickNow, quoteClock ?? 0);
   const info = radarInsights(opportunity, quote, now);
+  const askPayoffT1 = directLongAskPayoffT1(opportunity, quote, now);
   const price = (n: number) => `$${formatCandidatePrice(n, opportunity.tick_size)}`;
   const signedColor = (n: number) => (n >= 0 ? COLORS.green : COLORS.red);
   const signal = opportunity.radar_signal;
@@ -226,6 +236,48 @@ export default function RadarLifecycleCard({ opportunity, quote }: { opportunity
           <span>
             <strong style={{ color: COLORS.green }}>{price(target)}</strong>{" "}
             <span style={{ color: COLORS.yellow }}>({pct(targetMove)} from quote)</span>
+          </span>
+        </div>
+      )}
+
+      {/* Display-only Direct Core Long T1 Payoff at Current Ask (24 bps friction) */}
+      {askPayoffT1 && (
+        <div style={rowStyle}>
+          <span style={{ color: COLORS.label }}>T1 payoff @ ask (24 bps)</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+            <span
+              data-testid="radar-lifecycle-ask-t1-payoff"
+              style={{
+                padding: "1px 6px",
+                borderRadius: "4px",
+                fontWeight: 700,
+                fontSize: "10px",
+                background:
+                  askPayoffT1.tier === "thin"
+                    ? "rgba(248, 113, 113, 0.14)"
+                    : askPayoffT1.tier === "tight"
+                      ? "rgba(250, 204, 21, 0.14)"
+                      : "rgba(16, 185, 129, 0.14)",
+                color:
+                  askPayoffT1.tier === "thin"
+                    ? COLORS.red
+                    : askPayoffT1.tier === "tight"
+                      ? COLORS.yellow
+                      : COLORS.green,
+                border: `1px solid ${
+                  askPayoffT1.tier === "thin"
+                    ? "rgba(248, 113, 113, 0.35)"
+                    : askPayoffT1.tier === "tight"
+                      ? "rgba(250, 204, 21, 0.35)"
+                      : "rgba(16, 185, 129, 0.35)"
+                }`,
+              }}
+              title="Display-only diagnostic from live ask after 24 bps friction. Direct Core Long admission and 5/5 gates are unchanged."
+            >
+              {askPayoffT1.netRrT1.toFixed(2)}:1
+              {askPayoffT1.tier === "thin" ? " (thin)" : askPayoffT1.tier === "tight" ? " (tight)" : ""}
+            </span>
+            <span style={{ color: COLORS.softWhite }}>ask {price(askPayoffT1.ask)}</span>
           </span>
         </div>
       )}

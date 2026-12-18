@@ -24,19 +24,28 @@ def radar_quote_snapshot(quote: Quote | None, symbol: str, now: datetime) -> dic
     effective_observed_at = quote.exchange_observed_at or quote.observed_at
     return {
         "price": str((quote.bid + quote.ask) / Decimal("2")),
+        "bid": str(quote.bid),
+        "ask": str(quote.ask),
         "observed_at": effective_observed_at.isoformat(),
         "source": "binance_usdm_bid_ask_midpoint",
     }
 
 
 def record_radar_publication(
-    candidate: dict[str, Any], quote: Quote | None, now: datetime, scan_id: str,
+    candidate: dict[str, Any],
+    quote: Quote | None,
+    now: datetime,
+    scan_id: str,
+    *,
+    publication_route: str | None = None,
 ) -> None:
     """Called exactly for a new published episode; never backfills legacy baselines."""
     snapshot = radar_quote_snapshot(quote, str(candidate.get("symbol", "")), now)
+    route = publication_route or ("scout" if scan_id.startswith("scout-") else "direct_core")
     candidate["radar_signal"] = {
         "version": 1, "episode_id": str(uuid4()), "published_at": now.isoformat(),
-        "scan_id": scan_id, "price": snapshot["price"] if snapshot else None,
+        "scan_id": scan_id, "route": route,
+        "price": snapshot["price"] if snapshot else None,
         "quote_observed_at": snapshot["observed_at"] if snapshot else None,
         "source": snapshot["source"] if snapshot else None,
     }

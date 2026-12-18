@@ -8,7 +8,7 @@ import {
   type PbuShadowEpisode,
   type PbuWatchlistStage,
 } from "../lib/pbuEpisode";
-import type { RadarQuote, RadarSignal } from "../lib/radarInsights";
+import { directLongAskPayoffT1, type RadarQuote, type RadarSignal } from "../lib/radarInsights";
 import {
   filterDisjointActiveSt2Episodes,
   formatSt2Remaining,
@@ -108,8 +108,12 @@ export interface Opportunity {
   radar_trigger_basis?: string;
   radar_trigger_entry?: string;
   radar_trigger_stop?: string;
+  origin_scan_id?: string;
   radar_signal?: RadarSignal;
   radar_quote?: RadarQuote | null;
+  coil_graduation_evidence?: { verified?: boolean; mode?: string } | null;
+  coil_trigger_evidence?: Record<string, unknown> | null;
+  requalification_evidence?: Record<string, unknown> | null;
   trade_pnl_pct?: string;
   gates_passed?: number;
   gates_total?: number;
@@ -358,6 +362,8 @@ interface CandidateCardProps {
   onSelect: (opp: Opportunity) => void;
   price?: number;
   priceChange24h?: number;
+  radarQuote?: RadarQuote;
+  quoteNow: number;
 }
 
 const CandidateCard = memo(function CandidateCard({
@@ -366,6 +372,8 @@ const CandidateCard = memo(function CandidateCard({
   onSelect,
   price,
   priceChange24h,
+  radarQuote,
+  quoteNow,
 }: CandidateCardProps) {
   const handleClick = useCallback(() => {
     onSelect(opp);
@@ -398,6 +406,7 @@ const CandidateCard = memo(function CandidateCard({
   const currentPrice = price !== undefined && !isNaN(price) && price > 0 ? price : Number(opp.current_price || 0);
   const formattedPrice = formatCandidatePrice(currentPrice, opp.tick_size);
   const coilInfo = computeCoilToGainerProbability(opp);
+  const askPayoffT1 = directLongAskPayoffT1(opp, radarQuote, quoteNow);
 
   return (
     <div
@@ -554,22 +563,58 @@ const CandidateCard = memo(function CandidateCard({
             {opp.oi_change_7d_pct || "N/A"}
           </strong>
         </span>
-        {opp.estimated_win_rate_pct !== undefined && (
-          <span
-            style={{
-              fontSize: "10px",
-              fontWeight: 700,
-              padding: "1px 5px",
-              borderRadius: "4px",
-              background: "rgba(244, 157, 13, 0.12)",
-              color: "#f49d0d",
-              border: "1px solid rgba(244, 157, 13, 0.25)",
-            }}
-            title="Do Your Own Research — win-rate is not calibrated against forward outcomes"
-          >
-            DYOR
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: "5px", flexWrap: "wrap", justifyContent: "flex-end" }}>
+          {askPayoffT1 && (
+            <span
+              data-testid="direct-long-ask-t1-payoff"
+              style={{
+                fontSize: "9.5px",
+                fontWeight: 700,
+                padding: "1px 5px",
+                borderRadius: "4px",
+                whiteSpace: "nowrap",
+                background:
+                  askPayoffT1.tier === "thin"
+                    ? "rgba(239, 68, 68, 0.14)"
+                    : askPayoffT1.tier === "tight"
+                      ? "rgba(250, 204, 21, 0.12)"
+                      : "rgba(16, 185, 129, 0.12)",
+                color:
+                  askPayoffT1.tier === "thin"
+                    ? "var(--accent-crimson)"
+                    : askPayoffT1.tier === "tight"
+                      ? "#facc15"
+                      : "var(--accent-emerald)",
+                border:
+                  askPayoffT1.tier === "thin"
+                    ? "1px solid rgba(239, 68, 68, 0.32)"
+                    : askPayoffT1.tier === "tight"
+                      ? "1px solid rgba(250, 204, 21, 0.30)"
+                      : "1px solid rgba(16, 185, 129, 0.28)",
+              }}
+              title={`Display-only T1 net payoff at current ask ($${formatCandidatePrice(askPayoffT1.ask, opp.tick_size)}) after 24 bps friction (+${askPayoffT1.grossRewardPct.toFixed(2)}% to T1 / -${askPayoffT1.grossRiskPct.toFixed(2)}% to stop). Does not alter 5/5 gates or Radar admission.`}
+            >
+              Ask→T1 {askPayoffT1.netRrT1.toFixed(2)}:1
+              {askPayoffT1.tier === "thin" ? " (thin)" : askPayoffT1.tier === "tight" ? " (tight)" : ""}
+            </span>
+          )}
+          {opp.estimated_win_rate_pct !== undefined && (
+            <span
+              style={{
+                fontSize: "10px",
+                fontWeight: 700,
+                padding: "1px 5px",
+                borderRadius: "4px",
+                background: "rgba(244, 157, 13, 0.12)",
+                color: "#f49d0d",
+                border: "1px solid rgba(244, 157, 13, 0.25)",
+              }}
+              title="Do Your Own Research — win-rate is not calibrated against forward outcomes"
+            >
+              DYOR
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Bottom Line: Coil-to-Top-Gainer 5-Dot Indicator on left + Fresh Coil Status on right */}
@@ -1222,6 +1267,8 @@ export interface CandidateSidebarProps {
   onSelectSt2?: (ep: ST2Episode) => void;
   onInspectSymbol?: (symbol: string) => void;
   livePrices?: Record<string, number>;
+  radarQuotes?: Record<string, RadarQuote>;
+  radarQuotesClock?: number;
   priceChanges24h?: Record<string, number>;
 }
 
@@ -1243,9 +1290,18 @@ function CandidateSidebar({
   onSelectSt2,
   onInspectSymbol,
   livePrices,
+  radarQuotes,
+  radarQuotesClock,
   priceChanges24h,
 }: CandidateSidebarProps) {
   const router = useRouter();
+  const [quoteTickNow, setQuoteTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (opportunities.length === 0) return;
+    const timer = setInterval(() => setQuoteTickNow(Date.now()), 2000);
+    return () => clearInterval(timer);
+  }, [opportunities.length]);
+  const quoteNow = Math.max(quoteTickNow, radarQuotesClock ?? 0);
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1919,6 +1975,8 @@ function CandidateSidebar({
                       onSelect={onSelect}
                       price={livePrices?.[opp.symbol]}
                       priceChange24h={priceChanges24h?.[opp.symbol]}
+                      radarQuote={radarQuotes?.[opp.symbol]}
+                      quoteNow={quoteNow}
                     />
                   ))}
                 </div>
@@ -2041,6 +2099,8 @@ function CandidateSidebar({
                         onSelect={onSelect}
                         price={livePrices?.[opp.symbol]}
                         priceChange24h={priceChanges24h?.[opp.symbol]}
+                        radarQuote={radarQuotes?.[opp.symbol]}
+                        quoteNow={quoteNow}
                       />
                     ))}
                   </>

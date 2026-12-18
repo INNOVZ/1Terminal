@@ -33,6 +33,7 @@ interface VerificationPanelProps {
   adaptedLevels?: AdaptedLevels;
   livePrice?: number;
   radarQuote?: RadarQuote;
+  radarQuotesClock?: number;
   pbuEpisodeHref?: string;
 }
 
@@ -137,6 +138,7 @@ function VerificationPanel({
   adaptedLevels,
   livePrice,
   radarQuote,
+  radarQuotesClock,
   pbuEpisodeHref,
 }: VerificationPanelProps) {
   const [added, setAdded] = useState(false);
@@ -455,7 +457,7 @@ function VerificationPanel({
         </span>
       </div>
 
-      <RadarLifecycleCard opportunity={opportunity} quote={radarQuote} />
+      <RadarLifecycleCard opportunity={opportunity} quote={radarQuote} quoteClock={radarQuotesClock} />
       {pbuEpisodeHref && (
         <Link href={pbuEpisodeHref} scroll={false} className="short-candidate-link">
           View PBU shadow episode

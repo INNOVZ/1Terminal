@@ -1189,6 +1189,7 @@ async def _do_crypto_screen_locked(
                     record_radar_publication(
                         fresh, publication_quotes.get(str(fresh.get("symbol"))),
                         datetime.now(UTC), run.receipt.scan_id,
+                        publication_route="direct_core",
                     )
                 else:
                     fresh["radar_quote"] = radar_quote_snapshot(

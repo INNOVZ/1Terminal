@@ -83,7 +83,13 @@ def test_signal_is_serializable_distinct_from_evaluation_and_wrong_venue_rejecte
     record_radar_publication(candidate, QUOTE, NOW, "scan")
     restored = json.loads(json.dumps(candidate))
     assert restored["radar_signal"]["price"] == "100"
+    assert restored["radar_signal"]["route"] == "direct_core"
+    assert restored["radar_quote"]["bid"] == "99"
+    assert restored["radar_quote"]["ask"] == "101"
     assert restored["radar_signal"]["published_at"] != restored["first_seen_at"]
+    scout_candidate = {"symbol": "TESTUSDT"}
+    record_radar_publication(scout_candidate, QUOTE, NOW, "scout-1234", publication_route="scout")
+    assert scout_candidate["radar_signal"]["route"] == "scout"
     assert radar_quote_snapshot(QUOTE, "OTHERUSDT", NOW) is None
     spot = replace(QUOTE, instrument_id=replace(INST.id, venue=Venue.BINANCE_SPOT))
     assert radar_quote_snapshot(spot, "TESTUSDT", NOW) is None

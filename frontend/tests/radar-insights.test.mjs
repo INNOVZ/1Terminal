@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { radarInsights, timestamp, bookQuote, bookEventQuote } from '../app/lib/radarInsights.ts';
+import { radarInsights, timestamp, bookQuote, bookEventQuote, directLongAskPayoffT1 } from '../app/lib/radarInsights.ts';
 const now = Date.parse('2026-11-22T10:00:00Z');
 const signal = { version: 1, episode_id: 'a', published_at: '2026-11-22T09:00:00Z', price: '100', quote_observed_at: '2026-11-22T09:00:00Z' };
 const quote = { price: '110', observed_at: new Date(now).toISOString() };
@@ -47,8 +47,115 @@ test('stale trigger and future trigger do not report model profit', () => {
 });
 
 test('book midpoint rejects malformed, crossed and stale markets', () => {
-  assert.equal(bookQuote('99','101',now,now).price,100);
+  const q = bookQuote('99','101',now,now);
+  assert.equal(q.price,100);
+  assert.equal(q.bid,99);
+  assert.equal(q.ask,101);
   for (const args of [[101,99,now], [0,100,now], ['NaN',101,now], [99,101,now-61000], [99,101,undefined]]) {
     assert.equal(bookQuote(...args,now),null);
   }
+});
+
+test('directLongAskPayoffT1 computes canonical 24 bps ask->T1 payoff for Direct Core Longs only', () => {
+  const directSignal = {
+    version: 1,
+    episode_id: 'ep-moodeng',
+    published_at: new Date(now - 60000).toISOString(),
+    scan_id: 'c4fc5ea8-0a1f-457c-9795-b9b9234bd84b',
+    route: 'direct_core',
+    price: '0.023915',
+    quote_observed_at: new Date(now - 60000).toISOString(),
+  };
+  // Exact MOODENGUSDT Dec 17 case: ask 0.02392, stop 0.02156, T1 0.02541 -> 0.59:1 (thin)
+  const moodeng = {
+    direction: 'long',
+    suggested_entry: '0.02357',
+    suggested_stop: '0.02156',
+    suggested_targets: ['0.02541', '0.02700'],
+    radar_status_label: 'FRESH COIL',
+    radar_signal: directSignal,
+    radar_quote: { price: '0.023915', bid: '0.02391', ask: '0.02392', observed_at: new Date(now).toISOString() },
+  };
+  const moodengPayoff = directLongAskPayoffT1(moodeng, undefined, now);
+  assert.ok(moodengPayoff);
+  assert.equal(moodengPayoff.netRrT1, 0.59);
+  assert.equal(moodengPayoff.tier, 'thin');
+  assert.equal(moodengPayoff.ask, 0.02392);
+
+  // Backward-compatible pre-route Direct Core signal (has non-scout scan_id, no route field yet)
+  const legacyDirectSignal = { ...directSignal };
+  delete legacyDirectSignal.route;
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_signal: legacyDirectSignal }, undefined, now)?.netRrT1, 0.59);
+
+  // Newer live WS book quote overrides older server radar_quote and updates tier to healthy
+  const liveTight = bookQuote('0.02329', '0.02330', now + 1000, now + 1000);
+  const updated = directLongAskPayoffT1(moodeng, liveTight, now + 1000);
+  assert.ok(updated);
+  assert.equal(updated.tier, 'healthy');
+  assert.ok(updated.netRrT1 >= 1.0);
+
+  // Tight tier (0.75 <= netRrT1 < 1.00)
+  const tightOpp = {
+    direction: 'long',
+    suggested_stop: '95',
+    suggested_targets: ['104.7'],
+    radar_signal: directSignal,
+    radar_quote: { price: '100', bid: '99.9', ask: '100', observed_at: new Date(now).toISOString() },
+  };
+  const tightPayoff = directLongAskPayoffT1(tightOpp, undefined, now);
+  assert.ok(tightPayoff);
+  assert.equal(tightPayoff.tier, 'tight');
+  assert.ok(tightPayoff.netRrT1 >= 0.75 && tightPayoff.netRrT1 < 1.0);
+
+  // Provenance exclusions: SPACEUSDT Recovery Scout promotion, G2 graduations, requalification, missing/scout radar_signal
+  const spaceScout = {
+    direction: 'long',
+    suggested_stop: '0.003261',
+    suggested_targets: ['0.003873'],
+    radar_status_label: 'KINETIC BREAKOUT',
+    origin_scan_id: 'scout-69420741-4993-41d7-be92-aa7c676ae584',
+    radar_signal: { ...directSignal, scan_id: 'scout-69420741-4993-41d7-be92-aa7c676ae584', route: 'scout' },
+    radar_quote: { price: '0.003505', bid: '0.00350', ask: '0.00351', observed_at: new Date(now).toISOString() },
+  };
+  assert.equal(directLongAskPayoffT1(spaceScout, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_signal: { ...directSignal, scan_id: 'scout-abc' } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_signal: { ...directSignal, route: 'scout' } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_signal: undefined }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, origin_scan_id: 'scout-xyz' }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_status_label: 'KINETIC BREAKOUT' }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, coil_graduation_evidence: { verified: true } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, coil_trigger_evidence: { trigger: '0.024' } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, requalification_evidence: { source: 'scout' } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, direction: 'short' }, undefined, now), null);
+
+  // Strict quote guards: reject midpoint-only, ask-only (missing bid), stale (>60s), any future timestamp (+1ms / +1s), crossed book
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_quote: { price: '0.02392', observed_at: new Date(now).toISOString() } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_quote: { price: '0.02392', ask: '0.02392', observed_at: new Date(now).toISOString() } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_quote: { ...moodeng.radar_quote, observed_at: new Date(now - 61000).toISOString() } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_quote: { ...moodeng.radar_quote, observed_at: new Date(now + 1000).toISOString() } }, undefined, now), null);
+  assert.equal(directLongAskPayoffT1({ ...moodeng, radar_quote: { ...moodeng.radar_quote, bid: '0.02400', ask: '0.02392' } }, undefined, now), null);
+
+  // Strict stop-breach guard: bid at or below stop must return null even if ask is slightly above stop
+  assert.equal(
+    directLongAskPayoffT1(
+      {
+        direction: 'long',
+        suggested_stop: '100.00',
+        suggested_targets: ['112.00'],
+        radar_signal: directSignal,
+        radar_quote: { price: '100.25', bid: '100.00', ask: '100.50', observed_at: new Date(now).toISOString() },
+      },
+      undefined,
+      now,
+    ),
+    null,
+  );
+  assert.equal(
+    directLongAskPayoffT1(
+      { ...moodeng, radar_trigger_stop: '0.02391' },
+      undefined,
+      now,
+    ),
+    null,
+  );
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { bookEventQuote, bookQuote } from "./lib/radarInsights";
+import { bookEventQuote, bookQuote, type RadarQuote } from "./lib/radarInsights";
 import { policyLabel } from "./lib/policyLabel";
 
 import { useEffect, useState, useMemo, useCallback, useRef, Suspense } from "react";
@@ -457,7 +457,8 @@ function RadarPageContent() {
     };
   }, [symbolParam, accountTicket]);
   const [activeCandle, setActiveCandle] = useState<Candle | null>(null);
-  const [radarQuotes, setRadarQuotes] = useState<Record<string, { price: number; observed_at: string }>>({});
+  const [radarQuotes, setRadarQuotes] = useState<Record<string, RadarQuote>>({});
+  const [radarQuotesClock, setRadarQuotesClock] = useState<number>(() => Date.now());
   const [livePrices, setLivePrices] = useState<Record<string, number>>({});
   const [priceChanges24h, setPriceChanges24h] = useState<
     Record<string, number>
@@ -1570,14 +1571,16 @@ function RadarPageContent() {
           if (Array.isArray(data)) {
             const symSet = new Set(symbols);
             const prices: Record<string, number> = {};
-            const quotes: Record<string, { price: number; observed_at: string }> = {};
+            const quotes: Record<string, RadarQuote> = {};
+            const snapshotNow = Date.now();
             data.forEach((item: { symbol: string; bidPrice: string; askPrice: string; time?: number }) => {
-              const quote = bookQuote(item.bidPrice, item.askPrice, item.time, Date.now());
+              const quote = bookQuote(item.bidPrice, item.askPrice, item.time, snapshotNow);
               if (symSet.has(item.symbol) && quote) {
                 prices[item.symbol] = Number(quote.price);
-                quotes[item.symbol] = { price: Number(quote.price), observed_at: quote.observed_at };
+                quotes[item.symbol] = quote;
               }
             });
+            setRadarQuotesClock(snapshotNow);
             setRadarQuotes(prev => {
               const next = { ...prev };
               for (const [symbol, quote] of Object.entries(quotes)) {
@@ -1614,11 +1617,13 @@ function RadarPageContent() {
           const payload = JSON.parse(event.data);
           const data = payload.data || payload;
           if (data?.e === "bookTicker" && typeof data.s === "string" && symbols.includes(data.s)) {
-            const quote = bookEventQuote(data, Date.now());
+            const eventNow = Date.now();
+            const quote = bookEventQuote(data, eventNow);
             if (quote) {
               const sym = data.s;
+              setRadarQuotesClock(eventNow);
               setRadarQuotes(prev => prev[sym] && prev[sym].observed_at > quote.observed_at
-                ? prev : { ...prev, [sym]: { price: Number(quote.price), observed_at: quote.observed_at } });
+                ? prev : { ...prev, [sym]: quote });
             }
             return;
           }
@@ -1630,17 +1635,16 @@ function RadarPageContent() {
             const pct = data.P !== undefined ? parseFloat(data.P) : undefined;
 
             if (data.b !== undefined && data.a !== undefined) {
-              const tickerBookQuote = bookQuote(data.b, data.a, data.E, Date.now());
+              const tickerNow = Date.now();
+              const tickerBookQuote = bookQuote(data.b, data.a, data.E, tickerNow);
               if (tickerBookQuote) {
+                setRadarQuotesClock(tickerNow);
                 setRadarQuotes((prev) =>
                   prev[sym] && prev[sym].observed_at > tickerBookQuote.observed_at
                     ? prev
                     : {
                         ...prev,
-                        [sym]: {
-                          price: Number(tickerBookQuote.price),
-                          observed_at: tickerBookQuote.observed_at,
-                        },
+                        [sym]: tickerBookQuote,
                       },
                 );
               }
@@ -2532,6 +2536,8 @@ function RadarPageContent() {
                 void handleInspectUniverseSymbol(symbol);
               }}
               livePrices={livePrices}
+              radarQuotes={radarQuotes}
+              radarQuotesClock={radarQuotesClock}
               priceChanges24h={priceChanges24h}
             />
           </div>
@@ -2806,6 +2812,7 @@ function RadarPageContent() {
                     adaptedLevels={adaptedLevelsMap[activeOpportunity.symbol]}
                     livePrice={livePrices[activeOpportunity.symbol]}
                     radarQuote={radarQuotes[activeOpportunity.symbol]}
+                    radarQuotesClock={radarQuotesClock}
                     pbuEpisodeHref={relatedPbuEpisode ? pbuEpisodeHref(relatedPbuEpisode.episode_id) : undefined}
                   />
                 )

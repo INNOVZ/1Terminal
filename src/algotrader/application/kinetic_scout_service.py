@@ -688,6 +688,7 @@ class KineticScoutService:
                             quotes_by_sym.get(opp.instrument.id.symbol),
                             published_at,
                             scan_id,
+                            publication_route="scout",
                         )
                     else:
                         d["radar_quote"] = radar_quote_snapshot(
