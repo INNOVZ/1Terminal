@@ -29,18 +29,23 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.post_blowoff_unwind_watch import (
     DEFAULT_PBU_POLICY,
+    POLICY_VERSION,
     PbuBreakdownSourceBar,
     PbuBreakdownTrigger,
+    PbuEnrollmentDerivatives,
     PbuTrack,
     PbuWatchEpisode,
     PbuWatchState,
+    advance_pbu_episode,
     build_pbu_episode_checklist,
     build_pbu_stage_checklist,
+    compute_pbu_btc_closed_1h_ema20_state,
     compute_pbu_closed_4h_ema50_state,
     evaluate_pbu_radar_graduation,
     has_verified_pbu_net_pump,
     is_actionable_pbu_watchlist_stage,
     passes_pbu_breadth_cap,
+    summarize_pbu_episodes,
 )
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from scripts.research_pbu_m3_scorecard import build_m3_scorecard
@@ -564,11 +569,12 @@ def test_net_72h_pump_and_98h_peak_ratio_require_full_contiguous_lookback() -> N
 @pytest.mark.asyncio
 async def test_v42_rebound_veto_enrollment_and_unified_tier_b_blowoff_watchlist(tmp_path: Path) -> None:
     from dataclasses import replace as dc_replace
+
     from algotrader.domain.post_blowoff_unwind_watch import (
         POLICY_VERSION,
+        create_pbu_episode,
         evaluate_pbu_candidate,
         evaluate_pbu_radar_graduation,
-        create_pbu_episode,
         summarize_pbu_episodes,
     )
     from tests.test_post_blowoff_unwind_watch import _blowoff_unwind_candles
@@ -635,7 +641,12 @@ async def test_v42_rebound_veto_enrollment_and_unified_tier_b_blowoff_watchlist(
 @pytest.mark.asyncio
 async def test_v42_parabolic_new_peak_resets_stop_breached_cooldown(tmp_path: Path) -> None:
     """POWERUSDT regression: STOP_BREACHED cooldown resets when a fresh parabolic peak >= 1.15x old peak forms."""
-    from tests.test_post_blowoff_unwind_watch import _FakePbuMarket, _blowoff_unwind_candles, _inst, _quote
+    from tests.test_post_blowoff_unwind_watch import (
+        _blowoff_unwind_candles,
+        _FakePbuMarket,
+        _inst,
+        _quote,
+    )
 
     t0 = datetime(2026, 12, 17, 5, 0, tzinfo=UTC)
     db = tmp_path / "power_cooldown.sqlite3"
@@ -752,3 +763,335 @@ def test_v42_snapshot_computes_full_summary_beyond_100_episodes(tmp_path: Path) 
     snap_capped = svc.snapshot(resolved_limit=50)
     assert snap_capped["summary"]["measured_count"] == 115
     assert len(snap_capped["resolved"]) == 50
+
+
+def _make_1h_btc_series(
+    now: datetime,
+    *,
+    closes: list[float],
+    include_open_tail: bool = False,
+    gap_index: int | None = None,
+    stale_hours: int = 0,
+) -> list[Candle]:
+    last_close = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=stale_hours)
+    bars: list[Candle] = []
+    n = len(closes)
+    for i, px in enumerate(closes):
+        offset_from_end = n - 1 - i
+        if gap_index is not None and i <= gap_index:
+            offset_from_end += 1
+        closed_at = last_close - timedelta(hours=offset_from_end)
+        opened_at = closed_at - timedelta(hours=1)
+        p = Decimal(f"{px:.2f}")
+        bars.append(
+            Candle(
+                opened_at=opened_at,
+                closed_at=closed_at,
+                open=p,
+                high=p + Decimal("50"),
+                low=p - Decimal("50"),
+                close=p,
+                volume=Decimal("100"),
+                closed=True,
+            )
+        )
+    if include_open_tail:
+        bars.append(
+            Candle(
+                opened_at=last_close,
+                closed_at=last_close + timedelta(hours=1),
+                open=Decimal("10000"),
+                high=Decimal("10000"),
+                low=Decimal("10000"),
+                close=Decimal("10000"),
+                volume=Decimal("10"),
+                closed=False,
+            )
+        )
+    return bars
+
+
+def test_btc_closed_1h_ema20_shadow_helper_validation() -> None:
+    t0 = datetime(2026, 12, 19, 10, 15, tzinfo=UTC)
+    assert compute_pbu_btc_closed_1h_ema20_state([], now=t0) == (None, None, "missing_btc_1h_bars")
+
+    short_bars = _make_1h_btc_series(t0, closes=[95000.0] * 19)
+    assert compute_pbu_btc_closed_1h_ema20_state(short_bars, now=t0) == (
+        None,
+        None,
+        "insufficient_closed_1h_bars",
+    )
+
+    down_bars = _make_1h_btc_series(
+        t0,
+        closes=[98000.0 - i * 120.0 for i in range(40)],
+        include_open_tail=True,
+    )
+    ema20, below, miss = compute_pbu_btc_closed_1h_ema20_state(down_bars, now=t0)
+    assert miss is None
+    assert ema20 is not None
+    assert below is True
+
+    up_bars = _make_1h_btc_series(t0, closes=[92000.0 + i * 120.0 for i in range(40)])
+    ema20_u, below_u, miss_u = compute_pbu_btc_closed_1h_ema20_state(up_bars, now=t0)
+    assert miss_u is None
+    assert ema20_u is not None
+    assert below_u is False
+
+    stale_bars = _make_1h_btc_series(t0, closes=[95000.0] * 30, stale_hours=2)
+    assert compute_pbu_btc_closed_1h_ema20_state(stale_bars, now=t0) == (
+        None,
+        None,
+        "stale_closed_1h_bars",
+    )
+
+    gapped_bars = _make_1h_btc_series(t0, closes=[95000.0] * 30, gap_index=20)
+    assert compute_pbu_btc_closed_1h_ema20_state(gapped_bars, now=t0) == (
+        None,
+        None,
+        "non_contiguous_1h_bars",
+    )
+
+
+def _make_bar(start: datetime, *, open_px: str, high_px: str, low_px: str, close_px: str) -> Candle:
+    return Candle(
+        opened_at=start,
+        closed_at=start + timedelta(hours=1),
+        open=Decimal(open_px),
+        high=Decimal(high_px),
+        low=Decimal(low_px),
+        close=Decimal(close_px),
+        volume=Decimal("1000"),
+        closed=True,
+    )
+
+
+def test_p33_075r_trail_causal_next_bar_ratchet_and_stop_first(tmp_path: Path) -> None:
+    """Verify causal activation, next-bar ratchet (no look-ahead), stop-first tie-break, and store round-trip."""
+    t0 = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
+    # Entry=100, risk_fraction=0.10 -> stop=110, target(2R)=80, T1(0.75R)=92.5, trail_offset=7.5.
+    base_ep = PbuWatchEpisode(
+        episode_id="ep-trail-1",
+        symbol="TRAILUSDT",
+        base_asset="TRAIL",
+        state=PbuWatchState.WATCHING,
+        enrolled_at=t0,
+        expires_at=t0 + timedelta(hours=24),
+        updated_at=t0,
+        entry_price=Decimal("100"),
+        stop_price=Decimal("110"),
+        target_price=Decimal("80"),
+        atr_1h=Decimal("2.85"),
+        risk_fraction=Decimal("0.10"),
+        range_48h_pct=Decimal("55.0"),
+        drawdown_from_peak_pct=Decimal("-18.0"),
+        pos_in_range_48h=Decimal("0.30"),
+        quote_volume_24h=Decimal("60000000"),
+        latest_price=Decimal("100"),
+        pre_peak_pump_pct=Decimal("60.0"),
+        rel_ret_6h_vs_btc=Decimal("-4.0"),
+        btc_ema20_1h=Decimal("95000"),
+        btc_below_1h_ema20=True,
+        entry_bid_price=Decimal("99.90"),
+        entry_spread_bps=Decimal("20.00"),
+    )
+
+    # Bar 1: high=103 (below 110 stop, ABOVE next-bar stop 98.5), low=91 (<= 92.5 T1).
+    # Must arm without stopping on bar 1, setting best_low=91 and next-bar trail_stop=98.5.
+    b1 = _make_bar(t0, open_px="100", high_px="103", low_px="91", close_px="93")
+    after_b1 = advance_pbu_episode(base_ep, now=t0 + timedelta(hours=1), quote=None, closed_1h_bars=[b1])
+    assert after_b1.state is PbuWatchState.WATCHING
+    assert after_b1.partial_t1_075r_trail_armed is True
+    assert after_b1.partial_t1_075r_trail_best_low == Decimal("91")
+    assert after_b1.partial_t1_075r_trail_stop_price == Decimal("98.500")
+    assert after_b1.partial_t1_075r_trail_simulated_r is None
+
+    # Bar 2: stays below 98.5 (high=96), flushes to low=85 (+1.5R) -> ratchets next-bar stop to 92.5 (+0.75R).
+    b2 = _make_bar(t0 + timedelta(hours=1), open_px="93", high_px="96", low_px="85", close_px="87")
+    # Bar 3: bounces to high=94 (>= 92.5 trail stop, < 100 BE stop) -> trail locks +0.75R on runner!
+    b3 = _make_bar(t0 + timedelta(hours=2), open_px="87", high_px="94", low_px="86", close_px="93")
+    # Bar 4: squeezes all the way to 111 -> baseline hits -1R stop, P33 BE exits at BE (100).
+    b4 = _make_bar(t0 + timedelta(hours=3), open_px="93", high_px="111", low_px="93", close_px="110")
+    resolved = advance_pbu_episode(
+        base_ep, now=t0 + timedelta(hours=4), quote=None, closed_1h_bars=[b1, b2, b3, b4]
+    )
+    assert resolved.state is PbuWatchState.STOP_BREACHED
+    assert resolved.realized_r is not None and resolved.realized_r < Decimal("-0.9")
+    assert resolved.partial_t1_075r_be_simulated_r is not None
+    assert resolved.partial_t1_075r_trail_simulated_r is not None
+    # Trail locked +0.75R on remaining 67% (vs BE 0R on P33 BE), so trail strictly beats P33 BE!
+    assert resolved.partial_t1_075r_trail_simulated_r > resolved.partial_t1_075r_be_simulated_r
+    assert resolved.partial_t1_075r_trail_simulated_r > Decimal("0.70")
+    assert resolved.as_dict()["first_bid_net_rr"] is not None
+
+    # Stop-first intrabar tie-break: bar hits BOTH stop (111) and T1/target (79) on bar 1 -> full stop.
+    b_tie = _make_bar(t0, open_px="100", high_px="111", low_px="79", close_px="85")
+    tie_res = advance_pbu_episode(base_ep, now=t0 + timedelta(hours=1), quote=None, closed_1h_bars=[b_tie])
+    assert tie_res.state is PbuWatchState.STOP_BREACHED
+    assert tie_res.partial_t1_075r_trail_armed is False
+    assert tie_res.partial_t1_075r_trail_simulated_r == tie_res.realized_r
+
+    # Invalidation clears partial_t1_075r_trail_simulated_r to None.
+    inv_res = advance_pbu_episode(base_ep, now=t0 + timedelta(hours=25), quote=None, closed_1h_bars=[])
+    assert inv_res.state is PbuWatchState.INVALIDATED
+    assert inv_res.partial_t1_075r_trail_simulated_r is None
+
+    # SQLite persistence round-trip for all new shadow fields.
+    store = PostBlowoffUnwindWatchStore(tmp_path / "trail_roundtrip.sqlite3")
+    store.save_cycle({"cycle_id": "rt-1", "evaluated_at": (t0 + timedelta(hours=4)).isoformat()}, [resolved])
+    loaded = store.list_episodes()[0]
+    assert loaded.btc_ema20_1h == Decimal("95000")
+    assert loaded.btc_below_1h_ema20 is True
+    assert loaded.entry_bid_price == Decimal("99.90")
+    assert loaded.entry_spread_bps == Decimal("20.00")
+    assert loaded.partial_t1_075r_trail_armed is True
+    assert loaded.partial_t1_075r_trail_best_low == Decimal("85")
+    assert loaded.partial_t1_075r_trail_stop_price == Decimal("92.500")
+    assert loaded.partial_t1_075r_trail_simulated_r == resolved.partial_t1_075r_trail_simulated_r
+
+
+@pytest.mark.asyncio
+async def test_v42_shadow_instrumentation_live_cycle_and_10_cohorts_without_policy_reset(
+    tmp_path: Path,
+) -> None:
+    """Verify shadow BTC EMA20 + first-bid capture in run_cycle, 10 new cohorts, and unchanged v4.2 policy."""
+    from dataclasses import replace as dc_replace
+
+    from tests.test_post_blowoff_unwind_watch import (
+        _blowoff_unwind_candles,
+        _FakePbuMarket,
+        _inst,
+        _quote,
+    )
+
+    assert POLICY_VERSION == "pbu-shadow-watch-v4.2-unified-blowoff"
+    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    db = tmp_path / "shadow_v42.sqlite3"
+    store = PostBlowoffUnwindWatchStore(db)
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        state_db_path=db,
+        post_blowoff_unwind_watch_enabled=True,
+        pbu_minute_outcomes_enabled=False,
+    )
+    svc = PostBlowoffUnwindWatchService(store, settings)
+    token_bars = _blowoff_unwind_candles(t0, peak=2.00, low_base=1.00, final_close=1.18, bars_count=98)
+    btc_bars = _make_1h_btc_series(t0, closes=[98000.0 - i * 80.0 for i in range(60)])
+    market = _FakePbuMarket(
+        [_inst("BTCUSDT"), _inst("BLOWUSDT", "BLOW")],
+        [
+            _quote("BTCUSDT", "93280", now=t0, vol_24h="5000000000", chg_24h="-2.0"),
+            dc_replace(
+                _quote("BLOWUSDT", "1.1800", now=t0, vol_24h="80000000", chg_24h="-18.0"),
+                bid=Decimal("1.1790"),
+                ask=Decimal("1.1810"),
+            ),
+        ],
+        {"BTCUSDT": btc_bars, "BLOWUSDT": token_bars},
+    )
+    cyc = await svc.run_cycle(market, evaluated_at=t0)
+    assert cyc["policy_version"] == "pbu-shadow-watch-v4.2-unified-blowoff"
+    assert cyc["enrolled_count"] == 1
+    assert cyc["btc_1h_ema20_challenger"]["btc_below_1h_ema20"] is True
+    assert cyc["btc_1h_ema20_challenger"]["enrolled_below_this_cycle"] == 1
+    ep = store.active_episodes()[0]
+    assert ep.btc_below_1h_ema20 is True
+    assert ep.btc_ema20_1h is not None
+    assert ep.entry_bid_price == Decimal("1.1790")
+    assert ep.entry_spread_bps is not None and ep.entry_spread_bps > Decimal("0")
+    assert ep.as_dict()["first_bid_net_rr"] is not None
+
+    # Verify all 10 additive shadow cohorts + paired trail preservation without shrinking existing 4-arm count.
+    ep_a = PbuWatchEpisode(
+        episode_id="coh-a",
+        symbol="AUSDT",
+        base_asset="A",
+        state=PbuWatchState.TARGET_REACHED,
+        enrolled_at=t0 - timedelta(hours=30),
+        expires_at=t0 - timedelta(hours=6),
+        updated_at=t0 - timedelta(hours=6),
+        entry_price=Decimal("1.00"),
+        stop_price=Decimal("1.10"),
+        target_price=Decimal("0.80"),
+        atr_1h=Decimal("0.03"),
+        risk_fraction=Decimal("0.10"),
+        range_48h_pct=Decimal("50.0"),
+        drawdown_from_peak_pct=Decimal("-20.0"),
+        pos_in_range_48h=Decimal("0.20"),
+        quote_volume_24h=Decimal("50000000"),
+        latest_price=Decimal("0.80"),
+        pre_peak_pump_pct=Decimal("60.0"),
+        net_pump_vs_72h_open_pct=Decimal("35.0"),
+        peak_vs_98h_high_ratio=Decimal("0.98"),
+        rel_ret_6h_vs_btc=Decimal("-5.0"),
+        btc_below_1h_ema20=True,
+        prior_staging_cycles=1,
+        resolved_at=t0 - timedelta(hours=6),
+        resolved_price=Decimal("0.80"),
+        resolved_return_pct=Decimal("20.0"),
+        realized_r=Decimal("1.98"),
+        be_simulated_r=Decimal("1.98"),
+        partial_t1_be_simulated_r=Decimal("1.48"),
+        partial_t1_075r_be_simulated_r=Decimal("1.56"),
+        partial_t1_075r_trail_simulated_r=Decimal("1.56"),
+        enrollment_derivatives=PbuEnrollmentDerivatives(
+            captured_at=t0 - timedelta(hours=30),
+            funding_rate=Decimal("-0.0008"),
+            taker_buy_sell_ratio_1h=Decimal("0.85"),
+        ),
+    )
+    ep_b = PbuWatchEpisode(
+        episode_id="coh-b",
+        symbol="BUSDT",
+        base_asset="B",
+        state=PbuWatchState.STOP_BREACHED,
+        enrolled_at=t0 - timedelta(hours=28),
+        expires_at=t0 - timedelta(hours=4),
+        updated_at=t0 - timedelta(hours=4),
+        entry_price=Decimal("1.00"),
+        stop_price=Decimal("1.10"),
+        target_price=Decimal("0.80"),
+        atr_1h=Decimal("0.03"),
+        risk_fraction=Decimal("0.10"),
+        range_48h_pct=Decimal("50.0"),
+        drawdown_from_peak_pct=Decimal("-20.0"),
+        pos_in_range_48h=Decimal("0.20"),
+        quote_volume_24h=Decimal("50000000"),
+        latest_price=Decimal("1.10"),
+        pre_peak_pump_pct=Decimal("40.0"),
+        net_pump_vs_72h_open_pct=Decimal("-10.0"),
+        peak_vs_98h_high_ratio=Decimal("0.72"),
+        rel_ret_6h_vs_btc=Decimal("-2.0"),
+        btc_below_1h_ema20=False,
+        prior_staging_cycles=4,
+        resolved_at=t0 - timedelta(hours=4),
+        resolved_price=Decimal("1.10"),
+        resolved_return_pct=Decimal("-10.0"),
+        realized_r=Decimal("-1.02"),
+        be_simulated_r=Decimal("-1.02"),
+        partial_t1_be_simulated_r=Decimal("-1.02"),
+        partial_t1_075r_be_simulated_r=Decimal("-1.02"),
+        partial_t1_075r_trail_simulated_r=None,  # legacy row without trail arm
+        enrollment_derivatives=PbuEnrollmentDerivatives(
+            captured_at=t0 - timedelta(hours=28),
+            funding_rate=Decimal("0.0001"),
+            taker_buy_sell_ratio_1h=Decimal("1.12"),
+        ),
+    )
+    summary = summarize_pbu_episodes([ep_a, ep_b])
+    ub = summary["by_quality"]["unified_blowoff"]
+    # Existing 4-arm paired count stays 2; nested trail paired count is strictly 1.
+    assert ub["paired_exits"]["paired_measured_count"] == 2
+    assert ub["paired_exits"]["partial33_t1_075r_trail_paired"]["paired_measured_count"] == 1
+    assert ub["paired_exits"]["partial33_t1_075r_trail_paired"]["episode_ids"] == ["coh-a"]
+    bq = summary["by_quality"]
+    assert bq["unified_blowoff_btc_below_1h_ema20"]["measured_count"] == 1
+    assert bq["unified_blowoff_btc_at_or_above_1h_ema20"]["measured_count"] == 1
+    assert bq["unified_blowoff_staged_le_2"]["measured_count"] == 1
+    assert bq["unified_blowoff_staged_ge_3"]["measured_count"] == 1
+    assert bq["unified_blowoff_pk98_ge_090"]["measured_count"] == 1
+    assert bq["unified_blowoff_pk98_lt_090"]["measured_count"] == 1
+    assert bq["unified_blowoff_net_pump_ge_15"]["measured_count"] == 1
+    assert bq["unified_blowoff_funding_le_0"]["measured_count"] == 1
+    assert bq["unified_blowoff_funding_lt_neg_5bps"]["measured_count"] == 1
+    assert bq["unified_blowoff_seller_taker_1h"]["measured_count"] == 1

@@ -187,6 +187,15 @@ class PostBlowoffUnwindWatchStore:
             "ema50_4h": str(ep.ema50_4h) if ep.ema50_4h is not None else None,
             "below_closed_4h_ema50": ep.below_closed_4h_ema50,
             "closed_4h_ema50_missing_reason": ep.closed_4h_ema50_missing_reason,
+            "btc_ema20_1h": str(ep.btc_ema20_1h) if ep.btc_ema20_1h is not None else None,
+            "btc_below_1h_ema20": ep.btc_below_1h_ema20,
+            "btc_1h_ema20_missing_reason": ep.btc_1h_ema20_missing_reason,
+            "entry_bid_price": (
+                str(ep.entry_bid_price) if ep.entry_bid_price is not None else None
+            ),
+            "entry_spread_bps": (
+                str(ep.entry_spread_bps) if ep.entry_spread_bps is not None else None
+            ),
             "prior_staging_cycles": ep.prior_staging_cycles,
             "be_stop_armed": ep.be_stop_armed,
             "be_simulated_r": (
@@ -200,6 +209,22 @@ class PostBlowoffUnwindWatchStore:
             "partial_t1_075r_be_simulated_r": (
                 str(ep.partial_t1_075r_be_simulated_r)
                 if ep.partial_t1_075r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_trail_armed": ep.partial_t1_075r_trail_armed,
+            "partial_t1_075r_trail_best_low": (
+                str(ep.partial_t1_075r_trail_best_low)
+                if ep.partial_t1_075r_trail_best_low is not None
+                else None
+            ),
+            "partial_t1_075r_trail_stop_price": (
+                str(ep.partial_t1_075r_trail_stop_price)
+                if ep.partial_t1_075r_trail_stop_price is not None
+                else None
+            ),
+            "partial_t1_075r_trail_simulated_r": (
+                str(ep.partial_t1_075r_trail_simulated_r)
+                if ep.partial_t1_075r_trail_simulated_r is not None
                 else None
             ),
             "partial_t1_075r_t2_25r_armed": ep.partial_t1_075r_t2_25r_armed,
@@ -353,6 +378,25 @@ class PostBlowoffUnwindWatchStore:
                 if d.get("closed_4h_ema50_missing_reason") is not None
                 else None
             ),
+            btc_ema20_1h=(
+                Decimal(str(d["btc_ema20_1h"])) if d.get("btc_ema20_1h") is not None else None
+            ),
+            btc_below_1h_ema20=(
+                bool(d["btc_below_1h_ema20"]) if d.get("btc_below_1h_ema20") is not None else None
+            ),
+            btc_1h_ema20_missing_reason=(
+                str(d["btc_1h_ema20_missing_reason"])
+                if d.get("btc_1h_ema20_missing_reason") is not None
+                else None
+            ),
+            entry_bid_price=(
+                Decimal(str(d["entry_bid_price"])) if d.get("entry_bid_price") is not None else None
+            ),
+            entry_spread_bps=(
+                Decimal(str(d["entry_spread_bps"]))
+                if d.get("entry_spread_bps") is not None
+                else None
+            ),
             prior_staging_cycles=int(d.get("prior_staging_cycles", 0)),
             be_stop_armed=bool(d.get("be_stop_armed", False)),
             be_simulated_r=(
@@ -368,6 +412,22 @@ class PostBlowoffUnwindWatchStore:
             partial_t1_075r_be_simulated_r=(
                 Decimal(str(d["partial_t1_075r_be_simulated_r"]))
                 if d.get("partial_t1_075r_be_simulated_r") is not None
+                else None
+            ),
+            partial_t1_075r_trail_armed=bool(d.get("partial_t1_075r_trail_armed", False)),
+            partial_t1_075r_trail_best_low=(
+                Decimal(str(d["partial_t1_075r_trail_best_low"]))
+                if d.get("partial_t1_075r_trail_best_low") is not None
+                else None
+            ),
+            partial_t1_075r_trail_stop_price=(
+                Decimal(str(d["partial_t1_075r_trail_stop_price"]))
+                if d.get("partial_t1_075r_trail_stop_price") is not None
+                else None
+            ),
+            partial_t1_075r_trail_simulated_r=(
+                Decimal(str(d["partial_t1_075r_trail_simulated_r"]))
+                if d.get("partial_t1_075r_trail_simulated_r") is not None
                 else None
             ),
             partial_t1_075r_t2_25r_armed=bool(d.get("partial_t1_075r_t2_25r_armed", False)),

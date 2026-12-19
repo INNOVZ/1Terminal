@@ -89,6 +89,8 @@ PBU_BREADTH_CHALLENGER_CAPS_PCT: tuple[Decimal, ...] = (
     Decimal("65.0"),
 )
 PBU_CLOSED_4H_EMA50_FORMULA_SPEC = "entry_below_closed_4h_ema50_99bar_v1"
+PBU_BTC_1H_EMA20_FORMULA_SPEC = "btc_closed_1h_below_ema20_99bar_v1"
+PBU_PARTIAL_075R_TRAIL_SPEC = "p33_t1_075r_nextbar_trail_075r_t2_2r_v1"
 PBU_PARTIAL_25R_COMPLETE_STATES = frozenset(
     {"target_25r", "be_stop", "stop_breached", "expired_24h"}
 )
@@ -231,6 +233,51 @@ def compute_pbu_closed_4h_ema50_state(
     if not ema50_val.is_finite() or ema50_val <= ZERO:
         return None, None, "invalid_4h_ema50"
     return ema50_val, bool(entry_price < ema50_val), None
+
+
+def compute_pbu_btc_closed_1h_ema20_state(
+    candles_1h: Sequence[Candle],
+    *,
+    now: datetime,
+    period: int = 20,
+) -> tuple[Decimal | None, bool | None, str | None]:
+    """Evaluate strictly closed BTC 1H EMA20 (`closed_at <= now`, up to 99 bars) as shadow context."""
+    if not candles_1h:
+        return None, None, "missing_btc_1h_bars"
+    ref_now = now.astimezone(UTC)
+    by_open: dict[datetime, Candle] = {}
+    for bar in candles_1h:
+        if (
+            not bar.closed
+            or bar.opened_at.tzinfo is None
+            or bar.closed_at.tzinfo is None
+            or not bar.close.is_finite()
+            or bar.close <= ZERO
+        ):
+            continue
+        opened = bar.opened_at.astimezone(UTC)
+        closed = bar.closed_at.astimezone(UTC)
+        if closed > ref_now:
+            continue
+        if abs((closed - opened).total_seconds() - 3600) > 2:
+            continue
+        by_open[opened] = bar
+    valid_1h = [by_open[ts] for ts in sorted(by_open)][-99:]
+    if len(valid_1h) < period:
+        return None, None, "insufficient_closed_1h_bars"
+    last_closed = valid_1h[-1].closed_at.astimezone(UTC)
+    if not (timedelta(0) <= (ref_now - last_closed) <= timedelta(hours=1, minutes=5)):
+        return None, None, "stale_closed_1h_bars"
+    tail = valid_1h[-period:]
+    for prev_bar, cur_bar in zip(tail, tail[1:], strict=False):
+        gap_s = (cur_bar.opened_at.astimezone(UTC) - prev_bar.opened_at.astimezone(UTC)).total_seconds()
+        if abs(gap_s - 3600) > 2:
+            return None, None, "non_contiguous_1h_bars"
+    ema20_series = ema([c.close for c in valid_1h], period)
+    ema20_val = ema20_series[-1]
+    if not ema20_val.is_finite() or ema20_val <= ZERO:
+        return None, None, "invalid_1h_ema20"
+    return ema20_val, bool(valid_1h[-1].close < ema20_val), None
 
 
 def has_complete_pbu_25r_outcome(episode: PbuWatchEpisode) -> bool:
@@ -744,6 +791,11 @@ class PbuWatchEpisode:
     ema50_4h: Decimal | None = None
     below_closed_4h_ema50: bool | None = None
     closed_4h_ema50_missing_reason: str | None = None
+    btc_ema20_1h: Decimal | None = None
+    btc_below_1h_ema20: bool | None = None
+    btc_1h_ema20_missing_reason: str | None = None
+    entry_bid_price: Decimal | None = None
+    entry_spread_bps: Decimal | None = None
     prior_staging_cycles: int = 0
     be_stop_armed: bool = False
     be_simulated_r: Decimal | None = None
@@ -751,6 +803,10 @@ class PbuWatchEpisode:
     partial_t1_be_simulated_r: Decimal | None = None
     partial_t1_075r_armed: bool = False
     partial_t1_075r_be_simulated_r: Decimal | None = None
+    partial_t1_075r_trail_armed: bool = False
+    partial_t1_075r_trail_best_low: Decimal | None = None
+    partial_t1_075r_trail_stop_price: Decimal | None = None
+    partial_t1_075r_trail_simulated_r: Decimal | None = None
     partial_t1_075r_t2_25r_armed: bool = False
     partial_t1_075r_t2_25r_be_simulated_r: Decimal | None = None
     partial_t1_075r_t2_25r_state: str | None = None
@@ -790,6 +846,15 @@ class PbuWatchEpisode:
             round(float((self.entry_price - self.target_price) / risk_dist), 2)
             if risk_dist > ZERO and self.entry_price > self.target_price
             else 0.0
+        )
+        first_bid_net_rr = (
+            _pbu_remaining_net_rr(
+                reference_price=self.entry_bid_price,
+                stop_price=self.stop_price,
+                target_price=self.target_price,
+            )
+            if self.entry_bid_price is not None
+            else None
         )
         return {
             "episode_id": self.episode_id,
@@ -873,6 +938,16 @@ class PbuWatchEpisode:
             "ema50_4h": float(self.ema50_4h) if self.ema50_4h is not None else None,
             "below_closed_4h_ema50": self.below_closed_4h_ema50,
             "closed_4h_ema50_missing_reason": self.closed_4h_ema50_missing_reason,
+            "btc_ema20_1h": float(self.btc_ema20_1h) if self.btc_ema20_1h is not None else None,
+            "btc_below_1h_ema20": self.btc_below_1h_ema20,
+            "btc_1h_ema20_missing_reason": self.btc_1h_ema20_missing_reason,
+            "entry_bid_price": (
+                float(self.entry_bid_price) if self.entry_bid_price is not None else None
+            ),
+            "entry_spread_bps": (
+                round(float(self.entry_spread_bps), 2) if self.entry_spread_bps is not None else None
+            ),
+            "first_bid_net_rr": float(first_bid_net_rr) if first_bid_net_rr is not None else None,
             "prior_staging_cycles": self.prior_staging_cycles,
             "be_stop_armed": self.be_stop_armed,
             "be_simulated_r": (
@@ -888,6 +963,22 @@ class PbuWatchEpisode:
             "partial_t1_075r_be_simulated_r": (
                 round(float(self.partial_t1_075r_be_simulated_r), 3)
                 if self.partial_t1_075r_be_simulated_r is not None
+                else None
+            ),
+            "partial_t1_075r_trail_armed": self.partial_t1_075r_trail_armed,
+            "partial_t1_075r_trail_best_low": (
+                float(self.partial_t1_075r_trail_best_low)
+                if self.partial_t1_075r_trail_best_low is not None
+                else None
+            ),
+            "partial_t1_075r_trail_stop_price": (
+                float(self.partial_t1_075r_trail_stop_price)
+                if self.partial_t1_075r_trail_stop_price is not None
+                else None
+            ),
+            "partial_t1_075r_trail_simulated_r": (
+                round(float(self.partial_t1_075r_trail_simulated_r), 3)
+                if self.partial_t1_075r_trail_simulated_r is not None
                 else None
             ),
             "partial_t1_075r_t2_25r_armed": self.partial_t1_075r_t2_25r_armed,
@@ -2380,6 +2471,10 @@ def create_pbu_episode(
     policy: PbuWatchPolicy = DEFAULT_PBU_POLICY,
     prior_staging_cycles: int = 0,
     evidence_observed_at: datetime | None = None,
+    entry_quote: Quote | None = None,
+    btc_ema20_1h: Decimal | None = None,
+    btc_below_1h_ema20: bool | None = None,
+    btc_1h_ema20_missing_reason: str | None = None,
 ) -> PbuWatchEpisode:
     """Create a fresh shadow PBU watch episode from a qualified multi-track evaluation."""
     if not evaluation.qualified or evaluation.bracket is None or evaluation.track is None:
@@ -2395,6 +2490,28 @@ def create_pbu_episode(
     below_ema80 = (
         bool(br.entry_price < evaluation.ema80_1h) if evaluation.ema80_1h is not None else None
     )
+    entry_bid_price: Decimal | None = None
+    entry_spread_bps: Decimal | None = None
+    if (
+        entry_quote is not None
+        and entry_quote.is_valid_book
+        and entry_quote.bid.is_finite()
+        and entry_quote.bid > ZERO
+        and entry_quote.ask.is_finite()
+        and entry_quote.ask >= entry_quote.bid
+        and entry_quote.observed_at.tzinfo is not None
+        and entry_quote.is_fresh_at(
+            ref_now,
+            max_age_seconds=policy.quote_max_age_seconds,
+            max_future_seconds=policy.quote_max_future_seconds,
+        )
+    ):
+        entry_bid_price = entry_quote.bid
+        mid_px = (entry_quote.bid + entry_quote.ask) / Decimal("2")
+        if mid_px > ZERO:
+            entry_spread_bps = (
+                (entry_quote.ask - entry_quote.bid) / mid_px * Decimal("10000")
+            ).quantize(Decimal("0.01"))
     return PbuWatchEpisode(
         episode_id=str(uuid4()),
         symbol=symbol,
@@ -2437,6 +2554,11 @@ def create_pbu_episode(
         below_ema80=below_ema80,
         dist_below_1h_ema20_pct=evaluation.dist_below_1h_ema20_pct,
         enrollment_market_breadth_24h_pct=evaluation.market_breadth_24h_pct,
+        btc_ema20_1h=btc_ema20_1h,
+        btc_below_1h_ema20=btc_below_1h_ema20,
+        btc_1h_ema20_missing_reason=btc_1h_ema20_missing_reason,
+        entry_bid_price=entry_bid_price,
+        entry_spread_bps=entry_spread_bps,
         partial_t1_075r_t2_25r_state="pending",
         prior_staging_cycles=max(0, int(prior_staging_cycles)),
         current_return_pct=ZERO,
@@ -2685,6 +2807,15 @@ def advance_pbu_episode(
     t2_25r_price = episode.entry_price * (
         Decimal("1") - episode.risk_fraction * policy.partial_t1_075r_t2_25r_target_r
     )
+    trail_offset = Decimal("0.75") * episode.entry_price * episode.risk_fraction
+    trail_sim: Decimal | None = episode.partial_t1_075r_trail_simulated_r
+    trail_armed = episode.partial_t1_075r_trail_armed if trail_sim is not None else False
+    trail_best_low: Decimal | None = (
+        episode.partial_t1_075r_trail_best_low if trail_sim is not None else None
+    )
+    trail_stop_px: Decimal | None = (
+        episode.partial_t1_075r_trail_stop_price if trail_sim is not None else None
+    )
     r25_sim: Decimal | None = episode.partial_t1_075r_t2_25r_be_simulated_r
     r25_armed = episode.partial_t1_075r_t2_25r_armed if r25_sim is not None else False
     r25_state: str | None = (
@@ -2795,6 +2926,23 @@ def advance_pbu_episode(
                     partial_t1_075r_be_simulated_r = _blended_partial_075_r(episode.target_price)
 
         bar_ts = bar.closed_at.astimezone(UTC)
+        # Strictly causal 33% T1 (0.75R) partial + next-bar 0.75R trail -> 2.0R shadow challenger.
+        if trail_sim is None and episode.entry_price > ZERO and episode.risk_fraction > ZERO:
+            trail_armed, trail_best_low, trail_stop_px, trail_sim = _step_partial_075r_trail_bar(
+                bar=bar,
+                armed=trail_armed,
+                best_low=trail_best_low,
+                trail_stop_px=trail_stop_px,
+                entry=episode.entry_price,
+                stop_price=episode.stop_price,
+                be_stop_px=be_stop_px,
+                t1_075_price=t1_075_price,
+                target_price=episode.target_price,
+                trail_offset=trail_offset,
+                risk_fraction=episode.risk_fraction,
+                friction_fraction=policy.friction_fraction,
+                blended_partial_075_r=_blended_partial_075_r,
+            )
         # Strictly causal 33% T1 (0.75R) partial + BE -> 2.5R paired challenger (independent path).
         if r25_sim is None and episode.entry_price > ZERO and episode.risk_fraction > ZERO:
             r25_armed, r25_sim, r25_state, r25_resolved_at = _step_partial_075r_25r_bar(
@@ -2868,6 +3016,10 @@ def advance_pbu_episode(
                     if partial_t1_075r_be_simulated_r is not None
                     else res_r
                 ),
+                partial_t1_075r_trail_armed=trail_armed,
+                partial_t1_075r_trail_best_low=trail_best_low,
+                partial_t1_075r_trail_stop_price=trail_stop_px,
+                partial_t1_075r_trail_simulated_r=trail_sim if trail_sim is not None else res_r,
                 partial_t1_075r_t2_25r_armed=r25_armed,
                 partial_t1_075r_t2_25r_be_simulated_r=r25_sim if r25_sim is not None else res_r,
                 partial_t1_075r_t2_25r_state=(
@@ -2914,6 +3066,18 @@ def advance_pbu_episode(
                 partial_t1_075r_be_simulated_r=(
                     partial_t1_075r_be_simulated_r
                     if partial_t1_075r_be_simulated_r is not None
+                    else _blended_partial_075_r(episode.target_price)
+                ),
+                partial_t1_075r_trail_armed=trail_armed or True,
+                partial_t1_075r_trail_best_low=(
+                    min(trail_best_low, episode.target_price)
+                    if trail_best_low is not None
+                    else episode.target_price
+                ),
+                partial_t1_075r_trail_stop_price=trail_stop_px,
+                partial_t1_075r_trail_simulated_r=(
+                    trail_sim
+                    if trail_sim is not None
                     else _blended_partial_075_r(episode.target_price)
                 ),
                 # Independent 2.5R runner path: never settle prematurely at 2.0R; remain "pending"
@@ -2984,6 +3148,10 @@ def advance_pbu_episode(
                 and latest_price >= be_stop_px
             ):
                 partial_t1_075r_be_simulated_r = _blended_partial_075_r(be_stop_px)
+            if trail_sim is None and trail_armed:
+                active_trail_stop = trail_stop_px if trail_stop_px is not None else be_stop_px
+                if latest_price >= active_trail_stop:
+                    trail_sim = _blended_partial_075_r(active_trail_stop)
             if r25_sim is None and r25_armed and latest_price >= be_stop_px:
                 r25_sim = _blended_partial_075_r(be_stop_px)
                 r25_state = "be_stop"
@@ -3022,6 +3190,10 @@ def advance_pbu_episode(
                         if partial_t1_075r_be_simulated_r is not None
                         else res_r
                     ),
+                    partial_t1_075r_trail_armed=trail_armed,
+                    partial_t1_075r_trail_best_low=trail_best_low,
+                    partial_t1_075r_trail_stop_price=trail_stop_px,
+                    partial_t1_075r_trail_simulated_r=trail_sim if trail_sim is not None else res_r,
                     partial_t1_075r_t2_25r_armed=r25_armed,
                     partial_t1_075r_t2_25r_be_simulated_r=r25_sim if r25_sim is not None else res_r,
                     partial_t1_075r_t2_25r_state=(
@@ -3045,6 +3217,15 @@ def advance_pbu_episode(
                 if partial_t1_075r_be_simulated_r is None:
                     partial_t1_075r_armed = True
                     partial_t1_075r_be_simulated_r = _blended_partial_075_r(latest_price)
+                if trail_sim is None:
+                    trail_armed = True
+                    trail_best_low = (
+                        min(trail_best_low, latest_price)
+                        if trail_best_low is not None
+                        else latest_price
+                    )
+                    trail_stop_px = min(be_stop_px, trail_best_low + trail_offset)
+                    trail_sim = _blended_partial_075_r(latest_price)
                 if r25_sim is None:
                     r25_armed = True
                     if latest_price <= t2_25r_price:
@@ -3075,6 +3256,10 @@ def advance_pbu_episode(
                     partial_t1_be_simulated_r=partial_t1_be_simulated_r,
                     partial_t1_075r_armed=partial_t1_075r_armed,
                     partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+                    partial_t1_075r_trail_armed=trail_armed,
+                    partial_t1_075r_trail_best_low=trail_best_low,
+                    partial_t1_075r_trail_stop_price=trail_stop_px,
+                    partial_t1_075r_trail_simulated_r=trail_sim,
                     partial_t1_075r_t2_25r_armed=r25_armed,
                     partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
                     partial_t1_075r_t2_25r_state=r25_state,
@@ -3136,6 +3321,10 @@ def advance_pbu_episode(
                 partial_t1_be_simulated_r=None,
                 partial_t1_075r_armed=partial_t1_075r_armed,
                 partial_t1_075r_be_simulated_r=None,
+                partial_t1_075r_trail_armed=trail_armed,
+                partial_t1_075r_trail_best_low=trail_best_low,
+                partial_t1_075r_trail_stop_price=trail_stop_px,
+                partial_t1_075r_trail_simulated_r=None,
                 partial_t1_075r_t2_25r_armed=r25_armed,
                 partial_t1_075r_t2_25r_be_simulated_r=None,
                 partial_t1_075r_t2_25r_state="incomplete",
@@ -3174,6 +3363,13 @@ def advance_pbu_episode(
                 partial_t1_075r_be_simulated_r = _blended_partial_075_r(rest_px)
             else:
                 partial_t1_075r_be_simulated_r = res_r
+        if trail_sim is None:
+            if trail_armed:
+                active_trail_stop = trail_stop_px if trail_stop_px is not None else be_stop_px
+                rest_px = active_trail_stop if exit_px >= active_trail_stop else exit_px
+                trail_sim = _blended_partial_075_r(rest_px)
+            else:
+                trail_sim = res_r
         if r25_sim is None:
             if r25_armed:
                 rest_px = be_stop_px if exit_px >= be_stop_px else exit_px
@@ -3206,6 +3402,10 @@ def advance_pbu_episode(
             partial_t1_be_simulated_r=partial_t1_be_simulated_r,
             partial_t1_075r_armed=partial_t1_075r_armed,
             partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+            partial_t1_075r_trail_armed=trail_armed,
+            partial_t1_075r_trail_best_low=trail_best_low,
+            partial_t1_075r_trail_stop_price=trail_stop_px,
+            partial_t1_075r_trail_simulated_r=trail_sim,
             partial_t1_075r_t2_25r_armed=r25_armed,
             partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
             partial_t1_075r_t2_25r_state=r25_state,
@@ -3229,12 +3429,66 @@ def advance_pbu_episode(
         partial_t1_be_simulated_r=partial_t1_be_simulated_r,
         partial_t1_075r_armed=partial_t1_075r_armed,
         partial_t1_075r_be_simulated_r=partial_t1_075r_be_simulated_r,
+        partial_t1_075r_trail_armed=trail_armed,
+        partial_t1_075r_trail_best_low=trail_best_low,
+        partial_t1_075r_trail_stop_price=trail_stop_px,
+        partial_t1_075r_trail_simulated_r=trail_sim,
         partial_t1_075r_t2_25r_armed=r25_armed,
         partial_t1_075r_t2_25r_be_simulated_r=r25_sim,
         partial_t1_075r_t2_25r_state=r25_state,
         partial_t1_075r_t2_25r_resolved_at=r25_resolved_at,
         evaluation_count=episode.evaluation_count + 1,
     )
+
+
+def _step_partial_075r_trail_bar(
+    *,
+    bar: Candle,
+    armed: bool,
+    best_low: Decimal | None,
+    trail_stop_px: Decimal | None,
+    entry: Decimal,
+    stop_price: Decimal,
+    be_stop_px: Decimal,
+    t1_075_price: Decimal,
+    target_price: Decimal,
+    trail_offset: Decimal,
+    risk_fraction: Decimal,
+    friction_fraction: Decimal,
+    blended_partial_075_r: Callable[[Decimal], Decimal],
+) -> tuple[bool, Decimal | None, Decimal | None, Decimal | None]:
+    """Strictly causal single-bar step for 33% @ +0.75R + next-bar 0.75R trail -> 2.0R."""
+    if not armed:
+        if bar.high >= stop_price:
+            return (
+                False,
+                best_low,
+                trail_stop_px,
+                _realized_r(
+                    entry=entry,
+                    exit_price=stop_price,
+                    risk_fraction=risk_fraction,
+                    friction_fraction=friction_fraction,
+                ),
+            )
+        if bar.low <= target_price:
+            next_low = target_price
+            next_stop = min(be_stop_px, next_low + trail_offset)
+            return (True, next_low, next_stop, blended_partial_075_r(target_price))
+        if bar.low <= t1_075_price:
+            next_low = bar.low
+            next_stop = min(be_stop_px, next_low + trail_offset)
+            return (True, next_low, next_stop, None)
+        return (False, best_low, trail_stop_px, None)
+    active_stop = trail_stop_px if trail_stop_px is not None else be_stop_px
+    if bar.high >= active_stop:
+        return (True, best_low, active_stop, blended_partial_075_r(active_stop))
+    if bar.low <= target_price:
+        next_low = min(best_low, target_price) if best_low is not None else target_price
+        return (True, next_low, active_stop, blended_partial_075_r(target_price))
+    next_low = min(best_low, bar.low) if best_low is not None else bar.low
+    next_stop = min(be_stop_px, next_low + trail_offset)
+    return (True, next_low, next_stop, None)
 
 
 def _step_partial_075r_25r_bar(
@@ -3711,6 +3965,7 @@ def _summarize_paired_exits(measured: Sequence[PbuWatchEpisode]) -> dict[str, An
         and e.partial_t1_be_simulated_r is not None
         and e.partial_t1_075r_be_simulated_r is not None
     ]
+    paired_trail = [e for e in paired if e.partial_t1_075r_trail_simulated_r is not None]
     return {
         "paired_measured_count": len(paired),
         "episode_ids": [e.episode_id for e in paired],
@@ -3718,6 +3973,18 @@ def _summarize_paired_exits(measured: Sequence[PbuWatchEpisode]) -> dict[str, An
         "be_075r": _summarize_r_overlay(paired, "be_simulated_r"),
         "partial50_t1_be": _summarize_r_overlay(paired, "partial_t1_be_simulated_r"),
         "partial33_t1_075r_be": _summarize_r_overlay(paired, "partial_t1_075r_be_simulated_r"),
+        "partial33_t1_075r_trail_paired": {
+            "spec": PBU_PARTIAL_075R_TRAIL_SPEC,
+            "paired_measured_count": len(paired_trail),
+            "episode_ids": [e.episode_id for e in paired_trail],
+            "baseline": _summarize_r_overlay(paired_trail, "realized_r"),
+            "partial33_t1_075r_be": _summarize_r_overlay(
+                paired_trail, "partial_t1_075r_be_simulated_r"
+            ),
+            "partial33_t1_075r_trail": _summarize_r_overlay(
+                paired_trail, "partial_t1_075r_trail_simulated_r"
+            ),
+        },
     }
 
 
@@ -3767,6 +4034,9 @@ def _summarize_subset(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any]:
         "be_075r": _summarize_r_overlay(measured, "be_simulated_r"),
         "partial50_t1_be": _summarize_r_overlay(measured, "partial_t1_be_simulated_r"),
         "partial33_t1_075r_be": _summarize_r_overlay(measured, "partial_t1_075r_be_simulated_r"),
+        "partial33_t1_075r_trail": _summarize_r_overlay(
+            measured, "partial_t1_075r_trail_simulated_r"
+        ),
         "partial33_t1_075r_be_t2_25r": {
             **_summarize_r_overlay(
                 [e for e in resolved if has_complete_pbu_25r_outcome(e)],
@@ -3833,6 +4103,91 @@ def summarize_pbu_episodes(episodes: Sequence[PbuWatchEpisode]) -> dict[str, Any
                 e
                 for e in episodes
                 if is_pbu_unified_blowoff(e) and e.below_closed_4h_ema50 is False
+            ]
+        ),
+        "unified_blowoff_btc_below_1h_ema20": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e) and e.btc_below_1h_ema20 is True
+            ]
+        ),
+        "unified_blowoff_btc_at_or_above_1h_ema20": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e) and e.btc_below_1h_ema20 is False
+            ]
+        ),
+        "unified_blowoff_staged_le_2": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e) and e.prior_staging_cycles <= 2
+            ]
+        ),
+        "unified_blowoff_staged_ge_3": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e) and e.prior_staging_cycles >= 3
+            ]
+        ),
+        "unified_blowoff_pk98_ge_090": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and has_verified_pbu_peak_98h_freshness(e.peak_vs_98h_high_ratio) is True
+            ]
+        ),
+        "unified_blowoff_pk98_lt_090": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and has_verified_pbu_peak_98h_freshness(e.peak_vs_98h_high_ratio) is False
+            ]
+        ),
+        "unified_blowoff_net_pump_ge_15": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and has_verified_pbu_net_pump(e.net_pump_vs_72h_open_pct) is True
+            ]
+        ),
+        "unified_blowoff_funding_le_0": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and e.enrollment_derivatives is not None
+                and e.enrollment_derivatives.funding_rate is not None
+                and e.enrollment_derivatives.funding_rate.is_finite()
+                and e.enrollment_derivatives.funding_rate <= ZERO
+            ]
+        ),
+        "unified_blowoff_funding_lt_neg_5bps": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and e.enrollment_derivatives is not None
+                and e.enrollment_derivatives.funding_rate is not None
+                and e.enrollment_derivatives.funding_rate.is_finite()
+                and e.enrollment_derivatives.funding_rate < Decimal("-0.0005")
+            ]
+        ),
+        "unified_blowoff_seller_taker_1h": _summarize_subset(
+            [
+                e
+                for e in episodes
+                if is_pbu_unified_blowoff(e)
+                and e.enrollment_derivatives is not None
+                and e.enrollment_derivatives.taker_buy_sell_ratio_1h is not None
+                and e.enrollment_derivatives.taker_buy_sell_ratio_1h.is_finite()
+                and e.enrollment_derivatives.taker_buy_sell_ratio_1h < Decimal("1.0")
             ]
         ),
         "score_ge_75_raw": _summarize_subset(

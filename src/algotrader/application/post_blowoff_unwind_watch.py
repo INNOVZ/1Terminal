@@ -29,6 +29,7 @@ from algotrader.domain.pbu_rebound import capture_rebound_evidence
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.post_blowoff_unwind_watch import (
     PBU_BREADTH_CHALLENGER_CAPS_PCT,
+    PBU_BTC_1H_EMA20_FORMULA_SPEC,
     PBU_CLOSED_4H_EMA50_FORMULA_SPEC,
     PBU_EMA20_DIST_CAP_SHADOW_PCT,
     PBU_EMA20_DIST_FORMULA_SPEC,
@@ -45,6 +46,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     build_pbu_episode_checklist,
     build_pbu_stage_checklist,
     compute_market_breadth_24h_pct,
+    compute_pbu_btc_closed_1h_ema20_state,
     compute_pbu_closed_4h_ema50_state,
     create_pbu_episode,
     evaluate_pbu_candidate,
@@ -462,6 +464,9 @@ class PostBlowoffUnwindWatchService:
                 )
                 if recency_ok and contiguous_6h:
                     btc_ret_6h_pct = (last7[-1].close / last7[0].close - 1) * 100
+        btc_ema20_1h, btc_below_1h_ema20, btc_1h_ema20_missing_reason = (
+            compute_pbu_btc_closed_1h_ema20_state(btc_raw or (), now=now)
+        )
 
         updated_episodes: list[PbuWatchEpisode] = []
         active_after: list[PbuWatchEpisode] = []
@@ -581,6 +586,9 @@ class PostBlowoffUnwindWatchService:
         enrollment_4h_ema50_below = 0
         enrollment_4h_ema50_above_or_eq = 0
         enrollment_4h_ema50_missing = 0
+        enrolled_btc_below_1h_ema20 = 0
+        enrolled_btc_at_or_above_1h_ema20 = 0
+        enrolled_btc_1h_ema20_missing = 0
 
         # 2. Evaluate Stage-0 selected symbols across the Watchlist -> Confirmed Short funnel.
         cooldown_reset_new_peak_symbols: list[str] = []
@@ -758,6 +766,10 @@ class PostBlowoffUnwindWatchService:
                 policy=self.policy,
                 prior_staging_cycles=prior_cycles,
                 evidence_observed_at=evidence_observed_at,
+                entry_quote=quotes_by_symbol.get(sym),
+                btc_ema20_1h=btc_ema20_1h,
+                btc_below_1h_ema20=btc_below_1h_ema20,
+                btc_1h_ema20_missing_reason=btc_1h_ema20_missing_reason,
             )
             if rebound_capture:
                 new_ep = replace(
@@ -817,6 +829,12 @@ class PostBlowoffUnwindWatchService:
                 ema20_dist_le_6_this_cycle += 1
             elif ema20_cap_pass is False:
                 ema20_dist_gt_6_this_cycle += 1
+            if new_ep.btc_below_1h_ema20 is True:
+                enrolled_btc_below_1h_ema20 += 1
+            elif new_ep.btc_below_1h_ema20 is False:
+                enrolled_btc_at_or_above_1h_ema20 += 1
+            else:
+                enrolled_btc_1h_ema20_missing += 1
             b50 = passes_pbu_breadth_cap(
                 new_ep.enrollment_market_breadth_24h_pct, max_pct=Decimal("50.0")
             )
@@ -998,6 +1016,16 @@ class PostBlowoffUnwindWatchService:
                 "below_4h_ema50_this_cycle": enrollment_4h_ema50_below,
                 "above_or_eq_4h_ema50_this_cycle": enrollment_4h_ema50_above_or_eq,
                 "missing_this_cycle": enrollment_4h_ema50_missing,
+            },
+            "btc_1h_ema20_challenger": {
+                "formula_spec": PBU_BTC_1H_EMA20_FORMULA_SPEC,
+                "shadow_only": True,
+                "btc_ema20_1h": float(btc_ema20_1h) if btc_ema20_1h is not None else None,
+                "btc_below_1h_ema20": btc_below_1h_ema20,
+                "missing_reason": btc_1h_ema20_missing_reason,
+                "enrolled_below_this_cycle": enrolled_btc_below_1h_ema20,
+                "enrolled_at_or_above_this_cycle": enrolled_btc_at_or_above_1h_ema20,
+                "enrolled_missing_this_cycle": enrolled_btc_1h_ema20_missing,
             },
             "pending_25r_runners_checked": pending_25r_checked,
             "pending_25r_runners_completed": pending_25r_completed,
