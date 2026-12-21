@@ -22,8 +22,10 @@ from algotrader.application.auto_watchlist_service import AutoWatchlistService
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import (
     AutoWatchStatus,
+    RadarPresence,
     build_auto_watch_episode,
     classify_radar_eviction,
+    compute_performance_summary,
     evaluate_auto_watch_episode,
     grade_invalidation_followthrough,
 )
@@ -792,3 +794,451 @@ def test_followthrough_defers_when_episode_changes_before_commit(
     [updated] = service.list_episodes(now=at)
     assert updated.invalidation_category == "missing_evidence"
     assert updated.invalidation_followthrough is None
+
+
+def _make_candle_1m(
+    opened_at: datetime,
+    *,
+    o: str = "100",
+    h: str = "101",
+    low: str = "99",
+    c: str = "100",
+    closed: bool = True,
+) -> Candle:
+    return Candle(
+        opened_at=opened_at,
+        closed_at=opened_at + timedelta(minutes=1),
+        open=Decimal(o),
+        high=Decimal(h),
+        low=Decimal(low),
+        close=Decimal(c),
+        volume=Decimal("100"),
+        closed=closed,
+    )
+
+
+def test_mid_hour_publication_certifies_barriers_via_1m_subhour_and_1h_fallback() -> None:
+    pub_at = T0 + timedelta(minutes=1, seconds=58)
+    cand = _sample_candidate(
+        symbol="HYPEUSDT",
+        published_at=pub_at,
+        signal_price="100",
+        entry="98",
+        trigger="104",
+        stop="92",
+        t1="112",
+    )
+    ep = build_auto_watch_episode(cand, published_at=pub_at)
+    assert ep is not None
+
+    # 1. Spanning 1H bar clean (touched neither stop nor T1), next 1H bar hits T1 -> certified via 1H fallback.
+    span_clean = _make_candle(T0, o="100", h="103", low="98.5", c="102")
+    next_hit = _make_candle(T0 + timedelta(hours=1), o="102", h="113", low="101", c="112.5")
+    res_fallback = evaluate_auto_watch_episode(
+        ep,
+        candles=[span_clean, next_hit],
+        live_price=None,
+        now=T0 + timedelta(hours=2, minutes=1),
+    )
+    assert res_fallback.status is AutoWatchStatus.TARGET_REACHED
+    assert res_fallback.measurement_status == "measured"
+    assert res_fallback.barrier_order_certified is True
+    assert res_fallback.coverage_gaps == 0
+
+    # 2. Spanning 1H bar touched T1 without 1m subhour candles -> stays uncertified_gap (fail-closed).
+    span_ambiguous = _make_candle(T0, o="100", h="114", low="99", c="112")
+    res_uncert = evaluate_auto_watch_episode(
+        ep,
+        candles=[span_ambiguous, next_hit],
+        live_price=None,
+        now=T0 + timedelta(hours=2, minutes=1),
+    )
+    assert res_uncert.status is AutoWatchStatus.TARGET_REACHED
+    assert res_uncert.measurement_status == "uncertified_gap"
+    assert res_uncert.barrier_order_certified is False
+    assert res_uncert.coverage_gaps >= 1
+
+    # 3. Contiguous 1m subhour candles certify an intra-hour T1 hit at T0+35m -> resolved_at == T0+36m.
+    sub_1m_clean: list[Candle] = []
+    for m in range(1, 60):
+        hi = "113" if m == 35 else "102"
+        cl = "112.5" if m == 35 else "100.5"
+        sub_1m_clean.append(_make_candle_1m(T0 + timedelta(minutes=m), o="100", h=hi, low="99", c=cl))
+    res_1m = evaluate_auto_watch_episode(
+        ep,
+        candles=[span_ambiguous],
+        live_price=None,
+        subhour_candles=sub_1m_clean,
+        now=T0 + timedelta(hours=1, minutes=5),
+    )
+    assert res_1m.status is AutoWatchStatus.TARGET_REACHED
+    assert res_1m.measurement_status == "measured"
+    assert res_1m.barrier_order_certified is True
+    assert res_1m.coverage_gaps == 0
+    assert res_1m.resolved_at == T0 + timedelta(minutes=36)
+
+    # 4. Spanning minute (T0+1m, contains pub_at=T0+1m58s) touching T1 fails closed as uncertified_gap.
+    sub_1m_span_hit = [
+        _make_candle_1m(T0 + timedelta(minutes=1), o="100", h="113", low="99", c="112"),
+        *[_make_candle_1m(T0 + timedelta(minutes=m), o="100", h="101", low="99", c="100") for m in range(2, 60)],
+    ]
+    res_span_fail = evaluate_auto_watch_episode(
+        ep,
+        candles=[span_ambiguous, next_hit],
+        live_price=None,
+        subhour_candles=sub_1m_span_hit,
+        now=T0 + timedelta(hours=2, minutes=1),
+    )
+    assert res_span_fail.status is AutoWatchStatus.TARGET_REACHED
+    assert res_span_fail.measurement_status == "uncertified_gap"
+    assert res_span_fail.barrier_order_certified is False
+
+
+def test_max_retention_age_exceeded_resolves_as_measured_time_exit_not_hard_invalidation(
+    tmp_path: Path,
+) -> None:
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    short_cand = _sample_candidate(
+        symbol="SFPUSDT",
+        direction="short",
+        setup_label="FAILED_BREAKOUT_SHORT",
+        published_at=T0,
+        signal_price="0.1648",
+        entry="0.1660",
+        trigger="0.1620",
+        stop="0.1720",
+        t1="0.1520",
+    )
+    service.sync_from_scan(published_opportunities=[short_cand], radar_events=[], now=T0)
+
+    evict_at = T0 + timedelta(hours=24)
+    evict_event = {
+        "symbol": "SFPUSDT",
+        "state": "EXPIRED",
+        "retained": False,
+        "reason": "max_retention_age_exceeded",
+        "at": evict_at.isoformat(),
+        "observed_price_at": (evict_at - timedelta(seconds=2)).isoformat(),
+        "observed_price": "0.1580",
+        "candidate": {
+            **short_cand,
+            "current_price": "0.1580",
+            "checklist": _five_gate_checklist(),
+        },
+    }
+    service.sync_from_scan(published_opportunities=[], radar_events=[evict_event], now=evict_at)
+
+    [resolved] = service.list_episodes(now=evict_at)
+    assert resolved.status is AutoWatchStatus.EXPIRED_48H
+    assert resolved.resolution_reason == "max_retention_age_exceeded"
+    assert resolved.measurement_status == "retention_exit_measured"
+    assert resolved.endpoint_observed_at == evict_at - timedelta(seconds=2)
+    assert resolved.is_measured_outcome is True
+    assert resolved.resolved_return_pct == Decimal("4.13")
+
+    summary = compute_performance_summary([resolved])["overall"]
+    assert summary["hard_invalidated"] == 0
+    assert summary["expired_48h"] == 1
+    assert summary["measured_resolved"] == 1
+    assert summary["measured_positive"] == 1
+
+    # 48h short cooldown remains enforced after a 24h retention-cap exit.
+    blocked = service.blocked_from_radar_symbols(now=evict_at + timedelta(hours=12))
+    assert ("SFPUSDT", "short") in blocked
+
+
+def test_untriggered_watchlist_cancellations_excluded_from_trade_denominators_and_g2_lineage_preserved(
+    tmp_path: Path,
+) -> None:
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+
+    # 1. OGUSDT staged pre-ignition coil that bleeds out structurally without ever triggering breakout.
+    og_cand = _sample_candidate(
+        symbol="OGUSDT",
+        execution_mode="BREAKOUT_TRIGGER",
+        setup_label="VCP_COMPRESSION_LONG",
+        published_at=T0,
+        signal_price="1.593",
+        entry="1.580",
+        trigger="1.650",
+        stop="1.500",
+        t1="1.800",
+    )
+    og_ep = service.enroll_pre_ignition_coil(og_cand, published_at=T0)
+    assert og_ep is not None
+    og_cancelled = replace(
+        og_ep,
+        status=AutoWatchStatus.HARD_INVALIDATED,
+        resolution_reason="watchlist_structural_break",
+        resolved_at=T0 + timedelta(hours=6),
+        resolved_price=Decimal("1.528"),
+        resolved_return_pct=Decimal("-4.08"),
+        measurement_status="invalidation_mark",
+        breakout_touched=False,
+        retest_touched=False,
+    )
+    assert og_cancelled.is_untriggered_watchlist_cancellation is True
+    assert og_cancelled.radar_lineage == "WATCHLIST_STAGED"
+    og_dict = og_cancelled.as_dict(now=T0 + timedelta(hours=6))
+    assert og_dict["is_untriggered_watchlist_cancellation"] is True
+    assert og_dict["radar_lineage"] == "WATCHLIST_STAGED"
+
+    # 2. HYPEUSDT staged pre-ignition coil -> graduates via G2 -> soft demotes -> hits T1 cleanly.
+    hype_cand = _sample_candidate(
+        symbol="HYPEUSDT",
+        execution_mode="BREAKOUT_TRIGGER",
+        setup_label="VCP_COMPRESSION_LONG",
+        published_at=T0,
+        signal_price="66.429",
+        entry="66.000",
+        trigger="67.000",
+        stop="64.000",
+        t1="68.134",
+    )
+    hype_staged = service.enroll_pre_ignition_coil(hype_cand, published_at=T0)
+    assert hype_staged is not None
+    grad_cand = {
+        **hype_cand,
+        "current_price": "67.200",
+        "radar_status_label": "KINETIC BREAKOUT",
+        "radar_signal": {
+            "version": 1,
+            "episode_id": "ep-HYPEUSDT-graduated",
+            "published_at": (T0 + timedelta(hours=2)).isoformat(),
+            "price": "67.200",
+            "quote_observed_at": (T0 + timedelta(hours=2)).isoformat(),
+        },
+    }
+    hype_grad = service.enroll_candidate(grad_cand, published_at=T0 + timedelta(hours=2))
+    assert hype_grad is not None
+    assert hype_grad.graduation_count == 1
+    assert hype_grad.radar_activation is not None
+
+    # Soft demotion from Radar followed by certified T1 reach preserves GRADUATED_G2 lineage.
+    hype_demoted = replace(
+        hype_grad,
+        status=AutoWatchStatus.WATCHLIST,
+        radar_presence=RadarPresence.EVICTED_FROM_RADAR,
+        was_promoted_to_watchlist=True,
+    )
+    hype_t1 = replace(
+        hype_demoted,
+        status=AutoWatchStatus.TARGET_REACHED,
+        breakout_touched=True,
+        has_observations=True,
+        coverage_complete=True,
+        coverage_gaps=0,
+        barrier_order_certified=True,
+        measurement_status="measured",
+        resolved_at=T0 + timedelta(hours=10),
+        resolved_price=Decimal("68.134"),
+        resolved_return_pct=Decimal("2.57"),
+        resolution_reason="target_1_reached",
+    )
+    assert hype_t1.is_untriggered_watchlist_cancellation is False
+    assert hype_t1.radar_lineage == "GRADUATED_G2"
+    assert hype_t1.as_dict(now=T0 + timedelta(hours=10))["radar_lineage"] == "GRADUATED_G2"
+
+    summary = compute_performance_summary([og_cancelled, hype_t1])["overall"]
+    assert summary["staging_cancelled_untriggered"] == 1
+    assert summary["hard_invalidated"] == 0
+    assert summary["measured_resolved"] == 1
+    assert summary["target_reached"] == 1
+    assert summary["target_hit_rate_pct"] == 100.0
+    assert summary["avg_return_pct"] == 2.57
+    assert summary["avg_resolved_return_pct"] == 2.57
+
+
+def test_certificate_excludes_future_and_spanning_ranges() -> None:
+    publication = T0 + timedelta(minutes=1, seconds=58)
+    episode = build_auto_watch_episode(_sample_candidate(published_at=publication), published_at=publication)
+    assert episode is not None
+    leading = _make_candle_1m(T0 + timedelta(minutes=1), o="100", h="101", low="99", c="100")
+    hit = _make_candle_1m(T0 + timedelta(minutes=2), o="100", h="113", low="99", c="112")
+    future = evaluate_auto_watch_episode(
+        episode, candles=[], live_price=None, now=T0 + timedelta(minutes=2, seconds=15),
+        subhour_candles=[leading, hit],
+    )
+    assert not future.is_resolved
+    deadline = T0 + timedelta(minutes=2, seconds=30)
+    expiry = evaluate_auto_watch_episode(
+        replace(episode, expires_at=deadline), candles=[], live_price=None,
+        now=T0 + timedelta(minutes=3), subhour_candles=[leading, hit],
+    )
+    assert expiry.status is AutoWatchStatus.EXPIRED_48H
+    assert not expiry.is_measured_outcome
+
+    first_minute = replace(episode, published_at=T0 + timedelta(seconds=45))
+    hourly_hit = _make_candle(T0, o="100", h="113", low="99", c="112")
+    unresolved = evaluate_auto_watch_episode(
+        first_minute, candles=[hourly_hit], live_price=None, now=T0 + timedelta(hours=1),
+    )
+    assert not unresolved.is_resolved
+
+
+@pytest.mark.asyncio
+async def test_delayed_evidence_corrects_terminal_barrier_and_persists_measurement(tmp_path: Path) -> None:
+    path = tmp_path / "watchlist.sqlite3"
+    service = AutoWatchlistService(path)
+    publication = T0 + timedelta(minutes=1, seconds=58)
+    candidate = _sample_candidate(published_at=publication)
+    instrument = make_instrument(symbol=candidate["symbol"], venue=Venue.BINANCE_USDM)
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=publication)
+    at = T0 + timedelta(hours=2)
+    # The hourly tapes show an ambiguous earlier hour and a later T1. A delayed
+    # minute response reveals that the stop actually preceded it.
+    hours = [
+        _make_candle(T0, o="100", h="103", low="91", c="102"),
+        _make_candle(T0 + timedelta(hours=1), o="102", h="113", low="101", c="112"),
+    ]
+    minutes = [
+        _make_candle_1m(T0 + timedelta(minutes=m), o="100", h="101", low="91" if m == 5 else "99", c="100")
+        for m in range(60)
+    ]
+    market = SimpleNamespace(
+        quotes=AsyncMock(return_value=[]), candles=AsyncMock(return_value=hours),
+        minute_candles_between=AsyncMock(side_effect=[[], minutes]),
+    )
+    [first] = await service.refresh_and_evaluate(market, [instrument], now=at)
+    assert first.status is AutoWatchStatus.TARGET_REACHED
+    assert not first.is_measured_outcome
+    [second] = await service.refresh_and_evaluate(market, [instrument], now=at + timedelta(minutes=15))
+    assert second.episode_id == first.episode_id
+    assert second.status is AutoWatchStatus.STOP_BREACHED
+    assert second.is_measured_outcome
+    assert second.resolved_at == T0 + timedelta(minutes=6)
+    assert market.minute_candles_between.await_count == 2
+    response = AutoWatchlistService(path).build_response(now=at + timedelta(minutes=15), live_radar_symbols=[])
+    assert response["summary"]["measured_resolved"] == 1
+    assert response["summary"]["stop_breached"] == 1
+    assert response["watchlist"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [None, -61, 1])
+async def test_retention_exit_ignores_missing_stale_or_future_quotes_and_accepts_delayed_close(
+    tmp_path: Path, offset: int | None,
+) -> None:
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    candidate = _sample_candidate()
+    instrument = make_instrument(symbol=candidate["symbol"], venue=Venue.BINANCE_USDM)
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=T0)
+    deadline = T0 + timedelta(hours=24)
+    event = {
+        "symbol": candidate["symbol"], "state": "EXPIRED", "retained": False,
+        "reason": "max_retention_age_exceeded", "candidate": {**candidate, "current_price": "110"},
+        "at": deadline.isoformat(), "observed_price": "110",
+    }
+    if offset is not None:
+        event["observed_price_at"] = (deadline + timedelta(seconds=offset)).isoformat()
+    service.sync_from_scan(published_opportunities=[], radar_events=[event], now=deadline)
+    [pending] = service.list_episodes(now=deadline)
+    assert pending.status is AutoWatchStatus.EXPIRED_48H
+    assert pending.measurement_status == "missing_endpoint"
+    assert pending.resolved_price is None
+    market = SimpleNamespace(candles=AsyncMock(return_value=[
+        _make_candle(T0 + timedelta(hours=i), o="100", h="104", low="99", c="103")
+        for i in range(24)
+    ]), quotes=AsyncMock(return_value=[]))
+    [measured] = await service.refresh_and_evaluate(market, [instrument], now=deadline + timedelta(minutes=15))
+    assert measured.is_measured_outcome
+    assert measured.resolved_at == deadline
+    assert measured.endpoint_observed_at == deadline
+    assert measured.resolved_price == Decimal("103")
+    market.quotes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_watchlist_scan_load_caps_and_rotates_minute_reads_and_reuses_cache(tmp_path: Path) -> None:
+    from algotrader.application.auto_watchlist_service import WATCHLIST_MINUTE_REQUEST_CAP
+
+    budget = WATCHLIST_MINUTE_REQUEST_CAP
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    publication = T0 + timedelta(minutes=1, seconds=58)
+    instruments = [
+        make_instrument(symbol=f"LOAD{i:03}USDT", venue=Venue.BINANCE_USDM)
+        for i in range(320)
+    ]
+    service.sync_from_scan(
+        published_opportunities=[_sample_candidate(symbol=i.id.symbol, published_at=publication) for i in instruments],
+        radar_events=[], now=publication,
+    )
+    at = T0 + timedelta(hours=1, minutes=5)
+    bars = [_make_candle(T0, o="100", h="113", low="99", c="100")]
+    bars += [_make_candle(T0 - timedelta(hours=i), o="100", h="101", low="99", c="100") for i in (1, 2, 3)]
+    minute_reads = AsyncMock(return_value=[
+        _make_candle_1m(T0 + timedelta(minutes=i), o="100", h="101", low="99", c="100") for i in range(60)
+    ])
+    market = SimpleNamespace(quotes=AsyncMock(return_value=[]), candles=AsyncMock(return_value=[]),
+                             minute_candles_between=minute_reads)
+    for cycle in range(2):
+        now = at + timedelta(minutes=15 * cycle)
+        episodes = await service.refresh_and_evaluate(
+            market, instruments, now=now, internal_scheduler=True,
+            preloaded_quotes={
+                inst.id.symbol: Quote(inst.id, Decimal("99"), Decimal("101"), Decimal("100"), Decimal("100000"), now)
+                for inst in instruments
+            },
+            preloaded_candles_1h={inst.id.symbol: bars for inst in instruments},
+        )
+        assert len(episodes) == 320
+        assert all(ep.status is AutoWatchStatus.ON_RADAR for ep in episodes)
+        assert minute_reads.await_count == budget * (cycle + 1)
+    calls = minute_reads.await_args_list
+    assert len({call.args[0].id.symbol for call in calls}) == 2 * budget
+    assert all(end - start == timedelta(hours=1) for _, start, end in (call.args for call in calls))
+    cached_instruments = [call.args[0] for call in calls[:budget]]
+    cached_at = at + timedelta(minutes=30)
+    await service.refresh_and_evaluate(
+        market, cached_instruments, now=cached_at, internal_scheduler=True,
+        preloaded_quotes={
+            inst.id.symbol: Quote(inst.id, Decimal("99"), Decimal("101"), Decimal("100"), Decimal("100000"), cached_at)
+            for inst in cached_instruments
+        },
+        preloaded_candles_1h={inst.id.symbol: bars for inst in cached_instruments},
+    )
+    assert minute_reads.await_count == 2 * budget
+    market.candles.assert_not_awaited()
+    market.quotes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_radar_retention_event_records_exchange_quote_in_watchlist_ledger(tmp_path: Path) -> None:
+    from algotrader.application.radar_service import reconcile_radar_cohort
+
+    candidate = _sample_candidate(
+        symbol="SFPUSDT", direction="short", execution_mode="BREAKDOWN_TRIGGER",
+        setup_label="VCP_DISTRIBUTION_SHORT", signal_price="100", entry="105",
+        trigger="90", stop="120", t1="80",
+    )
+    service = AutoWatchlistService(tmp_path / "watchlist.sqlite3")
+    service.sync_from_scan(published_opportunities=[candidate], radar_events=[], now=T0)
+    instrument = make_instrument(symbol="SFPUSDT", venue=Venue.BINANCE_USDM)
+    now = T0 + timedelta(hours=24, seconds=5)
+    traded_at = now - timedelta(seconds=3)
+    quote = Quote(
+        instrument.id, Decimal("99.9"), Decimal("100.1"), Decimal("99"), Decimal("1000000"),
+        observed_at=now, exchange_observed_at=now, ticker_observed_at=traded_at,
+    )
+
+    async def candles(_instrument, interval, _limit):
+        return [
+            _make_candle(T0 + timedelta(hours=i), o="100", h="102", low="98", c="100")
+            for i in range(24)
+        ] if interval == "1h" else []
+
+    market = SimpleNamespace(
+        instruments=AsyncMock(return_value=[instrument]), candles=candles,
+        quotes=AsyncMock(return_value=[quote]),
+    )
+    events: list[dict] = []
+    assert await reconcile_radar_cohort([candidate], set(), market, now, events) == []
+    [event] = events
+    assert event["reason"] == "max_retention_age_exceeded"
+    assert event["observed_price_at"] == traded_at.isoformat()
+    service.sync_from_scan(published_opportunities=[], radar_events=events, now=now + timedelta(seconds=1))
+    [closed] = service.list_episodes(now=now)
+    assert closed.is_measured_outcome
+    assert closed.resolved_price == Decimal("99")
+    assert closed.endpoint_observed_at == traded_at
+    assert closed.resolved_at == now

@@ -72,7 +72,6 @@ STRUCTURAL_GATE_TITLES = frozenset(
 HARD_TERMINATION_STATES = frozenset(
     {
         "COMPLETED_TARGET",
-        "EXPIRED",
         "SUPERSEDED",
         "POLICY_CHANGED",
     }
@@ -83,7 +82,6 @@ HARD_INVALIDATION_REASONS = frozenset(
         "short_stop_loss_breached",
         "long_value_area_breakdown",
         "short_reclaimed_above_value",
-        "max_retention_age_exceeded",
         "radar_data_unavailable",
         "invalid_discovery_timestamp",
         "missing_price_or_stop",
@@ -249,6 +247,37 @@ class AutoWatchEpisode:
         return not self.is_live_tracked
 
     @property
+    def plan_entry_triggered(self) -> bool:
+        """True when price actually reached the episode's breakout or retest entry trigger."""
+        return bool(
+            self.breakout_touched
+            or (self.execution_mode not in BREAKOUT_ONLY_MODES and self.retest_touched)
+        )
+
+    @property
+    def is_untriggered_watchlist_cancellation(self) -> bool:
+        """True when a staged Watchlist coil resolved before ever triggering or graduating."""
+        return bool(
+            self.is_resolved
+            and self.effective_origin_lane == "WATCHLIST_COIL"
+            and self.graduation_count == 0
+            and self.radar_activation is None
+            and not self.plan_entry_triggered
+            and self.status is not AutoWatchStatus.TARGET_REACHED
+        )
+
+    @property
+    def radar_lineage(self) -> str:
+        """Historical Radar provenance for UI & ledger attribution."""
+        if self.radar_presence is RadarPresence.ON_RADAR:
+            return "ON_RADAR"
+        if self.graduation_count >= 1 or self.radar_activation is not None:
+            return "GRADUATED_G2"
+        if self.effective_origin_lane == "WATCHLIST_COIL":
+            return "WATCHLIST_STAGED"
+        return "EVICTED_FROM_RADAR"
+
+    @property
     def effective_origin_lane(self) -> str:
         """Immutable admission origin lane (`ON_RADAR`, `WATCHLIST_COIL`, or `UNKNOWN`)."""
         if self.origin_lane in ("ON_RADAR", "WATCHLIST_COIL"):
@@ -409,6 +438,8 @@ class AutoWatchEpisode:
         if self.status in (AutoWatchStatus.TARGET_REACHED, AutoWatchStatus.STOP_BREACHED):
             return self.barrier_order_certified
         if self.status is AutoWatchStatus.EXPIRED_48H:
+            if self.resolution_reason == "max_retention_age_exceeded":
+                return self.measurement_status == "retention_exit_measured" and self.endpoint_observed_at is not None
             return self.endpoint_observed_at is not None
         return False
 
@@ -606,6 +637,8 @@ class AutoWatchEpisode:
             "policy_version": self.policy_version,
             "radar_episode_id": self.radar_episode_id,
             "origin_lane": self.effective_origin_lane,
+            "is_untriggered_watchlist_cancellation": self.is_untriggered_watchlist_cancellation,
+            "radar_lineage": self.radar_lineage,
             "watchlist_readiness": self.watchlist_readiness(
                 g2_supported_families=g2_supported_families,
                 now=ref_now,
@@ -853,6 +886,8 @@ def classify_radar_eviction(
         return AutoWatchStatus.TARGET_REACHED, reason, None, checklist
     if "stop_loss_breached" in reason or state == "STOP_HIT":
         return AutoWatchStatus.STOP_BREACHED, reason, None, checklist
+    if state == "EXPIRED" or reason == "max_retention_age_exceeded":
+        return AutoWatchStatus.EXPIRED_48H, "max_retention_age_exceeded", None, checklist
 
     is_transient_unavailable = reason == "radar_data_unavailable" and grace_limit > 0
     if state in HARD_TERMINATION_STATES or (
@@ -986,12 +1021,12 @@ def _is_valid_live_quote(
     if live_observed_at is None or live_observed_at.tzinfo is None:
         return False
     obs = live_observed_at.astimezone(UTC)
-    if obs < episode.published_at - timedelta(seconds=5):
+    if obs < episode.published_at:
         return False
-    if obs > episode.expires_at + timedelta(seconds=5):
+    if obs > episode.expires_at:
         return False
     age = (ref_now - obs).total_seconds()
-    return -5.0 <= age <= 300.0
+    return 0.0 <= age <= 300.0
 
 
 def _resample_1h_to_4h_closes(closed_1h: Sequence[Candle]) -> list[Decimal]:
@@ -1162,6 +1197,69 @@ def _check_watchlist_structural_invalidation(
     return None, monitoring_checklist
 
 
+def closed_watchlist_candle_grid(
+    candles: Sequence[Candle], step: timedelta, cutoff: datetime,
+) -> dict[datetime, Candle]:
+    """Use timestamped closed candles with Binance's inclusive or exact close convention."""
+    grid: dict[datetime, Candle] = {}
+    conflicts: set[datetime] = set()
+    for bar in candles:
+        if bar.opened_at.utcoffset() is None or bar.closed_at.utcoffset() is None:
+            continue
+        opened = bar.opened_at.astimezone(UTC)
+        end = opened + step
+        if (
+            not bar.closed
+            or opened.timestamp() % step.total_seconds()
+            or end > cutoff
+            or bar.closed_at not in (end, end - timedelta(milliseconds=1))
+            or not all(p.is_finite() and p > 0 for p in (bar.open, bar.high, bar.low, bar.close))
+            or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+        ):
+            continue
+        if opened in grid and grid[opened] != bar:
+            conflicts.add(opened)
+        grid[opened] = bar
+    return {opened: bar for opened, bar in grid.items() if opened not in conflicts}
+
+
+def _barrier_free(bar: Candle, episode: AutoWatchEpisode) -> bool:
+    low, high = sorted((episode.stop_price, episode.target_1))
+    return low < bar.low <= bar.high < high
+
+
+def _episode_candle_evidence(
+    episode: AutoWatchEpisode,
+    hourly: Mapping[datetime, Candle],
+    minutes: Mapping[datetime, Candle],
+    cutoff: datetime,
+) -> list[tuple[datetime, datetime, Candle | None]]:
+    """Build non-overlapping evidence. A spanning candle can prove absence only."""
+    minute = timedelta(minutes=1)
+    hour = timedelta(hours=1)
+    published = episode.published_at.astimezone(UTC)
+    start = published.replace(minute=0, second=0, microsecond=0)
+    evidence: list[tuple[datetime, datetime, Candle | None]] = []
+    while start < cutoff:
+        end = start + hour
+        bar = hourly.get(start)
+        if bar is not None and start >= published and end <= cutoff:
+            evidence.append((start, end, bar))
+        else:
+            fallback = bar is not None and _barrier_free(bar, episode)
+            opened = max(start, published.replace(second=0, microsecond=0))
+            while opened + minute <= min(end, cutoff):
+                closed = opened + minute
+                small = minutes.get(opened)
+                if small is not None and opened >= published:
+                    evidence.append((opened, closed, small))
+                elif _barrier_free(small, episode) if small is not None else fallback:
+                    evidence.append((max(opened, published), closed, None))
+                opened = closed
+        start = end
+    return evidence
+
+
 def evaluate_auto_watch_episode(
     episode: AutoWatchEpisode,
     *,
@@ -1171,6 +1269,7 @@ def evaluate_auto_watch_episode(
     live_observed_at: datetime | None = None,
     candles_4h: Sequence[Candle] = (),
     emerging_monitoring: bool = False,
+    subhour_candles: Sequence[Candle] = (),
 ) -> AutoWatchEpisode:
     """Advance an ON_RADAR or WATCHLIST episode against post-publication candles and live price."""
     if episode.is_resolved:
@@ -1189,54 +1288,35 @@ def evaluate_auto_watch_episode(
     breakout_touched = episode.breakout_touched
     last_obs_price = episode.last_observed_price
 
-    # Expected first 1h bar open covering publication
-    all_closed_1h = sorted(
-        (c for c in candles if c.closed and c.high > 0 and c.low > 0 and c.close > 0),
-        key=lambda c: c.opened_at,
+    cutoff = min(ref_now, episode.expires_at)
+    hour = timedelta(hours=1)
+    hourly_grid = closed_watchlist_candle_grid(candles, hour, cutoff)
+    evidence = _episode_candle_evidence(
+        episode, hourly_grid, closed_watchlist_candle_grid(subhour_candles, timedelta(minutes=1), cutoff), cutoff,
     )
-    all_closed_4h = sorted(
-        (c for c in candles_4h if c.closed and c.high > 0 and c.low > 0 and c.close > 0),
-        key=lambda c: c.opened_at,
-    )
-    pub_hour_floor = episode.published_at.replace(minute=0, second=0, microsecond=0)
-    pub_floor = episode.published_at - timedelta(seconds=59)
-    post_bars = sorted(
-        (
-            c
-            for c in candles
-            if c.opened_at.astimezone(UTC) >= pub_floor
-            and c.opened_at.astimezone(UTC) < episode.expires_at
-            and c.closed
-            and c.high > 0
-            and c.low > 0
-            and c.close > 0
-        ),
-        key=lambda c: c.opened_at,
-    )
+    post_bars = [
+        bar for opened, bar in sorted(hourly_grid.items()) if opened >= episode.published_at
+    ]
 
+    def structural_history(bars: Sequence[Candle]) -> list[Candle]:
+        return sorted(
+            (c for c in bars if c.closed and c.closed_at <= cutoff and c.high > 0 and c.low > 0 and c.close > 0),
+            key=lambda c: c.opened_at,
+        )
+
+    all_closed_1h = structural_history(candles)
+    all_closed_4h = structural_history(candles_4h)
     gaps = 0
-    expected_next_open = pub_hour_floor
-    if post_bars:
-        first_open = post_bars[0].opened_at.astimezone(UTC)
-        if first_open > episode.published_at + timedelta(minutes=60):
-            # Missing leading hour(s) between publication and first observed bar
-            missing_hours = int((first_open - pub_hour_floor).total_seconds() // 3600)
-            gaps += max(1, missing_hours)
-        elif first_open > pub_hour_floor and (first_open - episode.published_at).total_seconds() > 60:
-            # Published at e.g. 08:00:00, first bar starts at 09:00:00 -> 08:00 bar is missing!
-            gaps += max(1, int((first_open - pub_hour_floor).total_seconds() // 3600))
-        expected_next_open = first_open
-
+    expected_open = episode.published_at
     last_bar_close: Decimal | None = None
     last_bar_closed_at: datetime | None = None
-
-    for bar in post_bars:
-        bar_open = bar.opened_at.astimezone(UTC)
-        bar_close_at = min(bar.closed_at.astimezone(UTC), episode.expires_at)
-        if bar_open > expected_next_open + timedelta(seconds=120):
-            missing = max(1, int((bar_open - expected_next_open).total_seconds() // 3600))
-            gaps += missing
-        expected_next_open = bar_open + timedelta(hours=1)
+    for bar_open, covered_until, bar in evidence:
+        if bar_open > expected_open:
+            gaps += 1
+        expected_open = covered_until
+        if bar is None:
+            continue
+        bar_close_at = bar.closed_at.astimezone(UTC)
 
         has_obs = True
         last_bar_close = bar.close
@@ -1355,10 +1435,10 @@ def evaluate_auto_watch_episode(
         if (
             last_bar_close is not None
             and last_bar_closed_at is not None
-            and abs((episode.expires_at - last_bar_closed_at).total_seconds()) <= 120
+            and timedelta(0) <= episode.expires_at - last_bar_closed_at <= timedelta(seconds=120)
         ):
             endpoint_px = last_bar_close
-            endpoint_at = episode.expires_at
+            endpoint_at = last_bar_closed_at
         elif _is_valid_live_quote(
             live_price=live_price,
             live_observed_at=live_observed_at,
@@ -1370,13 +1450,9 @@ def evaluate_auto_watch_episode(
             endpoint_px = live_price
             endpoint_at = live_observed_at.astimezone(UTC)
 
-        # Count trailing missing bars up to expires_at
-        if not post_bars:
-            gaps = max(gaps, int((episode.expires_at - pub_hour_floor).total_seconds() // 3600))
-        elif last_bar_closed_at is not None and last_bar_closed_at < episode.expires_at - timedelta(seconds=120):
-            gaps += max(1, int((episode.expires_at - last_bar_closed_at).total_seconds() // 3600))
-
-        full_coverage = bool(post_bars) and gaps == 0 and endpoint_px is not None
+        if expected_open < episode.expires_at:
+            gaps += 1
+        full_coverage = bool(evidence) and gaps == 0 and endpoint_px is not None
         if endpoint_px is not None:
             ret = directional_return_pct(
                 direction=episode.direction,
@@ -1480,12 +1556,8 @@ def evaluate_auto_watch_episode(
             live_stop_hit = live_price >= episode.stop_price
             live_target_hit = live_price <= episode.target_1
 
-        # Trailing gap check up to current open hour
-        expected_closed_through = ref_now.replace(minute=0, second=0, microsecond=0)
-        if last_bar_closed_at is not None and last_bar_closed_at < expected_closed_through - timedelta(seconds=120):
-            gaps += max(1, int((expected_closed_through - last_bar_closed_at).total_seconds() // 3600))
-        elif not post_bars and expected_closed_through > episode.published_at + timedelta(minutes=60):
-            gaps += max(1, int((expected_closed_through - pub_hour_floor).total_seconds() // 3600))
+        if expected_open < obs_at:
+            gaps += 1
         certified = gaps == 0
 
         if live_stop_hit:
@@ -1829,20 +1901,28 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
     on_radar = [e for e in items if e.status is AutoWatchStatus.ON_RADAR]
     watchlist = [e for e in items if e.status is AutoWatchStatus.WATCHLIST]
     resolved = [e for e in items if e.is_resolved]
-    measured_resolved = [e for e in resolved if e.is_measured_outcome]
-    unknown_outcomes = len(resolved) - len(measured_resolved)
+    staging_cancelled_untriggered = sum(1 for e in resolved if e.is_untriggered_watchlist_cancellation)
+    measured_resolved = [
+        e for e in resolved if e.is_measured_outcome and not e.is_untriggered_watchlist_cancellation
+    ]
+    unknown_outcomes = max(0, len(resolved) - len(measured_resolved) - staging_cancelled_untriggered)
     legacy_unverified = sum(1 for e in items if e.measurement_status == "legacy_unverified")
     uncertified_barriers = sum(
         1
         for e in resolved
         if e.status in (AutoWatchStatus.TARGET_REACHED, AutoWatchStatus.STOP_BREACHED)
         and not e.barrier_order_certified
+        and not e.is_untriggered_watchlist_cancellation
     )
 
     t1_hits = [e for e in measured_resolved if e.status is AutoWatchStatus.TARGET_REACHED]
     stops = [e for e in measured_resolved if e.status is AutoWatchStatus.STOP_BREACHED]
-    expired = [e for e in resolved if e.status is AutoWatchStatus.EXPIRED_48H]
-    hard_inv = [e for e in resolved if e.status is AutoWatchStatus.HARD_INVALIDATED]
+    expired = [
+        e for e in resolved if e.status is AutoWatchStatus.EXPIRED_48H and not e.is_untriggered_watchlist_cancellation
+    ]
+    hard_inv = [
+        e for e in resolved if e.status is AutoWatchStatus.HARD_INVALIDATED and not e.is_untriggered_watchlist_cancellation
+    ]
     invalidation_counts: dict[str, int] = defaultdict(int)
     for episode in hard_inv:
         invalidation_counts[episode.invalidation_category or "other"] += 1
@@ -1855,7 +1935,7 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
     measured_positive = sum(1 for r in resolved_returns if r > 0)
     all_returns: list[float] = []
     for e in items:
-        if e.measurement_status == "legacy_unverified":
+        if e.measurement_status == "legacy_unverified" or e.is_untriggered_watchlist_cancellation:
             continue
         if e.is_resolved:
             if e.is_measured_outcome and e.resolved_return_pct is not None:
@@ -1893,6 +1973,7 @@ def _stats_for_group(items: Sequence[AutoWatchEpisode]) -> dict[str, Any]:
         "stop_breached": len(stops),
         "expired_48h": len(expired),
         "hard_invalidated": len(hard_inv),
+        "staging_cancelled_untriggered": staging_cancelled_untriggered,
         "hard_invalidation_counts": dict(invalidation_counts),
         "invalidation_followthrough_count": sum(e.invalidation_followthrough is not None for e in hard_inv),
         "target_hit_rate_pct": (

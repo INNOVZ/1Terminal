@@ -202,16 +202,17 @@ class BinanceMarketDataBase:
         cursor = first
         rows: list[Sequence[Any]] = []
         while cursor < finish:
+            limit = min(1000, (finish - cursor) // 60000)
             page = await self._client.request("GET", self.klines_path, params={"symbol": instrument.id.symbol,
-                "interval": "1m", "startTime": cursor, "endTime": finish - 1, "limit": 1000})
+                "interval": "1m", "startTime": cursor, "endTime": finish - 1, "limit": limit})
             if not page:
                 break
-            if len(page) > 1000 or any(not cursor <= int(row[0]) < finish for row in page):
+            if len(page) > limit or any(not cursor <= int(row[0]) < finish for row in page):
                 raise ValueError("provider returned minutes outside the requested page")
             last_open = int(page[-1][0])
             rows.extend(page)
             cursor = last_open + 60000
-            if len(page) < 1000:
+            if len(page) < limit:
                 break
             await asyncio.sleep(0.2)
         return self._parse_candle_rows(rows)

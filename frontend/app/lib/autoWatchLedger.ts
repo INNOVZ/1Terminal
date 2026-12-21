@@ -1,0 +1,147 @@
+/**
+ * Pure presentation & filtering helpers for the 48h Radar Auto-Watch Resolved Ledger.
+ *
+ * Intentionally contains zero relative imports so both Node native TS tests
+ * and Next.js compilation execute this module cleanly.
+ */
+
+export type ResolvedLedgerFilter =
+  | "EXECUTED"
+  | "TARGET_REACHED"
+  | "STOP_BREACHED"
+  | "EXPIRED_48H"
+  | "HARD_INVALIDATED"
+  | "STAGING_CANCELLED"
+  | "ALL";
+
+export interface ResolvedEpisodeLike {
+  status: string;
+  radar_presence: string;
+  execution_mode?: string;
+  retest_touched?: boolean;
+  breakout_touched?: boolean;
+  graduation_count?: number;
+  origin_lane?: string | null;
+  is_untriggered_watchlist_cancellation?: boolean;
+  radar_lineage?: string | null;
+  resolution_reason?: string | null;
+  measurement_status?: string | null;
+  invalidation_category?: string | null;
+}
+
+export interface OutcomeDisplay {
+  label: string;
+  sublabel: string | null;
+  tone: "green" | "red" | "yellow" | "muted";
+  muteReturn: boolean;
+}
+
+export interface RadarLineageDisplay {
+  label: string;
+  tone: "green" | "cyan" | "amber" | "muted";
+}
+
+const BREAKOUT_ONLY_MODES = new Set([
+  "CEILING_BREAKOUT",
+  "BREAKOUT_TRIGGER",
+  "BREAKDOWN_TRIGGER",
+  "BREAKOUT_EXPANSION",
+  "BREAKDOWN_EXPANSION",
+]);
+
+export function isBreakoutOnlyMode(executionMode: string | undefined): boolean {
+  if (!executionMode) return false;
+  return BREAKOUT_ONLY_MODES.has(executionMode.toUpperCase().trim());
+}
+
+export function isUntriggeredWatchlistCancellation(ep: ResolvedEpisodeLike): boolean {
+  if (typeof ep.is_untriggered_watchlist_cancellation === "boolean") {
+    return ep.is_untriggered_watchlist_cancellation;
+  }
+  const triggered =
+    Boolean(ep.breakout_touched) ||
+    (!isBreakoutOnlyMode(ep.execution_mode) && Boolean(ep.retest_touched));
+  return (
+    ep.origin_lane === "WATCHLIST_COIL" &&
+    (ep.graduation_count ?? 0) === 0 &&
+    !triggered &&
+    ep.status !== "TARGET_REACHED"
+  );
+}
+
+export function resolveRadarLineage(ep: ResolvedEpisodeLike): RadarLineageDisplay {
+  if (ep.radar_presence === "ON_RADAR") {
+    return { label: "On 5/5", tone: "green" };
+  }
+  if (ep.radar_lineage === "GRADUATED_G2" || (ep.graduation_count ?? 0) >= 1) {
+    return { label: "Graduated (G2)", tone: "cyan" };
+  }
+  if (
+    ep.radar_lineage === "WATCHLIST_STAGED" ||
+    (ep.origin_lane === "WATCHLIST_COIL" && (ep.graduation_count ?? 0) === 0)
+  ) {
+    return { label: "Watchlist Coil", tone: "amber" };
+  }
+  return { label: "Evicted", tone: "muted" };
+}
+
+export function resolveOutcomeDisplay(ep: ResolvedEpisodeLike): OutcomeDisplay {
+  if (isUntriggeredWatchlistCancellation(ep)) {
+    return {
+      label: "STAGING CANCELLED",
+      sublabel: "untriggered coil",
+      tone: "muted",
+      muteReturn: true,
+    };
+  }
+  if (ep.status === "EXPIRED_48H" && ep.resolution_reason === "max_retention_age_exceeded") {
+    return {
+      label: "TIME EXIT",
+      sublabel: ep.measurement_status === "retention_exit_measured" ? null : "exit price unverified",
+      tone: "yellow",
+      muteReturn: ep.measurement_status !== "retention_exit_measured",
+    };
+  }
+  if (ep.status === "TARGET_REACHED") {
+    return { label: "TARGET REACHED", sublabel: null, tone: "green", muteReturn: false };
+  }
+  if (ep.status === "STOP_BREACHED") {
+    return { label: "STOP BREACHED", sublabel: null, tone: "red", muteReturn: false };
+  }
+  if (ep.status === "EXPIRED_48H") {
+    return { label: "EXPIRED 48H", sublabel: null, tone: "yellow", muteReturn: false };
+  }
+  if (ep.status === "HARD_INVALIDATED") {
+    return {
+      label: "HARD INVALIDATED",
+      sublabel: ep.invalidation_category ? ep.invalidation_category.replaceAll("_", " ") : null,
+      tone: "red",
+      muteReturn: false,
+    };
+  }
+  return {
+    label: ep.status.replace(/_/g, " "),
+    sublabel: null,
+    tone: "muted",
+    muteReturn: false,
+  };
+}
+
+export function filterResolvedEpisodes<T extends ResolvedEpisodeLike>(
+  list: readonly T[],
+  filter: ResolvedLedgerFilter,
+): T[] {
+  if (filter === "ALL") {
+    return [...list];
+  }
+  if (filter === "STAGING_CANCELLED") {
+    return list.filter((ep) => isUntriggeredWatchlistCancellation(ep));
+  }
+  if (filter === "EXECUTED") {
+    return list.filter((ep) => !isUntriggeredWatchlistCancellation(ep));
+  }
+  return list.filter(
+    (ep) => !isUntriggeredWatchlistCancellation(ep) && ep.status === filter,
+  );
+}
+

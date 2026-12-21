@@ -2273,7 +2273,7 @@ def test_pbu_shadow_deployment_wiring_and_proxy_allowlist() -> None:
     assert env["ATLAS_PBU_MINUTE_OUTCOMES_ENABLED"] == "${ATLAS_PBU_MINUTE_OUTCOMES_ENABLED:-true}"
     assert env["ATLAS_PBU_REBOUND_RESEARCH_ENABLED"] == "${ATLAS_PBU_REBOUND_RESEARCH_ENABLED:-true}"
     assert env["ATLAS_PBU_HANDOFF_CAPTURE_ENABLED"] == "${ATLAS_PBU_HANDOFF_CAPTURE_ENABLED:-true}"
-    assert env["ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES"] == "${ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES:-0}"
+    assert env["ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES"] == "${ATLAS_WATCHLIST_UNKNOWN_TELEMETRY_GRACE_CYCLES:-1}"
     assert atlas_svc["read_only"] is True
     assert atlas_svc["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in atlas_svc["security_opt"]

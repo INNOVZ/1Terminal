@@ -25,6 +25,7 @@ from typing import Any, cast
 
 from algotrader.domain.auto_watchlist import (
     AUTO_WATCH_WINDOW_HOURS,
+    BREAKOUT_ONLY_MODES,
     DEFAULT_G2_WATCH_FAMILIES,
     MEASUREMENT_SCHEMA_VERSION,
     AutoWatchEpisode,
@@ -33,6 +34,7 @@ from algotrader.domain.auto_watchlist import (
     build_auto_watch_episode,
     build_radar_activation_plan,
     classify_radar_eviction,
+    closed_watchlist_candle_grid,
     compute_performance_summary,
     directional_return_pct,
     evaluate_auto_watch_episode,
@@ -41,6 +43,62 @@ from algotrader.domain.auto_watchlist import (
 )
 from algotrader.domain.models import Candle, Instrument, Quote
 from algotrader.domain.ports import MarketDataPort
+
+WATCHLIST_MINUTE_REQUEST_CAP = 8
+WATCHLIST_EVIDENCE_RETRY_WINDOW = timedelta(hours=16)
+
+
+def _needs_terminal_evidence(episode: AutoWatchEpisode, now: datetime) -> bool:
+    return (
+        episode.resolved_at is not None
+        and timedelta(0) <= now - episode.resolved_at <= WATCHLIST_EVIDENCE_RETRY_WINDOW
+        and (
+            episode.status in (AutoWatchStatus.TARGET_REACHED, AutoWatchStatus.STOP_BREACHED)
+            and episode.measurement_status in ("uncertified_gap", "eviction_recorded")
+            or episode.status is AutoWatchStatus.EXPIRED_48H
+            and episode.resolution_reason == "max_retention_age_exceeded"
+            and not episode.is_measured_outcome
+        )
+    )
+
+
+def _repair_terminal_evidence(
+    episode: AutoWatchEpisode,
+    candles: Sequence[Candle],
+    minutes: Sequence[Candle],
+    now: datetime,
+) -> AutoWatchEpisode:
+    assert episode.resolved_at is not None
+    boundary = min(episode.resolved_at, episode.expires_at)
+    # Binance timestamps the close one millisecond before the next interval.
+    cutoff = boundary + timedelta(milliseconds=1) if boundary.microsecond == 999_000 else boundary
+    replay = evaluate_auto_watch_episode(
+        replace(
+            episode, status=AutoWatchStatus.ON_RADAR, expires_at=cutoff,
+            peak_mfe_pct=None, peak_mfe_at=None, worst_mae_pct=None, worst_mae_at=None,
+            has_observations=False, last_observed_price=None,
+            breakout_touched=False, retest_touched=False,
+        ),
+        candles=candles, subhour_candles=minutes, now=cutoff, live_price=None,
+    )
+    if replay.status in (AutoWatchStatus.STOP_BREACHED, AutoWatchStatus.TARGET_REACHED):
+        if replay.barrier_order_certified and replay.resolved_at is not None and replay.resolved_at <= boundary:
+            return replace(
+                replay, expires_at=episode.expires_at, last_checked_at=now,
+                radar_status_label=replay.status.value.replace("_", " "),
+                post_t1_continuation=None,
+            )
+    elif (
+        episode.resolution_reason == "max_retention_age_exceeded"
+        and replay.coverage_complete and replay.endpoint_observed_at is not None
+        and replay.endpoint_observed_at <= boundary
+    ):
+        return replace(
+            replay, expires_at=episode.expires_at, last_checked_at=now,
+            resolved_at=episode.resolved_at, resolution_reason=episode.resolution_reason,
+            radar_status_label="TIME EXIT", measurement_status="retention_exit_measured",
+        )
+    return replace(episode, last_checked_at=now)
 
 
 def _extract_candidate_episode_id(candidate: Mapping[str, Any]) -> str | None:
@@ -97,6 +155,8 @@ class AutoWatchlistService:
         self._lock = Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh_at: datetime | None = None
+        self._hour_1m_cache: dict[tuple[str, datetime], tuple[Candle, ...]] = {}
+        self._minute_request_cursor: tuple[str, datetime] | None = None
         self._ensure_table()
 
     @contextlib.contextmanager
@@ -812,6 +872,40 @@ class AutoWatchlistService:
                 unknown_telemetry_streak=(ep.unknown_telemetry_streak + 1 if is_transient_unk else 0),
             )
 
+        if reason == "max_retention_age_exceeded":
+            event = eviction_event or {}
+            exit_at = ref_now
+            exit_px = None
+            observed_at = None
+            with contextlib.suppress(TypeError, ValueError, ArithmeticError):
+                decision = datetime.fromisoformat(event.get("at", ""))
+                if decision.utcoffset() is not None and ep.published_at <= decision <= ref_now:
+                    exit_at = decision.astimezone(UTC)
+                    observation = datetime.fromisoformat(event.get("observed_price_at", ""))
+                    price = Decimal(str(event.get("observed_price")))
+                    if (
+                        observation.utcoffset() is not None
+                        and max(ep.published_at, exit_at - timedelta(seconds=60)) <= observation <= exit_at
+                        and price.is_finite() and price > 0
+                    ):
+                        exit_px = price
+                        observed_at = observation.astimezone(UTC)
+            ret = directional_return_pct(
+                direction=ep.direction, reference_price=ep.signal_price, price=exit_px,
+            ) if exit_px is not None else None
+            return replace(
+                ep, status=next_status, radar_presence=RadarPresence.EVICTED_FROM_RADAR,
+                radar_status_label="TIME EXIT", eviction_reason=reason, resolution_reason=reason,
+                checklist=updated_cl, soft_gate_summary=None, last_checked_at=ref_now,
+                resolved_at=exit_at, endpoint_observed_at=observed_at,
+                resolved_price=exit_px, resolved_return_pct=ret, current_return_pct=ret,
+                last_price=exit_px if exit_px is not None else ep.last_price,
+                last_observed_price=exit_px if exit_px is not None else ep.last_observed_price,
+                has_observations=ep.has_observations or observed_at is not None,
+                barrier_order_certified=False,
+                measurement_status="retention_exit_measured" if observed_at is not None else "missing_endpoint",
+            )
+
         raw_cand = eviction_event.get("candidate") if isinstance(eviction_event, Mapping) else None
         cand: Mapping[str, Any] = raw_cand if isinstance(raw_cand, Mapping) else {}
         raw_px = cand.get("current_price")
@@ -1335,6 +1429,11 @@ class AutoWatchlistService:
 
             all_eps = self.list_episodes(now=ref_now)
             live_eps = [e for e in all_eps if e.is_live_tracked]
+            pending_evidence = sorted(
+                (e for e in all_eps if _needs_terminal_evidence(e, ref_now)),
+                key=lambda e: (e.last_checked_at or e.published_at, e.episode_id),
+            )[:WATCHLIST_MINUTE_REQUEST_CAP]
+            pending_ids = {e.episode_id for e in pending_evidence}
             post_t1_eps = [
                 e
                 for e in all_eps
@@ -1342,12 +1441,13 @@ class AutoWatchlistService:
                 and e.resolved_at is not None
                 and e.expires_at + timedelta(hours=1) >= ref_now
             ]
-            if not live_eps and not post_t1_eps:
+            if not live_eps and not post_t1_eps and not pending_evidence:
                 self._last_refresh_at = ref_now
                 return all_eps
 
             inst_map = {inst.id.symbol: inst for inst in instruments}
             active_symbols = sorted({e.symbol for e in (*live_eps, *post_t1_eps)})
+            candle_symbols = sorted(set(active_symbols) | {e.symbol for e in pending_evidence})
 
             # 1. Reuse fresh Stage-0 quotes when available (ALFA v3.7 P0-4 saves 55 weight);
             # fall back to live bulk quotes ONLY for symbols missing from preloaded_quotes.
@@ -1376,8 +1476,9 @@ class AutoWatchlistService:
             #    eliminating 55-bar EMA50 warmup bias while keeping ON_RADAR refresh to 1 candle call/symbol).
             earliest_by_symbol: dict[str, datetime] = {}
             needs_4h_ema_symbols: set[str] = set()
-            for ep in (*live_eps, *post_t1_eps):
-                anchor_dt = ep.resolved_at if (ep.status is AutoWatchStatus.TARGET_REACHED and ep.resolved_at is not None) else ep.published_at
+            for ep in (*live_eps, *post_t1_eps, *pending_evidence):
+                anchor_dt = ep.resolved_at if (ep.episode_id not in pending_ids
+                    and ep.status is AutoWatchStatus.TARGET_REACHED and ep.resolved_at is not None) else ep.published_at
                 prev = earliest_by_symbol.get(ep.symbol)
                 if prev is None or anchor_dt < prev:
                     earliest_by_symbol[ep.symbol] = anchor_dt
@@ -1423,12 +1524,81 @@ class AutoWatchlistService:
                             )
                             candles_4h_by_symbol[sym] = bars_4h
 
-            await asyncio.gather(*(_fetch_candles(s) for s in active_symbols))
+            await asyncio.gather(*(_fetch_candles(s) for s in candle_symbols))
+
+            subhour_by_ep: dict[str, list[Candle]] = {}
+            requests: dict[tuple[str, datetime], list[str]] = {}
+            for ep in (*pending_evidence, *live_eps):
+                pub = ep.published_at.astimezone(UTC)
+                boundary = min(ep.resolved_at or ref_now, ep.expires_at, ref_now)
+                pub_hour = pub.replace(minute=0, second=0, microsecond=0)
+                end_hour = boundary.replace(minute=0, second=0, microsecond=0)
+                hours: set[datetime] = set()
+                if pub_hour < pub:
+                    hours.add(pub_hour)
+                if end_hour < boundary and (ep.is_resolved or boundary == ep.expires_at):
+                    hours.add(end_hour)
+                for start in sorted(hours):
+                    if start + timedelta(minutes=1) > ref_now:
+                        continue
+                    key = (ep.symbol, start)
+                    cached = self._hour_1m_cache.get(key)
+                    if cached is not None:
+                        subhour_by_ep.setdefault(ep.episode_id, []).extend(cached)
+                        continue
+                    if start == pub_hour and start != end_hour:
+                        hourly = closed_watchlist_candle_grid(
+                            candles_by_symbol.get(ep.symbol, ()), timedelta(hours=1), ref_now,
+                        ).get(start)
+                        if hourly is not None:
+                            is_short = ep.direction.lower() == "short"
+                            low, high = sorted((ep.stop_price, ep.target_1))
+                            retest_possible = ep.execution_mode not in BREAKOUT_ONLY_MODES and (
+                                hourly.high >= ep.entry_price if is_short else hourly.low <= ep.entry_price
+                            )
+                            trigger_possible = ep.trigger_price is not None and (
+                                hourly.low <= ep.trigger_price if is_short else hourly.high >= ep.trigger_price
+                            )
+                            if low < hourly.low <= hourly.high < high and not (retest_possible or trigger_possible):
+                                continue
+                    if ep.symbol in inst_map:
+                        requests.setdefault(key, []).append(ep.episode_id)
+
+            ranged_minutes = getattr(market_data, "minute_candles_between", None)
+
+            async def fetch_minutes(key: tuple[str, datetime]) -> None:
+                symbol, start = key
+                if not callable(ranged_minutes):
+                    return
+                end = min(start + timedelta(hours=1), ref_now.replace(second=0, microsecond=0))
+                async with sem:
+                    with contextlib.suppress(Exception):
+                        raw = await asyncio.wait_for(ranged_minutes(inst_map[symbol], start, end), timeout=6.0)
+                        grid = closed_watchlist_candle_grid(raw, timedelta(minutes=1), end)
+                        bars = tuple(c for opened, c in grid.items() if start <= opened < end)
+                        for eid in requests[key]:
+                            subhour_by_ep.setdefault(eid, []).extend(bars)
+                        opens = {c.opened_at for c in bars}
+                        if len(bars) == 60 and opens == {start + timedelta(minutes=i) for i in range(60)}:
+                            if len(self._hour_1m_cache) >= 256:
+                                self._hour_1m_cache.pop(next(iter(self._hour_1m_cache)))
+                            self._hour_1m_cache[key] = bars
+
+            keys = sorted(requests)
+            if keys and callable(ranged_minutes):
+                cursor = self._minute_request_cursor
+                after = [k for k in keys if cursor is not None and k > cursor]
+                before = [k for k in keys if cursor is None or k <= cursor]
+                scheduled = (after + before)[:WATCHLIST_MINUTE_REQUEST_CAP]
+                self._minute_request_cursor = scheduled[-1]
+                await asyncio.gather(*(fetch_minutes(k) for k in scheduled))
 
             # 3. Validate the rows used to plan the fetch before applying its results.
             with self._lock, self._get_connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                for snapshot in (*live_eps, *post_t1_eps):
+                for snapshot in {
+                    ep.episode_id: ep for ep in (*live_eps, *post_t1_eps, *pending_evidence)
+                }.values():
                     row = conn.execute(
                         "SELECT * FROM radar_auto_watchlist WHERE episode_id = ?",
                         (snapshot.episode_id,),
@@ -1451,9 +1621,20 @@ class AutoWatchlistService:
                             live_price=q_pair[0] if q_pair else None,
                             live_observed_at=q_pair[1] if q_pair else None,
                             now=ref_now,
+                            subhour_candles=subhour_by_ep.get(ep.episode_id, ()),
                         )
                         self._upsert_episode_locked(conn, updated)
                         continue
+
+                    if ep.episode_id in pending_ids:
+                        updated = _repair_terminal_evidence(
+                            ep, candles_by_symbol.get(ep.symbol, ()),
+                            subhour_by_ep.get(ep.episode_id, ()), ref_now,
+                        )
+                        self._upsert_episode_locked(conn, updated)
+                        if updated.status is not AutoWatchStatus.TARGET_REACHED or updated.is_measured_outcome:
+                            continue
+                        ep = updated
 
                     cont_px = q_pair[0] if q_pair is not None else None
                     cont_obs_at = q_pair[1] if q_pair is not None else None

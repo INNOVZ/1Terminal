@@ -491,17 +491,25 @@ def test_post_t1_continuation_is_read_only_and_preserves_early_capture_metrics()
 def test_kinetic_scout_schedule_includes_06_post_hourly_tick() -> None:
     from algotrader.api.portal import _next_kinetic_scout_tick_epoch
 
-    # After :46, next scout tick must be :06 of the next hour (not :16!) so :45->:00 breakouts are not missed.
-    t_after_46 = datetime(2026, 11, 24, 22, 47, 0, tzinfo=UTC)
-    nxt = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_after_46.timestamp()), tz=UTC)
+    # After :45:08, next scout tick must be :06:00 of the next hour so :45->:00 breakouts are not missed.
+    t_after_45 = datetime(2026, 11, 24, 22, 47, 0, tzinfo=UTC)
+    nxt = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_after_45.timestamp()), tz=UTC)
     assert (nxt.hour, nxt.minute, nxt.second) == (23, 6, 0)
 
-    # During :00..:05 hourly sweep window, next tick is :06 of the same hour.
+    # During :00..:05 hourly sweep window, next tick is :06:00 of the same hour.
     t_hourly = datetime(2026, 11, 24, 23, 1, 30, tzinfo=UTC)
     nxt2 = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_hourly.timestamp()), tz=UTC)
     assert (nxt2.hour, nxt2.minute, nxt2.second) == (23, 6, 0)
 
-    # Normal intra-hour cadence continues :16 -> :31 -> :46.
+    # Normal intra-hour cadence wakes 8s after each 15m candle close (:15:08 -> :30:08 -> :45:08).
     t_06 = datetime(2026, 11, 24, 23, 6, 5, tzinfo=UTC)
     nxt3 = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_06.timestamp()), tz=UTC)
-    assert (nxt3.hour, nxt3.minute, nxt3.second) == (23, 16, 0)
+    assert (nxt3.hour, nxt3.minute, nxt3.second) == (23, 15, 8)
+
+    t_15 = datetime(2026, 11, 24, 23, 15, 10, tzinfo=UTC)
+    nxt4 = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_15.timestamp()), tz=UTC)
+    assert (nxt4.hour, nxt4.minute, nxt4.second) == (23, 30, 8)
+
+    t_30 = datetime(2026, 11, 24, 23, 30, 10, tzinfo=UTC)
+    nxt5 = datetime.fromtimestamp(_next_kinetic_scout_tick_epoch(t_30.timestamp()), tz=UTC)
+    assert (nxt5.hour, nxt5.minute, nxt5.second) == (23, 45, 8)

@@ -466,6 +466,9 @@ async def reconcile_radar_cohort(
                         "trigger_stop": str(decision.trigger_stop_price) if decision.trigger_stop_price is not None else None,
                         "candidate": {k: v for k, v in updated.items() if k != "candles"},
                         "observed_price": str(live_price),
+                        "observed_price_at": (
+                            quote.ticker_observed_at or quote.exchange_observed_at or quote.observed_at
+                        ).isoformat(),
                         "checklist": list(decision.updated_checklist),
                     }
                 )

@@ -112,6 +112,7 @@ async def test_minute_history_uses_bounded_public_gets_without_listing_or_accoun
         assert int(request.url.params["endTime"]) == first_ms + 1440 * 60000 - 1
         offset = (int(request.url.params["startTime"]) - first_ms) // 60000
         size = min(1000, 1440 - offset)
+        assert int(request.url.params["limit"]) == size
         rows = [[first_ms + i * 60000, "100", "112", "95", "110", "10", first_ms + (i + 1) * 60000 - 1, "1000", 10, "5", "500", "0"] for i in range(offset, offset + size)]
         return httpx.Response(200, json=rows)
     client = BinanceHttpClient("https://fapi.binance.com", transport=httpx.MockTransport(respond))

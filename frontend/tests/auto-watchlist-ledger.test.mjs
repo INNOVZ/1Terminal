@@ -1,0 +1,140 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  filterResolvedEpisodes,
+  isUntriggeredWatchlistCancellation,
+  resolveOutcomeDisplay,
+  resolveRadarLineage,
+} from "../app/lib/autoWatchLedger.ts";
+
+const OG_UNTRIGGERED = {
+  symbol: "OGUSDT",
+  status: "HARD_INVALIDATED",
+  radar_presence: "EVICTED_FROM_RADAR",
+  execution_mode: "BREAKOUT_TRIGGER",
+  retest_touched: false,
+  breakout_touched: false,
+  graduation_count: 0,
+  origin_lane: "WATCHLIST_COIL",
+  is_untriggered_watchlist_cancellation: true,
+  radar_lineage: "WATCHLIST_STAGED",
+  resolution_reason: "watchlist_dead_coil_drawdown",
+  invalidation_category: "structural",
+};
+
+const XVG_UNTRIGGERED_STOP = {
+  symbol: "XVGUSDT",
+  status: "STOP_BREACHED",
+  radar_presence: "EVICTED_FROM_RADAR",
+  execution_mode: "BREAKOUT_TRIGGER",
+  retest_touched: false,
+  breakout_touched: false,
+  graduation_count: 0,
+  origin_lane: "WATCHLIST_COIL",
+  radar_lineage: "WATCHLIST_STAGED",
+  resolution_reason: "invalidation_stop_breached",
+};
+
+const HYPE_GRADUATED = {
+  symbol: "HYPEUSDT",
+  status: "TARGET_REACHED",
+  radar_presence: "EVICTED_FROM_RADAR",
+  execution_mode: "BREAKOUT_TRIGGER",
+  retest_touched: false,
+  breakout_touched: true,
+  graduation_count: 1,
+  origin_lane: "WATCHLIST_COIL",
+  is_untriggered_watchlist_cancellation: false,
+  radar_lineage: "GRADUATED_G2",
+  resolution_reason: "target_1_reached",
+};
+
+const SFP_TIME_EXIT = {
+  symbol: "SFPUSDT",
+  status: "EXPIRED_48H",
+  radar_presence: "EVICTED_FROM_RADAR",
+  execution_mode: "RETEST_ACCUMULATION",
+  retest_touched: false,
+  breakout_touched: false,
+  graduation_count: 0,
+  origin_lane: "ON_RADAR",
+  is_untriggered_watchlist_cancellation: false,
+  radar_lineage: "EVICTED_FROM_RADAR",
+  resolution_reason: "max_retention_age_exceeded",
+  measurement_status: "retention_exit_measured",
+};
+
+const PHA_ON_RADAR = {
+  symbol: "PHAUSDT",
+  status: "TARGET_REACHED",
+  radar_presence: "ON_RADAR",
+  execution_mode: "BREAKOUT_TRIGGER",
+  retest_touched: false,
+  breakout_touched: true,
+  graduation_count: 0,
+  origin_lane: "ON_RADAR",
+  is_untriggered_watchlist_cancellation: false,
+  radar_lineage: "ON_RADAR",
+  resolution_reason: "target_1_reached",
+};
+
+test("separates untriggered Watchlist coil cancellations from executed/triggered trade ledger", () => {
+  assert.equal(isUntriggeredWatchlistCancellation(OG_UNTRIGGERED), true);
+  assert.equal(isUntriggeredWatchlistCancellation(XVG_UNTRIGGERED_STOP), true);
+  assert.equal(isUntriggeredWatchlistCancellation(HYPE_GRADUATED), false);
+  assert.equal(isUntriggeredWatchlistCancellation(SFP_TIME_EXIT), false);
+  assert.equal(isUntriggeredWatchlistCancellation(PHA_ON_RADAR), false);
+
+  const all = [OG_UNTRIGGERED, XVG_UNTRIGGERED_STOP, HYPE_GRADUATED, SFP_TIME_EXIT, PHA_ON_RADAR];
+  const executed = filterResolvedEpisodes(all, "EXECUTED");
+  assert.deepEqual(
+    executed.map((e) => e.symbol),
+    ["HYPEUSDT", "SFPUSDT", "PHAUSDT"],
+  );
+  assert.deepEqual(
+    filterResolvedEpisodes(all, "STAGING_CANCELLED").map((e) => e.symbol),
+    ["OGUSDT", "XVGUSDT"],
+  );
+  assert.deepEqual(
+    filterResolvedEpisodes(all, "STOP_BREACHED").map((e) => e.symbol),
+    [],
+  );
+  assert.deepEqual(
+    filterResolvedEpisodes(all, "ALL").map((e) => e.symbol),
+    ["OGUSDT", "XVGUSDT", "HYPEUSDT", "SFPUSDT", "PHAUSDT"],
+  );
+});
+
+test("displays clean outcome badges and Graduated (G2) Radar lineage", () => {
+  const ogOutcome = resolveOutcomeDisplay(OG_UNTRIGGERED);
+  assert.equal(ogOutcome.label, "STAGING CANCELLED");
+  assert.equal(ogOutcome.sublabel, "untriggered coil");
+  assert.equal(ogOutcome.muteReturn, true);
+
+  const sfpOutcome = resolveOutcomeDisplay(SFP_TIME_EXIT);
+  assert.equal(sfpOutcome.label, "TIME EXIT");
+  assert.equal(sfpOutcome.tone, "yellow");
+  assert.equal(sfpOutcome.muteReturn, false);
+  assert.deepEqual(resolveOutcomeDisplay({ ...SFP_TIME_EXIT, measurement_status: "missing_endpoint" }), {
+    label: "TIME EXIT", sublabel: "exit price unverified", tone: "yellow", muteReturn: true,
+  });
+
+  assert.deepEqual(resolveRadarLineage(HYPE_GRADUATED), {
+    label: "Graduated (G2)",
+    tone: "cyan",
+  });
+  assert.deepEqual(resolveRadarLineage(PHA_ON_RADAR), {
+    label: "On 5/5",
+    tone: "green",
+  });
+  assert.deepEqual(resolveRadarLineage(OG_UNTRIGGERED), {
+    label: "Watchlist Coil",
+    tone: "amber",
+  });
+  assert.deepEqual(resolveRadarLineage(SFP_TIME_EXIT), {
+    label: "Evicted",
+    tone: "muted",
+  });
+});
+

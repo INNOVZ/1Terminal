@@ -1406,11 +1406,12 @@ async def _do_crypto_screen_locked(
         auto_watch_synced = False
         try:
             auto_watch = _get_auto_watchlist_service(runtime)
+            ledger_now = datetime.now(UTC)
             await asyncio.to_thread(
                 auto_watch.sync_from_scan,
                 published_opportunities=final_opps,
                 radar_events=radar_events,
-                now=now,
+                now=ledger_now,
                 scan_id=run.receipt.scan_id,
             )
             if pre_ignition_coils:
@@ -1435,7 +1436,7 @@ async def _do_crypto_screen_locked(
                         _cached_instruments,
                         force_refresh=True,
                         internal_scheduler=True,
-                        now=now,
+                        now=ledger_now,
                         preloaded_quotes=stage0_quotes,
                         preloaded_candles_1h=getattr(run, "stage1_candles_1h", None) or None,
                         preloaded_candles_4h=getattr(run, "stage1_candles_4h", None) or None,
@@ -1863,14 +1864,15 @@ def _persist_scout_receipt(directory: Path, when: datetime, receipt: dict[str, A
 
 
 def _next_kinetic_scout_tick_epoch(now_ts: float) -> int:
-    """Return the next UTC epoch aligned to :06, :16, :31, or :46 (avoiding :00..:05 hourly sweep).
+    """Return the next UTC epoch aligned to :06:00, :15:08, :30:08, or :45:08.
 
-    Running at :06 catches top-of-hour (:45 -> :00) 15m cross-and-hold breakouts before the
-    :15 candle closes while staying outside the :00..:05 full-universe sweep window.
+    Running at :06:00 catches top-of-hour (:45 -> :00) 15m cross-and-hold breakouts outside
+    the :00..:05 full-universe sweep, while :15:08/:30:08/:45:08 evaluate intra-hour 15m
+    candle closes 8 seconds after close instead of sleeping a full minute.
     """
     hour_start = (int(now_ts) // 3600) * 3600
-    for minute in (6, 16, 31, 46):
-        candidate = hour_start + minute * 60
+    for minute, second in ((6, 0), (15, 8), (30, 8), (45, 8)):
+        candidate = hour_start + minute * 60 + second
         if candidate > now_ts + 1.0:
             return candidate
     return hour_start + 3600 + 6 * 60

@@ -15,6 +15,13 @@ import {
 import { formatCandidatePrice } from "../../components/CandidateSidebar";
 import { emitCandidateSnapshot } from "../../lib/candidateNotificationRuntime";
 import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsights";
+import {
+  filterResolvedEpisodes,
+  isUntriggeredWatchlistCancellation,
+  resolveOutcomeDisplay,
+  resolveRadarLineage,
+  type ResolvedLedgerFilter,
+} from "../../lib/autoWatchLedger";
 
 export interface AutoWatchEpisode {
   episode_id: string;
@@ -62,6 +69,7 @@ export interface AutoWatchEpisode {
   worst_mae_at: string | null;
   retest_touched: boolean;
   breakout_touched: boolean;
+  graduation_count?: number;
   dist_to_t1_pct: number | null;
   dist_to_stop_pct: number | null;
   dist_to_trigger_pct?: number | null;
@@ -71,6 +79,8 @@ export interface AutoWatchEpisode {
   resolved_return_pct: number | null;
   resolution_reason: string | null;
   origin_lane?: "ON_RADAR" | "WATCHLIST_COIL" | "UNKNOWN" | string;
+  is_untriggered_watchlist_cancellation?: boolean;
+  radar_lineage?: "ON_RADAR" | "GRADUATED_G2" | "WATCHLIST_STAGED" | "EVICTED_FROM_RADAR" | string;
   watchlist_readiness?: {
     watch_stage: "ON_RADAR" | "ARMED_G2_CONFIRMATION" | "MONITORING_ONLY" | "RESOLVED" | string;
     g2_supported_family: boolean;
@@ -103,6 +113,7 @@ interface CohortStats {
   target_reached: number;
   stop_breached: number;
   expired_48h: number;
+  staging_cancelled_untriggered?: number;
   target_hit_rate_pct: number | null;
   stop_rate_pct: number | null;
   decisive_t1_vs_stop_pct: number | null;
@@ -192,9 +203,7 @@ export default function AutoWatchlistSection({
   const [subTab, setSubTab] = useState<"active" | "resolved" | "analytics">("active");
   const [activeFilter, setActiveFilter] = useState<"ACTIONABLE" | "ALL" | "MONITORING">("ACTIONABLE");
   const [days, setDays] = useState<number>(14);
-  const [resolvedFilter, setResolvedFilter] = useState<
-    "ALL" | "TARGET_REACHED" | "STOP_BREACHED" | "EXPIRED_48H" | "HARD_INVALIDATED"
-  >("ALL");
+  const [resolvedFilter, setResolvedFilter] = useState<ResolvedLedgerFilter>("EXECUTED");
   const [liveQuotes, setLiveQuotes] = useState<Record<string, RadarQuote>>({});
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [pinningId, setPinningId] = useState<string | null>(null);
@@ -295,9 +304,17 @@ export default function AutoWatchlistSection({
 
   const filteredResolved = useMemo(() => {
     const list = data?.resolved ?? [];
-    if (resolvedFilter === "ALL") return list;
-    return list.filter((e) => e.status === resolvedFilter);
+    return filterResolvedEpisodes(list, resolvedFilter);
   }, [data, resolvedFilter]);
+
+  const executedResolvedCount = useMemo(
+    () => (data?.resolved ?? []).filter((e) => !isUntriggeredWatchlistCancellation(e)).length,
+    [data],
+  );
+  const stagingCancelledCount = useMemo(
+    () => (data?.resolved ?? []).filter((e) => isUntriggeredWatchlistCancellation(e)).length,
+    [data],
+  );
 
   const handlePin = async (ep: AutoWatchEpisode) => {
     if (!onPinToPersonal || pinningId) return;
@@ -1118,21 +1135,27 @@ export default function AutoWatchlistSection({
       {subTab === "resolved" && (
         <div className="glass-panel" style={{ padding: "16px", fontFamily: "var(--font-mono)" }}>
           <div style={{ display: "flex", gap: "8px", marginBottom: "14px", flexWrap: "wrap" }}>
-            {(["ALL", "TARGET_REACHED", "STOP_BREACHED", "EXPIRED_48H", "HARD_INVALIDATED"] as const).map((f) => {
-              const active = resolvedFilter === f;
-              const col =
-                f === "TARGET_REACHED"
-                  ? C.green
-                  : f === "STOP_BREACHED" || f === "HARD_INVALIDATED"
-                    ? C.red
-                    : f === "EXPIRED_48H"
-                      ? C.yellow
-                      : C.white;
+            {(
+              [
+                { id: "EXECUTED", label: `Triggered & Radar (${executedResolvedCount})`, color: C.white },
+                { id: "TARGET_REACHED", label: "TARGET REACHED", color: C.green },
+                { id: "STOP_BREACHED", label: "STOP BREACHED", color: C.red },
+                { id: "EXPIRED_48H", label: "TIME EXIT / EXPIRED", color: C.yellow },
+                { id: "HARD_INVALIDATED", label: "HARD INVALIDATED", color: C.red },
+                {
+                  id: "STAGING_CANCELLED",
+                  label: `Untriggered Coils (${stagingCancelledCount})`,
+                  color: C.muted,
+                },
+                { id: "ALL", label: `All Rows (${resolvedList.length})`, color: C.softWhite },
+              ] as const
+            ).map((opt) => {
+              const active = resolvedFilter === opt.id;
               return (
                 <button
-                  key={f}
+                  key={opt.id}
                   type="button"
-                  onClick={() => setResolvedFilter(f)}
+                  onClick={() => setResolvedFilter(opt.id)}
                   style={{
                     padding: "5px 10px",
                     borderRadius: "6px",
@@ -1140,11 +1163,11 @@ export default function AutoWatchlistSection({
                     fontWeight: 700,
                     cursor: "pointer",
                     background: active ? "rgba(255, 255, 255, 0.1)" : "transparent",
-                    color: active ? col : C.muted,
-                    border: `1px solid ${active ? col : "var(--border-subtle)"}`,
+                    color: active ? opt.color : C.muted,
+                    border: `1px solid ${active ? opt.color : "var(--border-subtle)"}`,
                   }}
                 >
-                  {f === "ALL" ? "All Resolved" : f.replace(/_/g, " ")}
+                  {opt.label}
                 </button>
               );
             })}
@@ -1173,13 +1196,26 @@ export default function AutoWatchlistSection({
                 </thead>
                 <tbody>
                   {filteredResolved.map((ep) => {
-                    const ret = ep.resolved_return_pct;
+                    const outcomeDisplay = resolveOutcomeDisplay(ep);
+                    const ret = outcomeDisplay.muteReturn ? null : ep.resolved_return_pct;
+                    const retentionExit = ep.resolution_reason === "max_retention_age_exceeded";
+                    const lineage = resolveRadarLineage(ep);
                     const badgeColor =
-                      ep.status === "TARGET_REACHED"
+                      outcomeDisplay.tone === "green"
                         ? C.green
-                        : ep.status === "STOP_BREACHED" || ep.status === "HARD_INVALIDATED"
+                        : outcomeDisplay.tone === "red"
                           ? C.red
-                          : C.yellow;
+                          : outcomeDisplay.tone === "yellow"
+                            ? C.yellow
+                            : C.muted;
+                    const lineageColor =
+                      lineage.tone === "green"
+                        ? C.green
+                        : lineage.tone === "cyan"
+                          ? "#38bdf8"
+                          : lineage.tone === "amber"
+                            ? C.amber
+                            : C.muted;
                     return (
                       <tr
                         key={ep.episode_id}
@@ -1208,16 +1244,16 @@ export default function AutoWatchlistSection({
                             }}
                           >
                             {ep.status === "TARGET_REACHED" && <CheckCircle2 size={12} />}
-                            {ep.status === "STOP_BREACHED" && <XCircle size={12} />}
-                            {ep.status === "EXPIRED_48H" && <Timer size={12} />}
-                            {ep.status.replace(/_/g, " ")}
+                            {!outcomeDisplay.muteReturn && ep.status === "STOP_BREACHED" && <XCircle size={12} />}
+                            {!outcomeDisplay.muteReturn && ep.status === "EXPIRED_48H" && <Timer size={12} />}
+                            {outcomeDisplay.label}
                           </span>
-                          {ep.invalidation_category && (
+                          {outcomeDisplay.sublabel && (
                             <div
                               title={ep.resolution_reason?.replaceAll("_", " ")}
                               style={{ color: C.muted, fontSize: "10px" }}
                             >
-                              {ep.invalidation_category.replaceAll("_", " ")}
+                              {outcomeDisplay.sublabel}
                             </div>
                           )}
                         </td>
@@ -1226,22 +1262,26 @@ export default function AutoWatchlistSection({
                           {fmtUtc(ep.resolved_at)} ({fmtDuration(ep.elapsed_seconds)})
                         </td>
                         <td style={{ padding: "8px", textAlign: "right", color: C.softWhite }}>
-                          ${formatCandidatePrice(ep.signal_price, ep.tick_size)} → {ep.resolved_price === null
+                          ${formatCandidatePrice(ep.signal_price, ep.tick_size)} → {ep.resolved_price === null || (retentionExit && outcomeDisplay.muteReturn)
                             ? "Unknown" : `$${formatCandidatePrice(ep.resolved_price, ep.tick_size)}`}
                           <div style={{ color: C.muted, fontSize: "10px" }}>
-                            {ep.measurement_status === "legacy_unverified"
-                              ? "Legacy measurement unverified"
-                              : ep.status === "HARD_INVALIDATED"
-                                ? ep.resolved_price === null ? "Invalidation mark unavailable" : "Price at invalidation"
-                                : ep.resolved_price === null
-                                ? ep.last_observed_price != null && ep.last_checked_at
-                                  ? `48h endpoint unavailable (last obs $${formatCandidatePrice(ep.last_observed_price, ep.tick_size)} @ ${fmtUtc(ep.last_checked_at)})`
-                                  : "48h endpoint unavailable (no post-signal data)"
-                                : ep.coverage_complete
-                                  ? "Complete candle coverage"
-                                  : ep.status === "EXPIRED_48H"
-                                    ? "Measured 48h close; partial path coverage"
-                                    : "Incomplete coverage; first barrier unverified"}
+                            {outcomeDisplay.muteReturn
+                              ? retentionExit ? "Retention exit price unverified" : "Cancelled pre-trigger (no entry)"
+                              : ep.measurement_status === "legacy_unverified"
+                                ? "Legacy measurement unverified"
+                                : ep.status === "HARD_INVALIDATED"
+                                  ? ep.resolved_price === null ? "Invalidation mark unavailable" : "Price at invalidation"
+                                  : ep.resolved_price === null
+                                  ? ep.last_observed_price != null && ep.last_checked_at
+                                    ? `48h endpoint unavailable (last obs $${formatCandidatePrice(ep.last_observed_price, ep.tick_size)} @ ${fmtUtc(ep.last_checked_at)})`
+                                    : "48h endpoint unavailable (no post-signal data)"
+                                  : ep.coverage_complete
+                                    ? "Complete candle coverage"
+                                    : ep.status === "EXPIRED_48H"
+                                      ? retentionExit
+                                        ? "Observed price at retention exit"
+                                        : "Measured 48h close; partial path coverage"
+                                      : "Incomplete coverage; first barrier unverified"}
                           </div>
                           {ep.tracks_invalidation_followthrough && (
                             <div style={{ color: C.muted, fontSize: "10px" }}>
@@ -1256,11 +1296,20 @@ export default function AutoWatchlistSection({
                           style={{
                             padding: "8px",
                             textAlign: "right",
-                            fontWeight: 800,
-                            color: ret === null ? C.muted : ret >= 0 ? C.green : C.red,
+                            fontWeight: outcomeDisplay.muteReturn ? 600 : 800,
+                            color: outcomeDisplay.muteReturn
+                              ? C.muted
+                              : ret === null
+                                ? C.muted
+                                : ret >= 0
+                                  ? C.green
+                                  : C.red,
                           }}
                         >
                           {fmtPct(ret)}
+                          {outcomeDisplay.muteReturn && (
+                            <div style={{ fontSize: "9.5px", color: C.muted, fontWeight: 500 }}>{retentionExit ? "Unverified" : "No trigger"}</div>
+                          )}
                         </td>
                         <td style={{ padding: "8px", textAlign: "right", color: C.green, fontWeight: 700 }}>
                           {fmtPct(ep.peak_mfe_pct)}
@@ -1273,8 +1322,8 @@ export default function AutoWatchlistSection({
                             .filter(Boolean)
                             .join(" + ") || "None"}
                         </td>
-                        <td style={{ padding: "8px", fontSize: "10.5px", color: ep.radar_presence === "ON_RADAR" ? C.green : C.muted }}>
-                          {ep.radar_presence === "ON_RADAR" ? "On 5/5" : "Evicted"}
+                        <td style={{ padding: "8px", fontSize: "10.5px", fontWeight: lineage.tone === "cyan" || lineage.tone === "green" ? 700 : 500, color: lineageColor }}>
+                          {lineage.label}
                         </td>
                       </tr>
                     );
