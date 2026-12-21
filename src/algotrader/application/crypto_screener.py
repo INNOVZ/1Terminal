@@ -132,18 +132,19 @@ from algotrader.domain.screening_gates import (
 )
 from algotrader.domain.spot_lead import SpotLeadEvidence
 from algotrader.domain.st2_prequal import (
-    EXCLUDED_INDEX_SYMBOLS as ST2_EXCLUDED_INDEX_SYMBOLS,
-)
-from algotrader.domain.st2_prequal import (
-    HOUR as ST2_HOUR,
-)
-from algotrader.domain.st2_prequal import (
+    BW055_UPTREND_MAX_BANDWIDTH,
     ST2_PROBE_CAP,
     btc_closed_history,
     closed_window,
     evaluate_st2_ohlcv_prequal,
     is_non_crypto_pegged,
     observed_top10_symbols,
+)
+from algotrader.domain.st2_prequal import (
+    EXCLUDED_INDEX_SYMBOLS as ST2_EXCLUDED_INDEX_SYMBOLS,
+)
+from algotrader.domain.st2_prequal import (
+    HOUR as ST2_HOUR,
 )
 from algotrader.domain.stage2_allocation import (
     DISCOVERY_PROBE_LIMIT,
@@ -753,6 +754,7 @@ class CryptoOpportunityScreener:
             ranked_probes.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[0][3]))
             probe_limit = capacity.probe_limit
             st2_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
+            st2_bw055_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
             if self._feature_contract == "discovery_v2" and target_direction is not Direction.SHORT:
                 btc_st2 = btc_closed_history(btc_candles_1h, scan_started_at)
                 if btc_st2:
@@ -794,14 +796,28 @@ class CryptoOpportunityScreener:
                             cached[0], scan_started_at, ST2_HOUR, required=169, limit=169,
                         )
                         four_hour = closed_window(
-                            cached[1], scan_started_at, 4 * ST2_HOUR, required=50, limit=60,
+                            cached[1], scan_started_at, 4 * ST2_HOUR, required=50, limit=240,
                         )
                         prequal, _ = evaluate_st2_ohlcv_prequal(
                             hourly, four_hour, btc_st2, check_turnover=True,
                         )
                         if prequal is not None:
                             st2_candidates.append(((prequal[0], q.quote_volume_24h, sym), inst))
+                        else:
+                            wide_prequal, _ = evaluate_st2_ohlcv_prequal(
+                                hourly,
+                                four_hour,
+                                btc_st2,
+                                check_turnover=True,
+                                allow_macro_uptrend_bw_cap=BW055_UPTREND_MAX_BANDWIDTH,
+                                quote_volume_24h=q.quote_volume_24h,
+                            )
+                            if wide_prequal is not None:
+                                st2_bw055_candidates.append(
+                                    ((wide_prequal[0], q.quote_volume_24h, sym), inst)
+                                )
                     st2_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2]))
+                    st2_bw055_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], item[0][2]))
 
             rec_candidates: list[tuple[tuple[Decimal, Decimal, str], Instrument]] = []
             rec_admitted: list[Instrument] = []
@@ -848,6 +864,18 @@ class CryptoOpportunityScreener:
             st2_overflow_items = st2_pool[st2_slots:]
             used_probe_ids |= {inst.id.symbol for inst in st2_admitted}
 
+            st2_bw055_pool = [
+                (key, inst)
+                for key, inst in st2_bw055_candidates
+                if inst.id.symbol not in used_probe_ids
+            ]
+            st2_bw055_slots = min(
+                max(0, ST2_PROBE_CAP - len(st2_admitted)),
+                max(0, probe_limit - len(used_probe_ids)),
+            )
+            st2_bw055_admitted = [inst for _, inst in st2_bw055_pool[:st2_bw055_slots]]
+            used_probe_ids |= {inst.id.symbol for inst in st2_bw055_admitted}
+
             lp_slots = max(0, probe_limit - len(used_probe_ids))
             low_priority_baseline = [
                 inst
@@ -856,7 +884,7 @@ class CryptoOpportunityScreener:
             ]
             lp_admitted = low_priority_baseline[:lp_slots]
 
-            stage2_probes = rec_admitted + hp_admitted + st2_admitted + lp_admitted
+            stage2_probes = rec_admitted + hp_admitted + st2_admitted + st2_bw055_admitted + lp_admitted
             final_probe_ids = {inst.id.symbol for inst in stage2_probes}
 
             if self._settings.early_recovery_enabled:
@@ -913,10 +941,20 @@ class CryptoOpportunityScreener:
             if self._feature_contract == "discovery_v2":
                 self.scan_counts["st2_ohlcv_ready"] = len(st2_candidates)
                 self.scan_counts["st2_probe_admitted"] = len(st2_admitted)
+                self.scan_counts["st2_bw055_ohlcv_ready"] = len(st2_bw055_candidates)
+                self.scan_counts["st2_bw055_probe_admitted"] = len(st2_bw055_admitted)
                 for key, inst in st2_pool[:st2_slots]:
                     self._note(
                         inst.id.symbol,
                         "st2_probe_allocation",
+                        "admitted_within_cap",
+                        cap=ST2_PROBE_CAP,
+                        rs6=key[0],
+                    )
+                for key, inst in st2_bw055_pool[:st2_bw055_slots]:
+                    self._note(
+                        inst.id.symbol,
+                        "st2_bw055_probe_allocation",
                         "admitted_within_cap",
                         cap=ST2_PROBE_CAP,
                         rs6=key[0],
@@ -933,6 +971,7 @@ class CryptoOpportunityScreener:
                     {inst.id.symbol for _, inst in ranked_probes}
                     | {inst.id.symbol for _, inst in rec_candidates}
                     | {inst.id.symbol for _, inst in st2_candidates}
+                    | {inst.id.symbol for _, inst in st2_bw055_candidates}
                 )
                 self.scan_counts["stage2_probe_overflow"] = max(
                     0, total_unique_probes - len(stage2_probes)

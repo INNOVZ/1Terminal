@@ -25,7 +25,9 @@ from threading import Lock
 from typing import Any
 
 from algotrader.application.ranked_st2_observer import (
+    ALL_ARMS,
     ARMS,
+    CHALLENGER_ARM,
     HORIZON_HOURS,
     POLICY_VERSION,
     RankedST2Observer,
@@ -566,6 +568,12 @@ class RankedST2ShadowService:
             }
             for arm in ARMS
         }
+        observer._seen_bw055 = {
+            sym: datetime.fromisoformat(str(ts)).astimezone(UTC)
+            for sym, ts in (raw_seen.get(CHALLENGER_ARM) or {}).items()
+        }
+        raw_bw_slot = raw_seen.get("_bw055_used_slot")
+        observer._used_slot_bw055 = int(raw_bw_slot) if raw_bw_slot is not None else None
         return observer
 
     def observe_record(
@@ -594,12 +602,21 @@ class RankedST2ShadowService:
             report = observer.observe(record)
             alerts_raw = report.get("alerts")
             alerts: dict[str, Any] = alerts_raw if isinstance(alerts_raw, dict) else {}
+            challenger_raw = report.get("challenger_alerts")
+            challenger_alerts: dict[str, Any] = challenger_raw if isinstance(challenger_raw, dict) else {}
             rs6_alert = alerts.get("rs6") if isinstance(alerts.get("rs6"), dict) else None
             rot_alert = alerts.get("rotation") if isinstance(alerts.get("rotation"), dict) else None
+            bw055_alert = (
+                challenger_alerts.get(CHALLENGER_ARM)
+                if isinstance(challenger_alerts.get(CHALLENGER_ARM), dict)
+                else None
+            )
             rs6_sym = str(rs6_alert["symbol"]) if rs6_alert and rs6_alert.get("symbol") else None
             rot_sym = str(rot_alert["symbol"]) if rot_alert and rot_alert.get("symbol") else None
+            bw055_sym = str(bw055_alert["symbol"]) if bw055_alert and bw055_alert.get("symbol") else None
             paired = int(rs6_sym is not None and rot_sym is not None)
             divergent = int(bool(paired and rs6_sym != rot_sym))
+            bw055_divergent = bool(bw055_sym is not None and bw055_sym != rs6_sym)
 
             # Enrich receipt strictly from already-archived quotes (0 extra network calls).
             # Alert quote books enforce the exact 60s observer freshness rule; the hourly $5M/+10%
@@ -620,6 +637,8 @@ class RankedST2ShadowService:
                 quote_book_by_arm["rs6"] = _quote_book_snapshot(archive_quotes_60s.get(rs6_sym))
             if rot_sym:
                 quote_book_by_arm["rotation"] = _quote_book_snapshot(archive_quotes_60s.get(rot_sym))
+            if bw055_sym:
+                quote_book_by_arm[CHALLENGER_ARM] = _quote_book_snapshot(archive_quotes_60s.get(bw055_sym))
 
             # Store compact durable receipt (omit bulky per-symbol decision map to keep SQLite small).
             payload: dict[str, Any] = {
@@ -636,20 +655,28 @@ class RankedST2ShadowService:
                 "btc_ret_1h_pct": report.get("btc_ret_1h_pct"),
                 "selected_count": int(report.get("selected_count") or 0),  # type: ignore[call-overload]
                 "eligible_count": int(report.get("eligible_count") or 0),  # type: ignore[call-overload]
+                "bw055_eligible_count": int(report.get("bw055_eligible_count") or 0),  # type: ignore[call-overload]
                 "eligibility_counts": report.get("eligibility_counts") or {},
                 "observed_top10_500k": report.get("observed_top10") or [],
                 "board_5m_top10": board_5m_top10,
                 "board_5m_eligible_count": board_5m_eligible,
                 "alerts": alerts,
+                "challenger_alerts": challenger_alerts,
                 "quote_book_by_arm": quote_book_by_arm,
                 "paired_alert": bool(paired),
                 "divergent_slot": bool(divergent),
+                "bw055_divergent_slot": bw055_divergent,
             }
 
-            seen_serialized = {
+            seen_serialized: dict[str, Any] = {
                 arm: {sym: ts.astimezone(UTC).isoformat() for sym, ts in values.items()}
                 for arm, values in observer._seen.items()
             }
+            seen_serialized[CHALLENGER_ARM] = {
+                sym: ts.astimezone(UTC).isoformat() for sym, ts in observer._seen_bw055.items()
+            }
+            if observer._used_slot_bw055 is not None:
+                seen_serialized["_bw055_used_slot"] = observer._used_slot_bw055
             conn.execute(
                 """
                 INSERT INTO atlas_st2_shadow_state (
@@ -697,7 +724,11 @@ class RankedST2ShadowService:
                     now_utc.isoformat(),
                 ),
             )
-            for arm_name, arm_alert in (("rs6", rs6_alert), ("rotation", rot_alert)):
+            for arm_name, arm_alert in (
+                ("rs6", rs6_alert),
+                ("rotation", rot_alert),
+                (CHALLENGER_ARM, bw055_alert),
+            ):
                 if isinstance(arm_alert, dict):
                     self._enroll_episode(
                         conn,
@@ -791,13 +822,23 @@ class RankedST2ShadowService:
                 """,
                 (cutoff,),
             ).fetchall()
+            ep_rows = conn.execute(
+                """
+                SELECT arm, status, realized_net_r
+                FROM atlas_st2_episodes
+                WHERE decision_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
 
         status_counts: Counter[str] = Counter()
         board_hours: set[int] = set()
         paired_slots = 0
         divergent_slots = 0
+        bw055_divergent_slots = 0
         rs6_alerts = 0
         rotation_alerts = 0
+        bw055_alerts = 0
         recent_alerts: list[dict[str, Any]] = []
         recent_observations: list[dict[str, Any]] = []
 
@@ -813,11 +854,17 @@ class RankedST2ShadowService:
                 paired_slots += 1
             if int(row["divergent_slot"]):
                 divergent_slots += 1
+            if bool(payload.get("bw055_divergent_slot", False)):
+                bw055_divergent_slots += 1
             if row["rs6_symbol"]:
                 rs6_alerts += 1
             if row["rotation_symbol"]:
                 rotation_alerts += 1
-            if (row["rs6_symbol"] or row["rotation_symbol"]) and len(recent_alerts) < limit:
+            bw055_alert = (payload.get("challenger_alerts") or {}).get(CHALLENGER_ARM)
+            bw055_sym = str(bw055_alert["symbol"]) if isinstance(bw055_alert, dict) and bw055_alert.get("symbol") else None
+            if bw055_sym:
+                bw055_alerts += 1
+            if (row["rs6_symbol"] or row["rotation_symbol"] or bw055_sym) and len(recent_alerts) < limit:
                 recent_alerts.append(
                     {
                         "scan_id": str(row["scan_id"]),
@@ -825,8 +872,10 @@ class RankedST2ShadowService:
                         "slot": int(row["slot"]),
                         "paired": bool(row["paired_alert"]),
                         "divergent": bool(row["divergent_slot"]),
+                        "bw055_divergent": bool(payload.get("bw055_divergent_slot", False)),
                         "rs6": (payload.get("alerts") or {}).get("rs6"),
                         "rotation": (payload.get("alerts") or {}).get("rotation"),
+                        CHALLENGER_ARM: bw055_alert,
                         "quote_book_by_arm": payload.get("quote_book_by_arm") or {},
                         "board_5m_top10": payload.get("board_5m_top10") or [],
                     }
@@ -840,10 +889,13 @@ class RankedST2ShadowService:
                         "status": status,
                         "selected_count": int(row["selected_count"]),
                         "eligible_count": int(row["eligible_count"]),
+                        "bw055_eligible_count": int(payload.get("bw055_eligible_count") or 0),
                         "btc_cascade_active": bool(payload.get("btc_cascade_active", False)),
                         "rs6_symbol": row["rs6_symbol"],
                         "rotation_symbol": row["rotation_symbol"],
+                        "rs6_bw055_symbol": bw055_sym,
                         "divergent": bool(row["divergent_slot"]),
+                        "bw055_divergent": bool(payload.get("bw055_divergent_slot", False)),
                         "board_5m_top10": payload.get("board_5m_top10") or [],
                         "board_5m_eligible_count": int(payload.get("board_5m_eligible_count") or 0),
                     }
@@ -852,12 +904,35 @@ class RankedST2ShadowService:
         seen_active: dict[str, int] = {}
         if state_row is not None and state_row["seen_json"]:
             raw_seen = json.loads(str(state_row["seen_json"]))
-            for arm in ARMS:
+            for arm in ALL_ARMS:
                 seen_active[arm] = sum(
                     1
                     for ts in (raw_seen.get(arm) or {}).values()
                     if ref_now - datetime.fromisoformat(str(ts)).astimezone(UTC) < timedelta(hours=48)
                 )
+
+        arm_performance: dict[str, dict[str, Any]] = {}
+        for arm in ALL_ARMS:
+            sub = [r for r in ep_rows if str(r["arm"]) == arm]
+            meas_r = [float(r["realized_net_r"]) for r in sub if r["realized_net_r"] is not None]
+            rs_desc = sorted(meas_r, reverse=True)
+            t1_n = sum(1 for r in sub if str(r["status"]) == "TARGET_REACHED")
+            sl_n = sum(1 for r in sub if str(r["status"]) == "STOP_BREACHED")
+            exp_n = sum(1 for r in sub if str(r["status"]) == "EXPIRED_24H")
+            act_n = sum(1 for r in sub if str(r["status"]) == "ACTIVE")
+            pos_n = sum(1 for x in meas_r if x > 0.0)
+            arm_performance[arm] = {
+                "total": len(sub),
+                "active": act_n,
+                "measured": len(meas_r),
+                "positive": pos_n,
+                "positive_rate_pct": round((pos_n / len(meas_r)) * 100.0, 1) if meas_r else None,
+                "target_reached": t1_n,
+                "stop_breached": sl_n,
+                "expired_24h": exp_n,
+                "net_r": round(sum(meas_r), 3),
+                "ex_top1_net_r": round(sum(rs_desc[1:]), 3) if len(rs_desc) > 1 else None,
+            }
 
         return {
             "schema_version": ST2_SHADOW_SCHEMA_VERSION,
@@ -873,7 +948,13 @@ class RankedST2ShadowService:
             "observed_board_hours_5m": len(board_hours),
             "paired_slots": paired_slots,
             "divergent_slots": divergent_slots,
-            "alerts_by_arm": {"rs6": rs6_alerts, "rotation": rotation_alerts},
+            "bw055_divergent_slots": bw055_divergent_slots,
+            "alerts_by_arm": {
+                "rs6": rs6_alerts,
+                "rotation": rotation_alerts,
+                CHALLENGER_ARM: bw055_alerts,
+            },
+            "arm_performance": arm_performance,
             "state": {
                 "last_decision_at": str(state_row["last_decision_at"]) if state_row and state_row["last_decision_at"] else None,
                 "used_slot": int(state_row["used_slot"]) if state_row and state_row["used_slot"] is not None else None,

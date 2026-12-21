@@ -12,6 +12,8 @@ from algotrader.domain.models import Candle, Quote
 D = Decimal
 HOUR = timedelta(hours=1)
 ST2_PROBE_CAP = 10
+BW055_UPTREND_MAX_BANDWIDTH = D("0.55")
+BW055_UPTREND_MIN_VOLUME = D("5000000")
 
 NON_CRYPTO_PEGGED_BASES = frozenset({
     "PAXG", "XAU", "XAG", "XAUT", "COPPER", "SPY", "QQQ",
@@ -99,10 +101,14 @@ def evaluate_st2_ohlcv_prequal(
     btc: list[Candle],
     *,
     check_turnover: bool = True,
+    allow_macro_uptrend_bw_cap: Decimal | None = None,
+    quote_volume_24h: Decimal | None = None,
 ) -> tuple[tuple[Decimal, Decimal, Decimal] | None, str]:
     """Evaluate ST2 v2 OHLCV eligibility without derivatives.
 
-    Returns ``((rs6, delta_rs6, return_6h), "ohlcv_eligible")`` on pass,
+    Returns ``((rs6, delta_rs6, return_6h), "ohlcv_eligible")`` on baseline compression pass,
+    ``((rs6, delta_rs6, return_6h), "ohlcv_eligible_bw055_uptrend")`` when ``allow_macro_uptrend_bw_cap``
+    is provided and the symbol qualifies as a liquid 4H stair-step macro uptrend,
     otherwise ``(None, reason)`` using the canonical ST2 observer reason codes.
     """
     if not hourly or not four_hour or [c.opened_at for c in hourly[-10:]] != [c.opened_at for c in btc[-10:]]:
@@ -126,17 +132,35 @@ def evaluate_st2_ohlcv_prequal(
     return_6h = (hourly[-1].close / hourly[-7].close - 1) * 100
     if not return_6h.is_finite() or return_6h <= D("0"):
         return None, "non_positive_6h_momentum"
-    if hourly[-1].close < ema([c.close for c in four_hour[-60:]], 20)[-1]:
+    c4_closes_full = [c.close for c in four_hour[-240:]]
+    ema20_4h = ema(c4_closes_full[-60:], 20)[-1]
+    if hourly[-1].close < ema20_4h:
         return None, "below_4h_ema20"
-    upper, _, lower, bandwidth = bollinger_bands([c.close for c in four_hour[-60:]], 20)
+    upper, _, lower, bandwidth = bollinger_bands(c4_closes_full[-60:], 20)
     keltner_upper, _, keltner_lower = keltner_channels(four_hour[-60:], 20)
-    if not (
+    base_compressed = bool(
         (bandwidth and bandwidth[-1] <= D("0.22"))
         or (upper and keltner_upper and upper[-1] <= keltner_upper[-1] and lower[-1] >= keltner_lower[-1])
-    ):
-        return None, "compression_missing"
+    )
+    reason = "ohlcv_eligible"
+    if not base_compressed:
+        macro_uptrend_ok = False
+        if (
+            allow_macro_uptrend_bw_cap is not None
+            and bandwidth
+            and bandwidth[-1] <= allow_macro_uptrend_bw_cap
+            and quote_volume_24h is not None
+            and quote_volume_24h >= BW055_UPTREND_MIN_VOLUME
+            and len(c4_closes_full) >= 50
+        ):
+            ema50_4h = ema(c4_closes_full[-120:], 50)[-1]
+            ema200_4h = ema(c4_closes_full, min(200, len(c4_closes_full)))[-1]
+            macro_uptrend_ok = bool(hourly[-1].close > ema20_4h > ema50_4h >= ema200_4h)
+        if not macro_uptrend_ok:
+            return None, "compression_missing"
+        reason = "ohlcv_eligible_bw055_uptrend"
     if check_turnover:
         turnover = [c.quote_volume for c in hourly[-24:]]
         if not all(v.is_finite() and v >= 0 for v in turnover) or sum(turnover[:18]) <= 0:
             return None, "turnover_baseline_unavailable"
-    return (rs[0], rs[0] - rs[3], return_6h), "ohlcv_eligible"
+    return (rs[0], rs[0] - rs[3], return_6h), reason

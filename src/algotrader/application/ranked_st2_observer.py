@@ -21,9 +21,7 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.scan_observations import ScanRecord
 from algotrader.domain.st2_prequal import (
-    EXCLUDED_INDEX_BASES as EXCLUDED_INDEX_BASES,
-)
-from algotrader.domain.st2_prequal import (
+    BW055_UPTREND_MAX_BANDWIDTH,
     EXCLUDED_INDEX_SYMBOLS,
     HOUR,
     btc_closed_history,
@@ -33,17 +31,23 @@ from algotrader.domain.st2_prequal import (
     observed_top10_symbols,
 )
 from algotrader.domain.st2_prequal import (
+    EXCLUDED_INDEX_BASES as EXCLUDED_INDEX_BASES,
+)
+from algotrader.domain.st2_prequal import (
     NON_CRYPTO_PEGGED_BASES as NON_CRYPTO_PEGGED_BASES,
 )
 
 D = Decimal
 POLICY_VERSION = "ranked-st2-observer-v2"
 ARMS = ("rotation", "rs6")
+CHALLENGER_ARM = "rs6_bw055"
+ALL_ARMS = ("rotation", "rs6", "rs6_bw055")
 STOP_ATR_MULT = D("2.5")
 STOP_MIN_PCT = D("0.04")
 STOP_MAX_PCT = D("0.08")
 TARGET_R_MULTIPLE = D("1.5")
 HORIZON_HOURS = 24
+ROUND_TRIP_COST_RATE = D("0.0024")
 
 
 @dataclass(frozen=True)
@@ -76,9 +80,16 @@ def _leader(
     derivatives: DerivativesSnapshot | None,
     decision: datetime,
     core_lane: str | None,
+    *,
+    allow_macro_uptrend_bw_cap: Decimal | None = None,
 ) -> tuple[Leader | None, str]:
     prequal, prequal_reason = evaluate_st2_ohlcv_prequal(
-        hourly, four_hour, btc, check_turnover=False,
+        hourly,
+        four_hour,
+        btc,
+        check_turnover=False,
+        allow_macro_uptrend_bw_cap=allow_macro_uptrend_bw_cap,
+        quote_volume_24h=quote.quote_volume_24h,
     )
     if prequal is None:
         return None, prequal_reason
@@ -110,16 +121,48 @@ def _leader(
         symbol, rs0, delta_rs6, sum(turnover[18:], D("0")) * 3 / sum(turnover[:18], D("0")),
         return_6h,
         max(c.high for c in hourly[-24:]), entry, atr_1h, stop_pct, structural_stop, target_1_5r, core_lane,
-    ), "eligible"
+    ), ("eligible_bw055_uptrend" if prequal_reason == "ohlcv_eligible_bw055_uptrend" else "eligible")
+
+
+def _format_alert(pick: Leader, *, pool_size: int) -> dict[str, object]:
+    risk = pick.ask_at_observation - pick.structural_stop
+    modeled_net_rr = (
+        ((pick.target_1_5r - pick.ask_at_observation - (ROUND_TRIP_COST_RATE * pick.ask_at_observation)) / risk)
+        .quantize(D("0.01"))
+        if risk > 0 and pick.ask_at_observation > 0
+        else D("0.00")
+    )
+    return {
+        "symbol": pick.symbol,
+        "core_lane_in_scan": pick.core_lane,
+        "pool_size": pool_size,
+        "rs6_pp": str(pick.rs6),
+        "delta_rs6_3h_pp": str(pick.delta_rs6),
+        "return_6h_pct": str(pick.return_6h),
+        "turnover_acceleration": str(pick.turnover_acceleration),
+        "absolute_momentum": "positive" if pick.return_6h > 0 else "relative_only",
+        "frozen_24h_ceiling": str(pick.trigger),
+        "ask_at_observation": str(pick.ask_at_observation),
+        "atr_1h": str(pick.atr_1h),
+        "stop_distance_pct": str((pick.stop_distance_pct * D("100")).quantize(D("0.01"))),
+        "structural_stop": str(pick.structural_stop),
+        "target_1_5r": str(pick.target_1_5r),
+        "modeled_net_rr_at_ask": str(modeled_net_rr),
+        "horizon_hours": HORIZON_HOURS,
+        "state": "observed_24h_momentum_bracket",
+    }
 
 
 class RankedST2Observer:
-    """Sequential batch state. Each UTC 8h slot shares one selection instant across arms."""
+    """Sequential batch state. Each UTC 8h slot shares one selection instant across baseline arms,
+    plus an isolated shadow challenger arm (`rs6_bw055`) over fresh archived asks."""
 
     def __init__(self) -> None:
         self._last_decision: datetime | None = None
         self._used_slot: int | None = None
+        self._used_slot_bw055: int | None = None
         self._seen: dict[str, dict[str, datetime]] = {arm: {} for arm in ARMS}
+        self._seen_bw055: dict[str, datetime] = {}
 
     def observe(self, record: ScanRecord) -> dict[str, object]:
         at, decision = record.started_at, record.completed_at
@@ -133,7 +176,8 @@ class RankedST2Observer:
         report: dict[str, object] = {
             "policy": POLICY_VERSION, "scan_id": record.scan_id,
             "decision_at": decision.isoformat(), "slot": slot, "publication_enabled": False,
-            "network_requests": 0, "performance_claims_permitted": False, "alerts": {},
+            "network_requests": 0, "performance_claims_permitted": False,
+            "alerts": {}, "challenger_alerts": {},
         }
         if record.status != "complete":
             return {**report, "status": "incomplete_capture"}
@@ -191,6 +235,7 @@ class RankedST2Observer:
         reasons: Counter[str] = Counter()
         decisions: dict[str, str] = {}
         pool: list[Leader] = []
+        wide_pool: list[Leader] = []
         for sym in sorted(selected - EXCLUDED_INDEX_SYMBOLS):
             if sym in non_crypto_symbols or _is_non_crypto_pegged(sym):
                 decisions[sym] = "non_crypto_pegged_asset"
@@ -209,46 +254,63 @@ class RankedST2Observer:
             if not sym.endswith("USDT") or q.quote_volume_24h < 500_000 or q.spread_bps > 25:
                 decisions[sym] = "liquidity_or_spread"
                 continue
+            h1_win = _closed_window(history.get((sym, "1h"), ()), at, HOUR, required=169, limit=169)
+            h4_win = _closed_window(history.get((sym, "4h"), ()), at, 4 * HOUR, required=50, limit=240)
             leader, reason = _leader(
-                sym, _closed_window(history.get((sym, "1h"), ()), at, HOUR, required=169, limit=169),
-                _closed_window(history.get((sym, "4h"), ()), at, 4 * HOUR, required=50, limit=60),
-                btc, q, derivatives.get(sym), decision, core.get(sym),
+                sym, h1_win, h4_win, btc, q, derivatives.get(sym), decision, core.get(sym),
             )
             decisions[sym] = reason
             if leader is not None:
                 pool.append(leader)
+                wide_pool.append(leader)
+            elif reason == "compression_missing":
+                wide_leader, _ = _leader(
+                    sym, h1_win, h4_win, btc, q, derivatives.get(sym), decision, core.get(sym),
+                    allow_macro_uptrend_bw_cap=BW055_UPTREND_MAX_BANDWIDTH,
+                )
+                if wide_leader is not None:
+                    wide_pool.append(wide_leader)
         reasons.update(decisions.values())
-        report.update(status="observed", selected_count=len(selected), eligible_count=len(pool),
-                      eligibility_counts=dict(reasons), symbol_decisions=decisions, observed_top10=sorted(top10))
+        report.update(
+            status="observed",
+            selected_count=len(selected),
+            eligible_count=len(pool),
+            bw055_eligible_count=len(wide_pool),
+            eligibility_counts=dict(reasons),
+            symbol_decisions=decisions,
+            observed_top10=sorted(top10),
+        )
         if is_btc_cascade:
             return {**report, "status": "observed_btc_cascade_withheld"}
-        if not pool or self._used_slot == slot:
-            return report
-        self._used_slot = slot
 
         alerts: dict[str, object] = {}
-        for arm, seen in self._seen.items():
-            seen = {sym: prior for sym, prior in seen.items() if decision - prior < timedelta(hours=48)}
-            self._seen[arm] = seen
-            available = [row for row in pool if row.symbol not in seen]
-            if not available:
-                continue
-            if arm == "rotation":
-                pick = min(available, key=lambda r: hashlib.sha256(f"{slot}:{r.symbol}".encode()).hexdigest())
-            else:
-                pick = min(available, key=lambda r: (-r.rs6, r.symbol))
-            seen[pick.symbol] = decision
-            alerts[arm] = {
-                "symbol": pick.symbol, "core_lane_in_scan": pick.core_lane, "pool_size": len(available),
-                "rs6_pp": str(pick.rs6), "delta_rs6_3h_pp": str(pick.delta_rs6),
-                "return_6h_pct": str(pick.return_6h), "turnover_acceleration": str(pick.turnover_acceleration),
-                "absolute_momentum": "positive" if pick.return_6h > 0 else "relative_only",
-                "frozen_24h_ceiling": str(pick.trigger), "ask_at_observation": str(pick.ask_at_observation),
-                "atr_1h": str(pick.atr_1h),
-                "stop_distance_pct": str((pick.stop_distance_pct * D("100")).quantize(D("0.01"))),
-                "structural_stop": str(pick.structural_stop),
-                "target_1_5r": str(pick.target_1_5r),
-                "horizon_hours": HORIZON_HOURS,
-                "state": "observed_24h_momentum_bracket",
+        if pool and self._used_slot != slot:
+            self._used_slot = slot
+            for arm, seen in self._seen.items():
+                seen = {sym: prior for sym, prior in seen.items() if decision - prior < timedelta(hours=48)}
+                self._seen[arm] = seen
+                available = [row for row in pool if row.symbol not in seen]
+                if not available:
+                    continue
+                if arm == "rotation":
+                    pick = min(available, key=lambda r: hashlib.sha256(f"{slot}:{r.symbol}".encode()).hexdigest())
+                else:
+                    pick = min(available, key=lambda r: (-r.rs6, r.symbol))
+                seen[pick.symbol] = decision
+                alerts[arm] = _format_alert(pick, pool_size=len(available))
+
+        challenger_alerts: dict[str, object] = {}
+        if wide_pool and self._used_slot_bw055 != slot:
+            self._seen_bw055 = {
+                sym: prior
+                for sym, prior in self._seen_bw055.items()
+                if decision - prior < timedelta(hours=48)
             }
-        return {**report, "alerts": alerts}
+            wide_available = [row for row in wide_pool if row.symbol not in self._seen_bw055]
+            if wide_available:
+                self._used_slot_bw055 = slot
+                wide_pick = min(wide_available, key=lambda r: (-r.rs6, r.symbol))
+                self._seen_bw055[wide_pick.symbol] = decision
+                challenger_alerts[CHALLENGER_ARM] = _format_alert(wide_pick, pool_size=len(wide_available))
+
+        return {**report, "alerts": alerts, "challenger_alerts": challenger_alerts}

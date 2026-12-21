@@ -455,3 +455,71 @@ async def test_st2_probe_exclusions_block_top10_wide_spread_and_short_scans() ->
     assert derivs_short.calls == []
     assert scr_short.scan_counts["st2_ohlcv_ready"] == 0
     assert scr_short.scan_counts["st2_probe_admitted"] == 0
+
+
+async def test_bw055_uptrend_uses_unused_st2_probe_cap_without_displacing_baseline_st2() -> None:
+    """Liquid `BW_055_UPTREND` Stage-1 leaders share unused slots inside `ST2_PROBE_CAP` (10)
+    so they are not omitted at Stage 2, while never displacing baseline ST2 or exceeding the cap."""
+    btc_inst = make_instrument(symbol="BTCUSDT", venue=Venue.BINANCE_USDM, market_kind=MarketKind.FUTURES)
+    base_inst = make_instrument(symbol="BASEUSDT", venue=Venue.BINANCE_USDM, market_kind=MarketKind.FUTURES)
+    wide_inst = make_instrument(symbol="FRAXUSDT", venue=Venue.BINANCE_USDM, market_kind=MarketKind.FUTURES)
+    all_insts = [btc_inst, base_inst, wide_inst]
+
+    c1_base, c4_base = _st2_passing_candles(START, rs6_boost=D("0.045"))
+    c1_wide, _ = _st2_passing_candles(START, rs6_boost=D("0.055"))
+    last_close = c1_wide[-1].close
+    interval = timedelta(hours=4)
+    end4 = START.replace(hour=START.hour - START.hour % 4, minute=0, second=0, microsecond=0)
+    wide_4h: list[Candle] = []
+    for idx in range(200):
+        opened = end4 - (200 - idx) * interval
+        if idx < 180:
+            close = last_close * (D("0.68") + D("0.0004") * idx)
+        else:
+            step = idx - 180
+            close = last_close * (D("0.76") + D("0.012") * step)
+        wide_4h.append(
+            Candle(
+                opened,
+                opened + interval - timedelta(milliseconds=1),
+                close,
+                close * D("1.015"),
+                close * D("0.985"),
+                close,
+                D("100"),
+                D("10000"),
+            )
+        )
+
+    candles = {
+        ("BTCUSDT", "1h"): _btc_1h(START),
+        ("BASEUSDT", "1h"): c1_base,
+        ("BASEUSDT", "4h"): c4_base,
+        ("FRAXUSDT", "1h"): c1_wide,
+        ("FRAXUSDT", "4h"): wide_4h,
+    }
+    quotes = [
+        _quote(btc_inst, vol=D("500000000"), chg24=D("0.0"), funding=D("0.0001")),
+        _quote(base_inst, vol=D("8000000"), chg24=D("4.5"), funding=D("0.00005")),
+        _quote(wide_inst, vol=D("12000000"), chg24=D("5.5"), funding=D("0.00005")),
+    ]
+
+    class _NoCoreSetupScreener(CryptoOpportunityScreener):
+        async def _evaluate_single(self, **kw: Any) -> list[Any]:
+            inst = kw["inst"]
+            if kw.get("candle_cache") is not None:
+                cc1 = await kw["market"].candles(inst, "1h", 240)
+                cc4 = await kw["market"].candles(inst, "4h", 480)
+                kw["candle_cache"][inst.id.symbol] = (cc1, cc4, ())
+            return []
+
+    settings = Settings(_env_file=None, kinetic_ignition_v33_enabled=False, early_recovery_enabled=False)
+    scr = _NoCoreSetupScreener(settings, Macro(), feature_contract="discovery_v2", evaluated_at=START)
+    derivs = _FakeDerivatives(observed_at=START)
+    await scr.screen(_FakeMarket(all_insts, quotes, candles), derivs, max_symbols=20)
+    assert "BASEUSDT" in derivs.calls
+    assert "FRAXUSDT" in derivs.calls
+    assert scr.scan_counts["st2_ohlcv_ready"] == 1
+    assert scr.scan_counts["st2_probe_admitted"] == 1
+    assert scr.scan_counts["st2_bw055_ohlcv_ready"] == 1
+    assert scr.scan_counts["st2_bw055_probe_admitted"] == 1

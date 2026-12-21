@@ -236,7 +236,7 @@ def test_shadow_service_persists_state_across_restarts_without_network(
     assert summary["network_requests"] == 0
     assert summary["total_scans_observed"] == 4
     assert summary["paired_slots"] == 2
-    assert summary["alerts_by_arm"] == {"rs6": 2, "rotation": 2}
+    assert summary["alerts_by_arm"] == {"rs6": 2, "rotation": 2, "rs6_bw055": 2}
     assert len(summary["recent_alerts"]) == 2
     assert summary["state"]["used_slot"] == int((AT + timedelta(hours=16, seconds=30)).timestamp()) // (8 * 3600)
 
@@ -554,3 +554,90 @@ def test_st2_archive_only_24h_lifecycle_and_public_momentum_endpoint(tmp_path: P
         assert body["summary"]["expired_24h"] == 1
     finally:
         portal_mod._st2_shadow_service = prev_svc
+
+
+def _wide_uptrend_4h_candles(at: datetime, count: int = 200) -> list[Candle]:
+    """Build 4H candles with a clean macro uptrend (EMA20 > EMA50 >= EMA200) and bw ~0.32 (>0.22, <=0.55)."""
+    interval = timedelta(hours=4)
+    end = at.replace(hour=at.hour - at.hour % 4, minute=0, second=0, microsecond=0)
+    result: list[Candle] = []
+    for index in range(count):
+        opened = end - (count - index) * interval
+        if index < count - 20:
+            close = D("70") + D("0.05") * index
+        else:
+            step = index - (count - 20)
+            close = D("80") + D("1.30") * step  # ramps 80 -> 104.7, bw ~0.31 > 0.22, close > EMA20 > EMA50 > EMA200
+        result.append(
+            Candle(
+                opened,
+                opened + interval - timedelta(milliseconds=1),
+                close,
+                close + D("1.5"),
+                close - D("1.5"),
+                close,
+                D("100"),
+                D("10000"),
+            )
+        )
+    return result
+
+
+def test_bw055_challenger_arm_runs_isolated_in_shadow_and_persists_3_arm_performance(tmp_path: Path) -> None:
+    """`rs6_bw055` catches liquid stair-step macro uptrends (`bw in (0.22, 0.55]`) in shadow without
+    altering baseline `rotation`/`rs6` alerts or public `build_momentum_feed`."""
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    base_rec = _record(AT, "FRAXUSDT")
+    wide_4h = _wide_uptrend_4h_candles(AT, count=200)
+    wide_rec = replace(
+        base_rec,
+        inputs=(
+            base_rec.inputs[0],
+            base_rec.inputs[1],
+            replace(base_rec.inputs[2], result=wide_4h),
+            base_rec.inputs[3],
+            base_rec.inputs[4],
+        ),
+    )
+
+    obs = RankedST2Observer()
+    report = obs.observe(wide_rec)
+    assert report["eligible_count"] == 0
+    assert report["bw055_eligible_count"] == 1
+    assert report["alerts"] == {}
+    assert report["symbol_decisions"]["FRAXUSDT"] == "compression_missing"
+    assert "rs6_bw055" in report["challenger_alerts"]
+    ch = report["challenger_alerts"]["rs6_bw055"]
+    assert ch["symbol"] == "FRAXUSDT"
+    assert D(ch["modeled_net_rr_at_ask"]) >= D("1.25")
+
+    svc = RankedST2ShadowService(tmp_path / "state.sqlite3")
+    saved = svc.observe_record(wide_rec, recorded_at=AT + timedelta(seconds=35))
+    assert saved is not None
+    assert saved["bw055_divergent_slot"] is True
+    assert saved["quote_book_by_arm"]["rs6_bw055"]["ask"] == "105.55"
+
+    # Restart safety: next scan in same 8h slot must NOT re-fire rs6_bw055!
+    rec_same_slot = replace(
+        _record(AT + timedelta(hours=1), "STRKUSDT"),
+        inputs=(
+            _record(AT + timedelta(hours=1), "STRKUSDT").inputs[0],
+            _record(AT + timedelta(hours=1), "STRKUSDT").inputs[1],
+            replace(_record(AT + timedelta(hours=1), "STRKUSDT").inputs[2], result=_wide_uptrend_4h_candles(AT + timedelta(hours=1), 200)),
+            _record(AT + timedelta(hours=1), "STRKUSDT").inputs[3],
+            _record(AT + timedelta(hours=1), "STRKUSDT").inputs[4],
+        ),
+    )
+    saved2 = svc.observe_record(rec_same_slot, recorded_at=AT + timedelta(hours=1, seconds=35))
+    assert saved2 is not None
+    assert saved2["challenger_alerts"] == {}
+
+    # Summary reports 3 arms and build_momentum_feed stays strictly on baseline rs6!
+    summ = svc.build_summary(days=14, now=AT + timedelta(hours=2))
+    assert summ["alerts_by_arm"] == {"rs6": 0, "rotation": 0, "rs6_bw055": 1}
+    assert summ["bw055_divergent_slots"] == 1
+    assert summ["arm_performance"]["rs6_bw055"]["total"] == 1
+    assert summ["arm_performance"]["rs6"]["total"] == 0
+    feed = svc.build_momentum_feed(days=14, now=AT + timedelta(hours=2))
+    assert feed["summary"]["active_count"] == 0
