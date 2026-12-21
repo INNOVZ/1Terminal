@@ -641,3 +641,44 @@ def test_bw055_challenger_arm_runs_isolated_in_shadow_and_persists_3_arm_perform
     assert summ["arm_performance"]["rs6"]["total"] == 0
     feed = svc.build_momentum_feed(days=14, now=AT + timedelta(hours=2))
     assert feed["summary"]["active_count"] == 0
+
+
+def test_bw055_rejects_short_history_young_coins_below_200_4h_bars() -> None:
+    """`rs6_bw055` must fail closed when fewer than 200 closed 4H bars exist so `ema200_4h`
+    cannot collapse into `ema50_4h` on newly listed perpetuals."""
+    base_rec = _record(AT, "NEWCOINUSDT")
+    short_wide_4h = _wide_uptrend_4h_candles(AT, count=60)
+    short_rec = replace(
+        base_rec,
+        inputs=(
+            base_rec.inputs[0],
+            base_rec.inputs[1],
+            replace(base_rec.inputs[2], result=short_wide_4h),
+            base_rec.inputs[3],
+            base_rec.inputs[4],
+        ),
+    )
+    report = RankedST2Observer().observe(short_rec)
+    assert report["eligible_count"] == 0
+    assert report["bw055_eligible_count"] == 0
+    assert report["challenger_alerts"] == {}
+
+
+def test_bw055_burns_slot_symmetrically_with_baseline_when_pool_in_cooldown() -> None:
+    """When all eligible symbols in an 8h slot are in 48h cooldown, `rs6_bw055` must burn the
+    slot symmetrically with baseline `rs6`/`rotation` instead of staying armed for later hours."""
+    obs = RankedST2Observer()
+    first = obs.observe(_record(AT, "AAAUSDT"))
+    assert first["alerts"]["rs6"]["symbol"] == "AAAUSDT"
+    assert first["challenger_alerts"]["rs6_bw055"]["symbol"] == "AAAUSDT"
+
+    # Next 8h slot (AT + 8h): only AAAUSDT is eligible, blocked by 48h cooldown in all arms
+    cooldown_slot = obs.observe(_record(AT + timedelta(hours=8), "AAAUSDT"))
+    assert cooldown_slot["alerts"] == {}
+    assert cooldown_slot["challenger_alerts"] == {}
+
+    # One hour later in the SAME 8h slot (AT + 9h): fresh BBBUSDT arrives; both baseline and
+    # rs6_bw055 must treat the slot as already consumed for strict paired-slot symmetry.
+    later_same_slot = obs.observe(_record(AT + timedelta(hours=9), "BBBUSDT"))
+    assert later_same_slot["alerts"] == {}
+    assert later_same_slot["challenger_alerts"] == {}

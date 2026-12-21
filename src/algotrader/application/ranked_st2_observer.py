@@ -301,6 +301,7 @@ class RankedST2Observer:
 
         challenger_alerts: dict[str, object] = {}
         if wide_pool and self._used_slot_bw055 != slot:
+            self._used_slot_bw055 = slot
             self._seen_bw055 = {
                 sym: prior
                 for sym, prior in self._seen_bw055.items()
@@ -308,7 +309,6 @@ class RankedST2Observer:
             }
             wide_available = [row for row in wide_pool if row.symbol not in self._seen_bw055]
             if wide_available:
-                self._used_slot_bw055 = slot
                 wide_pick = min(wide_available, key=lambda r: (-r.rs6, r.symbol))
                 self._seen_bw055[wide_pick.symbol] = decision
                 challenger_alerts[CHALLENGER_ARM] = _format_alert(wide_pick, pool_size=len(wide_available))

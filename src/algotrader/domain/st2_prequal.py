@@ -151,10 +151,10 @@ def evaluate_st2_ohlcv_prequal(
             and bandwidth[-1] <= allow_macro_uptrend_bw_cap
             and quote_volume_24h is not None
             and quote_volume_24h >= BW055_UPTREND_MIN_VOLUME
-            and len(c4_closes_full) >= 50
+            and len(c4_closes_full) >= 200
         ):
             ema50_4h = ema(c4_closes_full[-120:], 50)[-1]
-            ema200_4h = ema(c4_closes_full, min(200, len(c4_closes_full)))[-1]
+            ema200_4h = ema(c4_closes_full, 200)[-1]
             macro_uptrend_ok = bool(hourly[-1].close > ema20_4h > ema50_4h >= ema200_4h)
         if not macro_uptrend_ok:
             return None, "compression_missing"
