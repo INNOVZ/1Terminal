@@ -53,6 +53,7 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
+from algotrader.domain.scout_shadow_ranking import rank_staged_coils, relative_strength_persistence
 from algotrader.domain.screener_policy import (
     publication_rejection_reasons,
     screening_policy_version_for,
@@ -790,8 +791,48 @@ class KineticScoutService:
                     "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
 
-        # Flush shadow receipts + grade pending T2 runners STRICTLY OUTSIDE `_scan_lock` and AFTER
-        # live publication in one bounded worker thread (reuses already-fetched 15m bars: 0 extra API calls).
+        # Build the comparison after publication using only the already-fetched candles.
+        if ignited_candidates:
+            with contextlib.suppress(Exception):
+                order = [inst.id.symbol for _, _, inst in ignited_candidates]
+                confirmed = set(trigger_bars)
+                rank_keys: dict[str, tuple[int, Decimal, Decimal, Decimal]] = {}
+                ranking_pool: list[dict[str, object]] = []
+                for rs, turnover, inst in ignited_candidates:
+                    symbol = inst.id.symbol
+                    staged_trigger = coil_triggers.get(symbol)
+                    bars_for_rank = checked_bars_15m.get(symbol)
+                    persistence = distance = None
+                    if (
+                        staged_trigger is not None
+                        and staged_trigger > 0
+                        and bars_for_rank
+                    ):
+                        persistence = relative_strength_persistence(bars_for_rank, btc_15m)
+                        if persistence is not None:
+                            distance = abs(bars_for_rank[-1].close / staged_trigger - 1)
+                            rank_keys[symbol] = (-persistence, -turnover, distance, -rs)
+                    ranking_pool.append({
+                        "symbol": symbol,
+                        "episode_id": coil_episodes[symbol].episode_id if symbol in coil_episodes else None,
+                        "confirmed_trigger": symbol in confirmed,
+                        "rs6_pp": str(rs),
+                        "turnover_acceleration": str(turnover),
+                        "persistence": persistence,
+                        "trigger_distance": str(distance) if distance is not None else None,
+                    })
+                shadow = rank_staged_coils(order, rank_keys, confirmed, MAX_IGNITION_ENRICHMENTS)
+                baseline = order[:MAX_IGNITION_ENRICHMENTS]
+                tick_result["staged_priority_shadow"] = {
+                    "policy": "scout-staged-priority-v1",
+                    "publication_enabled": False,
+                    "baseline": baseline,
+                    "challenger": shadow,
+                    "added": [s for s in shadow if s not in baseline],
+                    "displaced": [s for s in baseline if s not in shadow],
+                    "pool": ranking_pool,
+                }
+        # Flush receipts and grade pending T2 runners outside the scan lock.
         if self._shadow_experiments is not None and (
             pending_shadow_receipts or captured_bars_for_t2_grading
         ):

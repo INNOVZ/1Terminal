@@ -281,6 +281,11 @@ async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_f
     assert res["estimated_fapi_weight"] <= 300
     assert res["futures_data_calls"] <= 40
     assert deriv_calls <= 6
+    rank_receipt = res["staged_priority_shadow"]
+    assert rank_receipt["publication_enabled"] is False
+    assert rank_receipt["baseline"] == rank_receipt["challenger"] == ["OUSDT"]
+    assert rank_receipt["pool"][0]["episode_id"]
+    assert res["promoted_count"] == 0
     # Because derivatives were degraded, OUSDT must remain safely in WATCHLIST (neither promoted nor invalidated!)
     eps = watch_svc.list_episodes(now=now)
     assert len(eps) == 1 and eps[0].status is AutoWatchStatus.WATCHLIST
@@ -628,3 +633,69 @@ async def test_scout_priority_filters_and_deduplicates_before_capacity(tmp_path:
     assert fetched[:2] == ["BTCUSDT", "COILUSDT"]
     assert "MOVERUSDT" in fetched
     assert len(set(fetched)) == len(fetched) == 49
+
+
+def test_scout_shadow_ranking_persistence_and_fixed_budget_displacement() -> None:
+    """Shadow ranking preserves confirmed-trigger priority and mover slots while displacing
+    lower-priority staged coils within the 6-slot enrichment budget."""
+    from algotrader.domain.scout_shadow_ranking import (
+        rank_staged_coils,
+        relative_strength_persistence,
+    )
+
+    t0 = datetime(2026, 12, 22, 0, 0, tzinfo=UTC)
+    btc_bars = [
+        Candle(
+            opened_at=t0 + timedelta(minutes=15 * i),
+            closed_at=t0 + timedelta(minutes=15 * (i + 1)),
+            open=Decimal("100"),
+            high=Decimal("100.5"),
+            low=Decimal("99.5"),
+            close=Decimal("100"),
+            volume=Decimal("100"),
+            quote_volume=Decimal("10000"),
+            closed=True,
+        )
+        for i in range(36)
+    ]
+    # 4/4 persistent leader (+2% above BTC across all 4 hourly checks)
+    strong_bars = [
+        replace(
+            b,
+            open=Decimal("100") + Decimal("0.12") * i,
+            high=Decimal("101") + Decimal("0.12") * i,
+            low=Decimal("99.5") + Decimal("0.12") * i,
+            close=Decimal("100.2") + Decimal("0.12") * i,
+        )
+        for i, b in enumerate(btc_bars)
+    ]
+    assert relative_strength_persistence(strong_bars, btc_bars) == 4
+    # Misaligned or unclosed bars fail closed with None
+    assert relative_strength_persistence(strong_bars[:-1], btc_bars) is None
+    unclosed_last = [*strong_bars[:-1], replace(strong_bars[-1], closed=False)]
+    assert relative_strength_persistence(unclosed_last, btc_bars) is None
+
+    # 8-symbol pool > 6-slot cap:
+    # - CONF1, CONF2: confirmed triggers (keep top 2 confirmed slots, reranked among themselves)
+    # - MOVER1: non-staged mover (not in keys -> MUST stay anchored at index 2)
+    # - NOEVID: staged coil lacking persistence evidence (not in keys -> MUST stay anchored at index 4)
+    # - COIL_LOW1, COIL_LOW2 (indices 3, 5) vs COIL_HIGH1, COIL_HIGH2 (indices 6, 7):
+    #   COIL_HIGH1 & COIL_HIGH2 have stronger persistence/turnover and should displace COIL_LOW1 & COIL_LOW2!
+    baseline_order = [
+        "CONF1", "CONF2", "MOVER1", "COIL_LOW1", "NOEVID", "COIL_LOW2", "COIL_HIGH1", "COIL_HIGH2",
+    ]
+    confirmed = {"CONF1", "CONF2"}
+    keys = {
+        "CONF1": (-2, Decimal("-1.5"), Decimal("0.010"), Decimal("-3.0")),
+        "CONF2": (-4, Decimal("-2.0"), Decimal("0.005"), Decimal("-2.5")),
+        "COIL_LOW1": (-1, Decimal("-1.4"), Decimal("0.020"), Decimal("-5.0")),
+        "COIL_LOW2": (-2, Decimal("-1.5"), Decimal("0.015"), Decimal("-4.0")),
+        "COIL_HIGH1": (-4, Decimal("-2.5"), Decimal("0.004"), Decimal("-2.0")),
+        "COIL_HIGH2": (-4, Decimal("-1.8"), Decimal("0.006"), Decimal("-2.2")),
+    }
+    challenger = rank_staged_coils(baseline_order, keys, confirmed, limit=6)
+    assert challenger == ["CONF2", "CONF1", "MOVER1", "COIL_HIGH1", "NOEVID", "COIL_HIGH2"]
+    assert challenger[2] == "MOVER1"
+    assert challenger[4] == "NOEVID"
+    assert [s for s in challenger if s not in baseline_order[:6]] == ["COIL_HIGH1", "COIL_HIGH2"]
+    assert [s for s in baseline_order[:6] if s not in challenger] == ["COIL_LOW1", "COIL_LOW2"]
