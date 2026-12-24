@@ -24,7 +24,12 @@ from uuid import uuid4
 
 from algotrader.application.auto_watchlist_service import AutoWatchlistService
 from algotrader.application.crypto_screener import CryptoOpportunityScreener
-from algotrader.application.scan_recording import MacroContextSource
+from algotrader.application.scan_recording import (
+    CallTape,
+    MacroContextSource,
+    RecordingMacroProvider,
+    screening_configuration,
+)
 from algotrader.application.shadow_experiments_service import (
     T2_ENROLLMENT_KEY,
     ShadowExperimentsService,
@@ -53,6 +58,7 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
 from algotrader.domain.radar_insights import radar_quote_snapshot, record_radar_publication
+from algotrader.domain.scan_observations import ScanDecisionJournal
 from algotrader.domain.scout_shadow_ranking import rank_staged_coils, relative_strength_persistence
 from algotrader.domain.screener_policy import (
     publication_rejection_reasons,
@@ -60,6 +66,7 @@ from algotrader.domain.screener_policy import (
 )
 from algotrader.domain.shadow_experiments import evaluate_momentum_emerging_g2_shadow
 from algotrader.domain.spot_lead import SpotLeadEvidence, assess_spot_lead
+from algotrader.infrastructure.scout_evidence import CAPTURE_KEY
 
 SCOUT_MAX_SYMBOLS = 48
 MAX_IGNITION_ENRICHMENTS = 6
@@ -76,10 +83,12 @@ class _SubsetScoutMarket:
         inner: MarketDataPort,
         selected: Sequence[Instrument],
         quotes_by_symbol: dict[str, Quote],
+        candle_evidence: list[dict[str, Any]] | None = None,
     ) -> None:
         self._inner = inner
         self._selected = tuple(selected)
         self._quotes_by_symbol = quotes_by_symbol
+        self._candle_evidence = candle_evidence
         self.venue: Venue = getattr(inner, "venue", Venue.BINANCE_USDM)
 
     async def instruments(self) -> Sequence[Instrument]:
@@ -93,7 +102,12 @@ class _SubsetScoutMarket:
         ]
 
     async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
-        return await self._inner.candles(instrument, interval, limit)
+        bars = await self._inner.candles(instrument, interval, limit)
+        if self._candle_evidence is not None:
+            self._candle_evidence.append({
+                "symbol": instrument.id.symbol, "interval": interval, "limit": limit, "bars": bars,
+            })
+        return bars
 
 
 class _ScoutDerivatives:
@@ -207,6 +221,12 @@ class KineticScoutService:
 
         pending_shadow_receipts: list[dict[str, Any]] = []
         captured_bars_for_t2_grading: dict[str, Sequence[Candle]] = {}
+        capture_h1 = self._settings.scout_h1_evidence_capture_enabled
+        prefilter_books: dict[str, Quote] = {}
+        scout_features_by_symbol: dict[str, Any] = {}
+        deep_candles: list[dict[str, Any]] = []
+        deep_evidence: dict[str, Any] | None = None
+        graduation_checks: dict[str, Any] = {}
         tick_result: dict[str, Any]
         async with self._scan_lock:
             all_insts = await asyncio.wait_for(self._market.instruments(), timeout=6.0)
@@ -313,6 +333,12 @@ class KineticScoutService:
                     seen_ids.add(inst.id.symbol)
                     chosen_insts.append(inst)
 
+            if capture_h1:
+                prefilter_books = {
+                    inst.id.symbol: quotes_by_sym[inst.id.symbol]
+                    for inst in (btc_inst, *chosen_insts) if inst.id.symbol in quotes_by_sym
+                }
+
             # 2. Fetch 97 x 15m candles (weight = 1 per symbol since limit < 100) and slice 96 closed bars
             sem_15m = asyncio.Semaphore(10)
             ignited_candidates: list[tuple[Decimal, Decimal, Instrument]] = []
@@ -341,6 +367,8 @@ class KineticScoutService:
                         est_weight += 1 if req_limit < 100 else 2
                         self._seen_at[inst.id.symbol] = ref_now
                         feats = scout_features(bars[-96:], btc_15m, ref_now)
+                        if capture_h1:
+                            scout_features_by_symbol[inst.id.symbol] = feats
                         if not feats.get("available"):
                             blocked_reasons["unavailable_15m_features"] += 1
                             return
@@ -452,17 +480,22 @@ class KineticScoutService:
                     "blocked_reasons": dict(blocked_reasons),
                     "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
+                if capture_h1:
+                    tick_result["scan_id"] = f"scout-{uuid4()}"
             else:
                 # 3. Evaluate ONLY the <= 6 ignited symbols + BTC through full 5/5 Stage-1 + Stage-2 Screener
                 subset_insts = [btc_inst, *top_ignited]
                 decision_now = ref_now
+                refreshed: Sequence[Quote] = ()
                 if self._settings.coil_trigger_15m_enabled or self._settings.coil_trigger_15m_futures_hold_enabled:
                     # The 48-symbol prefilter may take time; re-check public quotes for the bounded deep pool.
                     est_weight += 55
                     refreshed = await asyncio.wait_for(self._market.quotes(subset_insts),timeout=6)
                     quotes_by_sym.update({q.instrument_id.symbol:q for q in refreshed})
                     decision_now = self._live_now()
-                subset_market = _SubsetScoutMarket(self._market, subset_insts, quotes_by_sym)
+                subset_market = _SubsetScoutMarket(
+                    self._market, subset_insts, quotes_by_sym, deep_candles if capture_h1 else None,
+                )
                 v33_settings = self._settings.model_copy(update={
                     "kinetic_ignition_v33_enabled": True,
                     # BTC is fetched as a benchmark, never an extra seventh deep candidate.
@@ -471,13 +504,19 @@ class KineticScoutService:
                 async def decision_clock(_instrument: Instrument | None) -> datetime:
                     return self._live_now()
 
+                journal = ScanDecisionJournal(defer_serialization=True) if capture_h1 else None
+                macro_tape = CallTape() if capture_h1 and self._macro_provider is not None else None
+                macro_provider = self._macro_provider
+                if macro_tape is not None and macro_provider is not None:
+                    macro_provider = RecordingMacroProvider(macro_provider, macro_tape)
                 screener = CryptoOpportunityScreener(
                     v33_settings,
-                    self._macro_provider,
+                    macro_provider,
                     evaluated_at=decision_now,
                     feature_contract="discovery_v2",
                     coil_trigger_context=trigger_context,
                     recovery_clock=decision_clock,
+                    journal=journal,
                 )
                 ranked_24h = sorted(
                     (
@@ -567,6 +606,12 @@ class KineticScoutService:
                             use_breakout_shelf_stop=True,
                             include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
                         )
+                        if capture_h1:
+                            graduation_checks[sym] = {
+                                "at": grad_now, "book": q_cur,
+                                "spot_evidence": spot_ev.as_dict() if spot_ev is not None else None,
+                                "result": "rejected" if grad_opp is None else "graduated_before_publication",
+                            }
                         if grad_opp is None:
                             if not q_cur.is_fresh_at(grad_now, max_age_seconds=60):
                                 blocked_reasons["stale_quote"] += 1
@@ -581,6 +626,8 @@ class KineticScoutService:
                             quote=q_cur,
                             reference_at=grad_now,
                         )
+                        if capture_h1:
+                            graduation_checks[sym]["publication_rejections"] = rej
                         if not rej:
                             published_at = max(published_at, grad_now)
                             eligible_opps.append(grad_opp)
@@ -734,6 +781,40 @@ class KineticScoutService:
                 if promoted_dicts and self._on_promoted is not None:
                     await self._on_promoted(promoted_dicts, published_at, scan_id)
 
+                if capture_h1:
+                    deep_evidence = {
+                        "decision_at": decision_now,
+                        "publication_at": published_at,
+                        "configuration": screening_configuration(v33_settings),
+                        "macro_calls": macro_tape.calls if macro_tape is not None else [],
+                        "top10": sorted(live_top10),
+                        "refreshed_quotes": refreshed,
+                        "effective_quotes": {
+                            inst.id.symbol: quotes_by_sym.get(inst.id.symbol) for inst in subset_insts
+                        },
+                        "derivatives": {
+                            inst.id.symbol: current_derivatives.snapshots.get(inst.id) for inst in top_ignited
+                        },
+                        "candles": deep_candles,
+                        "journal": journal.events if journal is not None else [],
+                        "scan_counts": dict(screener.scan_counts),
+                        "opportunities": [{
+                            "symbol": opp.instrument.id.symbol, "lane": opp.publication_lane,
+                            "evaluated_at": opp.evaluated_at, "setup_label": opp.setup_label.value,
+                            "checklist": opp.checklist, "entry": opp.suggested_entry,
+                            "stop": opp.suggested_stop, "targets": opp.suggested_targets,
+                            "graduation": (opp.coil_graduation_evidence.as_dict()
+                                           if opp.coil_graduation_evidence is not None else None),
+                        } for opp in eligible_opps],
+                        "published": [{
+                            key: p[key] for key in (
+                                "symbol", "radar_signal", "radar_quote", "suggested_entry",
+                                "suggested_stop", "suggested_targets", "staging_episode_id",
+                            ) if key in p
+                        } for p in promoted_dicts],
+                        "graduation_checks": graduation_checks,
+                    }
+
                 if self._shadow_experiments is not None and promoted_dicts:
                     for p in promoted_dicts:
                         if str(p.get("direction", "long")).lower() != "long":
@@ -791,6 +872,37 @@ class KineticScoutService:
                     "coil_capacity_deferred": max(0,len(coil_symbols)-SCOUT_MAX_SYMBOLS),
                 }
 
+        # Keep raw references here. The scheduler serializes them off-thread, outside the scan lock.
+        if capture_h1:
+            tick_result[CAPTURE_KEY] = {
+                "anchor_at": ref_now,
+                "policy_version": screening_policy_version_for(self._settings),
+                "hold_enabled": self._settings.coil_trigger_15m_futures_hold_enabled,
+                "shelf_stop_enabled": self._settings.coil_trigger_15m_shelf_stop_enabled,
+                "benchmark": btc_inst,
+                "benchmark_candles_15m": btc_15m,
+                "checked_instruments": chosen_insts,
+                "candles_15m": checked_bars_15m,
+                "prefilter_quotes": prefilter_books,
+                "rank_tickers": [
+                    (q.instrument_id.symbol, q.instrument_id.venue.value, q.price_change_pct_24h,
+                     q.quote_volume_24h, q.ticker_observed_at or q.observed_at)
+                    for q in quotes_raw if q.price_change_pct_24h is not None
+                ],
+                "features_15m": scout_features_by_symbol,
+                "staged": {
+                    s: {
+                        "episode_id": ep.episode_id, "setup_label": ep.setup_label,
+                        "published_at": ep.published_at, "expires_at": ep.expires_at,
+                        "trigger": ep.trigger_price, "entry": ep.entry_price, "stop": ep.stop_price,
+                        "targets": (ep.target_1, ep.target_2, ep.target_3),
+                    } for s, ep in coil_episodes.items() if s in prefilter_books or s in checked_bars_15m
+                },
+                "confirmed_triggers": sorted(trigger_bars),
+                "ignition_order": [inst.id.symbol for _, _, inst in ignited_candidates],
+                "baseline_enrichments": [inst.id.symbol for inst in top_ignited],
+                "deep": deep_evidence,
+            }
         # Build the comparison after publication using only the already-fetched candles.
         if ignited_candidates:
             with contextlib.suppress(Exception):

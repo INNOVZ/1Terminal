@@ -73,6 +73,12 @@ from algotrader.infrastructure.persistence import atomic_write_json
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
 from algotrader.infrastructure.runtime import Runtime, build_runtime
 from algotrader.infrastructure.scan_archive import LocalScanArchive
+from algotrader.infrastructure.scout_evidence import (
+    CAPTURE_KEY,
+    SCHEMA,
+    scout_slot,
+    write_scout_evidence,
+)
 from algotrader.infrastructure.telegram_alerts import TelegramAlertStore
 from algotrader.infrastructure.top_gainer_short_watch import TopGainerShortWatchStore
 
@@ -1856,10 +1862,26 @@ async def _merge_scout_promotions(
     return accepted, dict(blocked)
 
 
-def _persist_scout_receipt(directory: Path, when: datetime, receipt: dict[str, Any]) -> None:
-    # Fixed seven-day ring, with four possible slots per hour.
-    bucket = (int(when.timestamp()) // 900) % (7 * 24 * 4)
-    payload = {"schema": "atlas-scout-slot-v1", "scheduled_at": when.isoformat(), **receipt}
+def _persist_scout_receipt(
+    directory: Path, when: datetime, receipt: dict[str, Any], capture_enabled: bool = False,
+) -> None:
+    bucket = scout_slot(when)
+    payload = {
+        "schema": "atlas-scout-slot-v1", "scheduled_at": when.isoformat(),
+        **{key: value for key, value in receipt.items() if key != CAPTURE_KEY},
+    }
+    if capture_enabled:
+        evidence = receipt.get(CAPTURE_KEY)
+        scan_id = receipt.get("scan_id")
+        if isinstance(evidence, dict) and isinstance(scan_id, str):
+            try:
+                payload["h1_evidence"] = write_scout_evidence(
+                    directory.parent / "scout-evidence", when, scan_id, evidence,
+                )
+            except (OSError, TypeError, ValueError) as exc:
+                payload["h1_evidence"] = {"schema": SCHEMA, "status": "failed", "reason": type(exc).__name__}
+        else:
+            payload["h1_evidence"] = {"schema": SCHEMA, "status": "unavailable", "reason": receipt.get("status")}
     atomic_write_json(directory / f"{bucket:03d}.json", payload)
 
 
@@ -1961,6 +1983,7 @@ async def _kinetic_scout_loop() -> None:
                     runtime.settings.research_archive_dir / "scout-receipts",
                     scheduled_at,
                     receipt,
+                    runtime.settings.scout_h1_evidence_capture_enabled,
                 )
             await _refresh_auto_watchlist_on_15m_tick(runtime)
         except asyncio.CancelledError:

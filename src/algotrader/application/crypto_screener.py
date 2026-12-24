@@ -268,7 +268,9 @@ class CryptoOpportunityScreener:
 
     def _note(self, symbol: str, stage: str, reason: str, **details: object) -> None:
         if self._journal is not None:
-            values = json.loads(json.dumps(details, default=str, allow_nan=False))
+            values = details if self._journal.defer_serialization else json.loads(
+                json.dumps(details, default=str, allow_nan=False)
+            )
             self._journal.note(symbol, stage, reason, **values)
 
     def _additional_probe_priority(self, symbol: str) -> Decimal:

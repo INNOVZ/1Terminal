@@ -36,6 +36,7 @@ SCHEMA_VERSION = 1
 class ScanDecisionJournal:
     events: list[dict[str, Any]] = field(default_factory=list)
     cohort: tuple[Instrument, ...] = ()
+    defer_serialization: bool = False
 
     def note(self, symbol: str, stage: str, reason: str, **details: Any) -> None:
         self.events.append({"symbol": symbol, "stage": stage, "reason": reason, **details})

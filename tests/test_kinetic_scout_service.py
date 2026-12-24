@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,6 +21,10 @@ from algotrader.application.kinetic_scout_service import (
 )
 from algotrader.config import Settings
 from algotrader.domain.auto_watchlist import AutoWatchStatus
+from algotrader.domain.coil_graduation import (
+    confirmed_coil_cross_and_hold,
+    resolve_breakout_shelf_stop,
+)
 from algotrader.domain.models import (
     AssetClass,
     Candle,
@@ -30,7 +35,9 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
+from algotrader.domain.scan_observations import decode_value
 from algotrader.domain.screener_policy import screening_policy_version_for
+from algotrader.infrastructure.scout_evidence import CAPTURE_KEY, read_scout_evidence
 from tests.test_coil_graduation_challenger import _deriv, _make_hold_bars, _staged_episode
 from tests.test_kinetic_readiness import _make_opp
 
@@ -269,7 +276,10 @@ async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_f
 
     mkt = DegradedMarket()
     svc = KineticScoutService(
-        settings=Settings(_env_file=None, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True),
+        settings=Settings(
+            _env_file=None, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
+            scout_h1_evidence_capture_enabled=True,
+        ),
         market=mkt,
         derivatives=mkt,
         macro_provider=DummyMacro(),
@@ -286,6 +296,13 @@ async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_f
     assert rank_receipt["baseline"] == rank_receipt["challenger"] == ["OUSDT"]
     assert rank_receipt["pool"][0]["episode_id"]
     assert res["promoted_count"] == 0
+    receipt_dir = tmp_path / "scout-receipts"
+    portal._persist_scout_receipt(receipt_dir, now, res, True)
+    [slot] = receipt_dir.glob("*.json")
+    capture = read_scout_evidence(tmp_path / "scout-evidence", json.loads(slot.read_text()))["evidence"]
+    [macro_call] = capture["deep"]["macro_calls"]
+    assert decode_value(macro_call).result == MacroSentimentContext(observed_at=now)
+    assert capture["deep"]["journal"]
     # Because derivatives were degraded, OUSDT must remain safely in WATCHLIST (neither promoted nor invalidated!)
     eps = watch_svc.list_episodes(now=now)
     assert len(eps) == 1 and eps[0].status is AutoWatchStatus.WATCHLIST
@@ -503,12 +520,14 @@ class _ScoutFixtureMarket:
         self.instruments_by_symbol = {symbol: _inst(symbol) for symbol in ["BTCUSDT", *symbols]}
         self.confirming = confirming
         self.candle_calls: list[tuple[str, str, int]] = []
+        self.quote_calls: list[tuple[str, ...]] = []
         self.derivatives_calls = 0
 
     async def instruments(self) -> list[Instrument]:
         return list(self.instruments_by_symbol.values())
 
     async def quotes(self, instruments: list[Instrument]) -> list[Quote]:
+        self.quote_calls.append(tuple(inst.id.symbol for inst in instruments))
         return [
             Quote(
                 inst.id, Decimal("1.0089"), Decimal("1.0091"), Decimal("1.009"), Decimal("5000000"),
@@ -532,8 +551,9 @@ class _ScoutFixtureMarket:
 
 
 @pytest.mark.parametrize("fresh", ["passed", "failed", "missing", "stale"])
+@pytest.mark.parametrize("capture", [False, True])
 async def test_scout_frozen_graduation_requires_current_gates_through_publication(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fresh: str, capture: bool,
 ) -> None:
     now = datetime(2026, 12, 12, 13, 6, tzinfo=UTC)
     symbol = "COILUSDT"
@@ -541,6 +561,7 @@ async def test_scout_frozen_graduation_requires_current_gates_through_publicatio
     state_db = tmp_path / "atlas.sqlite3"
     settings = Settings(
         _env_file=None, state_db_path=state_db, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
+        scout_h1_evidence_capture_enabled=capture,
         coil_trigger_15m_futures_hold_enabled=True, coil_trigger_15m_shelf_stop_enabled=True,
     )
     ledger = AutoWatchlistService(state_db)
@@ -557,9 +578,13 @@ async def test_scout_frozen_graduation_requires_current_gates_through_publicatio
     class ScreenBoundary:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.scan_counts = {"stage2_derivatives_attempted": 1}
+            self.journal = kwargs.get("journal")
 
         async def screen(self, _market: Any, *, derivatives_port: Any, **kwargs: Any) -> list[Any]:
+            await _market.candles(current.instrument, "4h", 90)
             await derivatives_port.derivatives_snapshot(current.instrument)
+            if self.journal is not None:
+                self.journal.note(symbol, "accumulation_gates", fresh, enriched=True, inputs={"ret24": Decimal("0.01")})
             return [] if fresh == "missing" else [current]
 
     monkeypatch.chdir(tmp_path)
@@ -582,6 +607,57 @@ async def test_scout_frozen_graduation_requires_current_gates_through_publicatio
     receipt = await service.run_scheduled_tick(scheduled_at=now)
     assert receipt["confirmed_crosses"] == 1
     assert market.derivatives_calls == 1
+    assert market.quote_calls == [("BTCUSDT", symbol), ("BTCUSDT", symbol)]
+    assert market.candle_calls == [
+        ("BTCUSDT", "15m", 97), (symbol, "15m", 97),
+        (symbol, "4h", 90),
+        *([(symbol, "1h", 250)] if fresh == "passed" else []),
+    ]
+    assert not service._scan_lock.locked()
+    receipt_directory = tmp_path / "scout-receipts"
+    portal._persist_scout_receipt(receipt_directory, now, receipt, capture)
+    [saved_file] = receipt_directory.glob("*.json")
+    saved_receipt = json.loads(saved_file.read_text())
+    assert CAPTURE_KEY not in saved_receipt
+    if capture:
+        archive = read_scout_evidence(tmp_path / "scout-evidence", saved_receipt)
+        evidence = archive["evidence"]
+        assert archive["publication_enabled"] is False
+        assert evidence["baseline_enrichments"] == [symbol]
+        assert evidence["staged"][symbol]["episode_id"] == staged.episode_id
+        columns = archive["candle_columns"]
+        times = {"opened_at", "closed_at"}
+        bars = [
+            Candle(**{
+                key: datetime.fromisoformat(value) if key in times else value if key == "closed" else Decimal(value)
+                for key, value in zip(columns, row, strict=True)
+            }) for row in evidence["candles_15m"][symbol]
+        ]
+        assert staged.trigger_price is not None
+        assert confirmed_coil_cross_and_hold(bars, staged.trigger_price, now=now)
+        deep = evidence["deep"]
+        assert deep["top10"] == []
+        book = decode_value(deep["effective_quotes"][symbol])
+        assert book.ask == Decimal("1.0091")
+        assert decode_value(deep["derivatives"][symbol]) == _deriv(now)
+        [deep_candle_read] = deep["candles"]
+        assert deep_candle_read["interval"] == "4h"
+        assert deep_candle_read["symbol"] == symbol
+        assert len(deep_candle_read["bars"]) == 96
+        assert deep["journal"][0]["inputs"]["ret24"] == "0.01"
+        assert bool(deep["published"]) is (fresh == "passed")
+        if fresh == "passed":
+            assert resolve_breakout_shelf_stop(
+                bars, entry=book.ask, tick_size=staged.tick_size, fallback_stop=staged.stop_price,
+            ) is not None
+        elif fresh == "missing":
+            assert deep["opportunities"] == []
+        else:
+            [opportunity] = deep["opportunities"]
+            assert opportunity["checklist"][0][1] is (fresh != "failed")
+    else:
+        assert "h1_evidence" not in saved_receipt
+        assert not (tmp_path / "scout-evidence").exists()
     _, projection = portal._project_public_screener_state(settings, now=now)
     [record] = ledger.list_episodes(now=now)
     assert record.episode_id == staged.episode_id
@@ -596,6 +672,58 @@ async def test_scout_frozen_graduation_requires_current_gates_through_publicatio
         assert receipt["blocked_reasons"]["current_graduation_gates_unverified"] == 1
         assert projection["opportunities"] == []
         assert record.status is AutoWatchStatus.WATCHLIST
+
+
+async def test_h1_capture_keeps_zero_ignition_evidence_and_reports_write_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 24, 13, 6, tzinfo=UTC)
+    symbols = [f"ALT{i}USDT" for i in range(50)]
+    market = _ScoutFixtureMarket(now, symbols)
+    settings = Settings(_env_file=None, scout_h1_evidence_capture_enabled=True)
+    service = KineticScoutService(
+        settings=settings, market=market, derivatives=market, macro_provider=None,
+        auto_watchlist=AutoWatchlistService(tmp_path / "atlas.sqlite3"),
+        scan_lock=asyncio.Lock(), clock=lambda: now,
+    )
+    receipt = await service.run_scheduled_tick(scheduled_at=now)
+    assert receipt["scouted_count"] == 48
+    assert len(market.candle_calls) == 49
+    assert len(market.quote_calls) == 1
+    assert market.derivatives_calls == 0
+    assert receipt["ignited_count"] == receipt["promoted_count"] == 0
+
+    receipt_dir = tmp_path / "scout-receipts"
+    portal._persist_scout_receipt(receipt_dir, now, receipt, True)
+    [slot] = receipt_dir.glob("*.json")
+    saved = json.loads(slot.read_text())
+    evidence_dir = tmp_path / "scout-evidence"
+    evidence = read_scout_evidence(evidence_dir, saved)["evidence"]
+    assert len(evidence["candles_15m"]) == 48
+    assert len(evidence["rank_tickers"]) == 51
+    assert evidence["baseline_enrichments"] == []
+    assert evidence["deep"] is None
+
+    next_week = now + timedelta(days=7)
+    next_receipt = {**receipt, "scheduled_at": next_week.isoformat(), "scan_id": "scout-next-week"}
+    portal._persist_scout_receipt(receipt_dir, next_week, next_receipt, True)
+    assert len(list(evidence_dir.glob("*.gz"))) == 1
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        read_scout_evidence(evidence_dir, saved)
+    assert read_scout_evidence(evidence_dir, json.loads(slot.read_text()))["scan_id"] == "scout-next-week"
+
+    def broken_disk(*_args: Any) -> None:
+        raise OSError("test write failure")
+
+    monkeypatch.setattr(portal, "write_scout_evidence", broken_disk)
+    portal._persist_scout_receipt(receipt_dir, next_week, next_receipt, True)
+    failed = json.loads(slot.read_text())
+    assert failed["h1_evidence"]["status"] == "failed"
+    assert failed["status"] == "ok"
+    assert failed["promoted_count"] == 0
+    assert CAPTURE_KEY not in failed
+    with pytest.raises(ValueError, match="unavailable"):
+        read_scout_evidence(evidence_dir, failed)
 
 
 async def test_scout_priority_filters_and_deduplicates_before_capacity(tmp_path: Path) -> None:
