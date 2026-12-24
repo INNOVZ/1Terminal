@@ -1096,7 +1096,17 @@ def test_t2_grading_reuses_unchanged_scheduled_scout_fetches(
     quotes: list[Quote] = [
         Quote(instrument_id=insts[0].id, bid=D("100000"), ask=D("100000"), last=D("100000"), quote_volume_24h=D("5000000000"), price_change_pct_24h=D("0.5"), observed_at=tick_now),
         Quote(instrument_id=insts[1].id, bid=D("1.0"), ask=D("1.0"), last=D("1.0"), quote_volume_24h=D("2000000"), price_change_pct_24h=D("2.0"), observed_at=tick_now),
-        Quote(instrument_id=insts[2].id, bid=D("120.0"), ask=D("120.0"), last=D("120.0"), quote_volume_24h=D("5000000"), price_change_pct_24h=D("15.0"), observed_at=tick_now),
+        Quote(
+            instrument_id=insts[2].id,
+            bid=D("120.0"),
+            ask=D("120.0"),
+            last=D("120.0"),
+            high_24h=D("122.0"),
+            low_24h=D("100.0"),
+            quote_volume_24h=D("5000000"),
+            price_change_pct_24h=D("8.5"),
+            observed_at=tick_now,
+        ),
     ]
     thin_symbol = "THINUSDT"
     thin = Instrument(
