@@ -16,10 +16,13 @@ import { formatCandidatePrice } from "../../components/CandidateSidebar";
 import { emitCandidateSnapshot } from "../../lib/candidateNotificationRuntime";
 import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsights";
 import {
+  filterActiveWatchEpisodes,
   filterResolvedEpisodes,
+  isArmedOrRadarWatchEpisode,
   isUntriggeredWatchlistCancellation,
   resolveOutcomeDisplay,
   resolveRadarLineage,
+  type ActiveWatchFilter,
   type ResolvedLedgerFilter,
 } from "../../lib/autoWatchLedger";
 
@@ -201,7 +204,7 @@ export default function AutoWatchlistSection({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [subTab, setSubTab] = useState<"active" | "resolved" | "analytics">("active");
-  const [activeFilter, setActiveFilter] = useState<"ACTIONABLE" | "ALL" | "MONITORING">("ACTIONABLE");
+  const [activeFilter, setActiveFilter] = useState<ActiveWatchFilter>("ARMED");
   const [days, setDays] = useState<number>(14);
   const [resolvedFilter, setResolvedFilter] = useState<ResolvedLedgerFilter>("EXECUTED");
   const [liveQuotes, setLiveQuotes] = useState<Record<string, RadarQuote>>({});
@@ -354,20 +357,9 @@ export default function AutoWatchlistSection({
   const summary = data?.summary;
   const activeList = data?.active ?? [];
   const resolvedList = data?.resolved ?? [];
-  const isActionableEpisode = (ep: AutoWatchEpisode): boolean => {
-    if (ep.radar_presence === "ON_RADAR") return true;
-    const readiness = ep.watchlist_readiness;
-    if (!readiness) return true;
-    return readiness.watch_stage === "ARMED_G2_CONFIRMATION" && !readiness.low_post_trigger_payoff;
-  };
-  const actionableActiveList = activeList.filter(isActionableEpisode);
-  const monitoringActiveList = activeList.filter((ep) => !isActionableEpisode(ep));
-  const displayedActiveList =
-    activeFilter === "ALL"
-      ? activeList
-      : activeFilter === "MONITORING"
-        ? monitoringActiveList
-        : actionableActiveList;
+  const armedActiveList = activeList.filter(isArmedOrRadarWatchEpisode);
+  const monitoringActiveList = activeList.filter((ep) => !isArmedOrRadarWatchEpisode(ep));
+  const displayedActiveList = filterActiveWatchEpisodes(activeList, activeFilter);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -710,8 +702,8 @@ export default function AutoWatchlistSection({
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
               {[
                 {
-                  id: "ACTIONABLE" as const,
-                  label: `Actionable (5/5 + G2 ≥ 1:1) (${actionableActiveList.length})`,
+                  id: "ARMED" as const,
+                  label: `Armed G2 + 5/5 (${armedActiveList.length})`,
                 },
                 {
                   id: "ALL" as const,
@@ -719,7 +711,7 @@ export default function AutoWatchlistSection({
                 },
                 {
                   id: "MONITORING" as const,
-                  label: `Low-Payoff / Monitoring (${monitoringActiveList.length})`,
+                  label: `Monitoring Only (${monitoringActiveList.length})`,
                 },
               ].map((opt) => {
                 const isSelected = activeFilter === opt.id;
@@ -776,9 +768,9 @@ export default function AutoWatchlistSection({
               }}
             >
               <div>
-                No active 5/5 Radar or G2 ≥ 1:1 payoff setups right now —{" "}
+                No active 5/5 Radar or Armed G2 coils right now —{" "}
                 <strong style={{ color: C.yellow }}>{monitoringActiveList.length}</strong>{" "}
-                low-payoff (&lt; 1:1) / monitoring-only coil{monitoringActiveList.length === 1 ? "" : "s"} hidden by default.
+                monitoring-only setup{monitoringActiveList.length === 1 ? "" : "s"} in the secondary tab.
               </div>
               <button
                 type="button"
@@ -1036,6 +1028,11 @@ export default function AutoWatchlistSection({
                     )}
                     {readiness && !onRadar && readiness.post_trigger_t1_rr_net !== null && (
                       <span
+                        title={
+                          readiness.low_post_trigger_payoff
+                            ? "Diagnostic staging R:R only (does not hide armed G2 coils or alter Scout eligibility; activation shelf stop recalculates R:R on 15m graduation)."
+                            : "Diagnostic post-trigger T1 net R:R after 24 bps friction."
+                        }
                         style={{
                           padding: "2px 6px",
                           borderRadius: "4px",
@@ -1047,7 +1044,7 @@ export default function AutoWatchlistSection({
                         }}
                       >
                         Trig→T1 Net R:R {readiness.post_trigger_t1_rr_net.toFixed(2)}:1
-                        {readiness.low_post_trigger_payoff ? " (tight)" : ""}
+                        {readiness.low_post_trigger_payoff ? " (tight staging)" : ""}
                       </span>
                     )}
                     {ep.eviction_reason && !onRadar && (

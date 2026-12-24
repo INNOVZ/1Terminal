@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  filterActiveWatchEpisodes,
   filterResolvedEpisodes,
+  isArmedOrRadarWatchEpisode,
   isUntriggeredWatchlistCancellation,
   resolveOutcomeDisplay,
   resolveRadarLineage,
@@ -136,5 +138,60 @@ test("displays clean outcome badges and Graduated (G2) Radar lineage", () => {
     label: "Evicted",
     tone: "muted",
   });
+});
+
+test("Phase 0 active Watchlist filter preserves thin-but-armed G2 coils and isolates Monitoring Only", () => {
+  const activeFixtures = [
+    {
+      symbol: "KAIAUSDT",
+      radar_presence: "ON_RADAR",
+      watchlist_readiness: { watch_stage: "ON_RADAR", low_post_trigger_payoff: false },
+    },
+    {
+      symbol: "HYPEUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", low_post_trigger_payoff: false },
+    },
+    {
+      symbol: "ENAUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", low_post_trigger_payoff: true },
+    },
+    {
+      symbol: "KERNELUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "MONITORING_ONLY", low_post_trigger_payoff: true },
+    },
+    {
+      symbol: "TAOUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "MONITORING_ONLY", low_post_trigger_payoff: false },
+    },
+    {
+      symbol: "LEGACYUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: null,
+    },
+  ];
+
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[0]), true);
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[1]), true);
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[2]), true);
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[3]), false);
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[4]), false);
+  assert.equal(isArmedOrRadarWatchEpisode(activeFixtures[5]), true);
+
+  assert.deepEqual(
+    filterActiveWatchEpisodes(activeFixtures, "ARMED").map((e) => e.symbol),
+    ["KAIAUSDT", "HYPEUSDT", "ENAUSDT", "LEGACYUSDT"],
+  );
+  assert.deepEqual(
+    filterActiveWatchEpisodes(activeFixtures, "MONITORING").map((e) => e.symbol),
+    ["KERNELUSDT", "TAOUSDT"],
+  );
+  assert.deepEqual(
+    filterActiveWatchEpisodes(activeFixtures, "ALL").map((e) => e.symbol),
+    ["KAIAUSDT", "HYPEUSDT", "ENAUSDT", "KERNELUSDT", "TAOUSDT", "LEGACYUSDT"],
+  );
 });
 

@@ -14,6 +14,47 @@ export type ResolvedLedgerFilter =
   | "STAGING_CANCELLED"
   | "ALL";
 
+export type ActiveWatchFilter = "ARMED" | "ALL" | "MONITORING";
+
+export interface ActiveWatchEpisodeLike {
+  radar_presence: string;
+  watchlist_readiness?: {
+    watch_stage?: string | null;
+    low_post_trigger_payoff?: boolean | null;
+  } | null;
+}
+
+/**
+ * Display-only Watchlist view classifier (Phase 0):
+ * Keeps live 5/5 Radar episodes and ALL Armed G2 coils visible by default —
+ * explicitly preserving thin-staging-payoff G2 coils that remain Scout-eligible —
+ * while routing non-G2 Monitoring-Only cards to the secondary Monitoring tab.
+ * Never alters backend admission, Scout eligibility, or 5/5 gates.
+ */
+export function isArmedOrRadarWatchEpisode(ep: ActiveWatchEpisodeLike): boolean {
+  if (ep.radar_presence === "ON_RADAR") {
+    return true;
+  }
+  const readiness = ep.watchlist_readiness;
+  if (!readiness || !readiness.watch_stage) {
+    return true;
+  }
+  return readiness.watch_stage === "ARMED_G2_CONFIRMATION";
+}
+
+export function filterActiveWatchEpisodes<T extends ActiveWatchEpisodeLike>(
+  list: readonly T[],
+  filter: ActiveWatchFilter,
+): T[] {
+  if (filter === "ALL") {
+    return [...list];
+  }
+  if (filter === "MONITORING") {
+    return list.filter((ep) => !isArmedOrRadarWatchEpisode(ep));
+  }
+  return list.filter((ep) => isArmedOrRadarWatchEpisode(ep));
+}
+
 export interface ResolvedEpisodeLike {
   status: string;
   radar_presence: string;
