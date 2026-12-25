@@ -39,14 +39,17 @@ from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
 from algotrader.domain.coil_graduation import (
     COIL_FAMILIES,
     EXTENDED_COIL_FAMILIES,
+    MAX_HOLD_EXTENSION_RATIO,
     RECOVERY_GRADUATION_FAMILIES,
     confirmed_coil_cross,
     confirmed_coil_cross_and_hold,
     graduate_staged_episode_futures,
+    has_graduatable_trigger_room,
     is_graduation_label_compatible,
 )
 from algotrader.domain.crypto_screener_models import ScreenerMode, SetupLabel
 from algotrader.domain.discovery_selection import scout_features, scout_selection
+from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
 from algotrader.domain.models import (
     Candle,
     DerivativesSnapshot,
@@ -307,7 +310,16 @@ class KineticScoutService:
                     or ep.trigger_price <= 0
                 ):
                     continue
+                if not has_graduatable_trigger_room(
+                    ep.trigger_price,
+                    ep.target_1,
+                    ep.target_2,
+                    require_target_2=ep.target_2 is not None,
+                ):
+                    continue
                 q_sym = quotes_by_sym.get(ep.symbol)
+                if q_sym is not None and q_sym.last > ep.trigger_price * MAX_HOLD_EXTENSION_RATIO:
+                    continue
                 if ep.was_promoted_to_watchlist:
                     if q_sym is None or q_sym.last < ep.trigger_price * Decimal("0.990"):
                         continue
@@ -634,6 +646,73 @@ class KineticScoutService:
                             already_radar.add(sym)
                         else:
                             blocked_reasons.update(rej)
+
+                if self._settings.coil_trigger_15m_futures_hold_enabled and current_staged:
+                    active_long_symbols = {
+                        ep.symbol
+                        for ep in episodes
+                        if ep.direction == "long"
+                        and ep.status in (AutoWatchStatus.ON_RADAR, AutoWatchStatus.WATCHLIST)
+                        and ep.published_at <= ref_now < ep.expires_at
+                    }
+                    for inst in top_ignited:
+                        sym = inst.id.symbol
+                        if (
+                            sym in already_radar
+                            or sym in coil_episodes
+                            or sym in active_long_symbols
+                            or (sym, "long") in blocked
+                        ):
+                            continue
+                        staged_cand = current_staged.get(inst.id)
+                        if (
+                            staged_cand is None
+                            or staged_cand.direction is not Direction.LONG
+                            or staged_cand.setup_label.value not in family_names
+                            or len(staged_cand.checklist) != 5
+                            or not all(item[1] is True for item in staged_cand.checklist)
+                            or staged_cand.breakout_trigger is None
+                            or len(staged_cand.suggested_targets) < 2
+                            or not has_graduatable_trigger_room(
+                                staged_cand.breakout_trigger,
+                                staged_cand.suggested_targets[0],
+                                staged_cand.suggested_targets[1],
+                            )
+                        ):
+                            continue
+                        deriv_cur = current_derivatives.snapshots.get(inst.id)
+                        if (
+                            deriv_cur is None
+                            or deriv_cur.degraded_telemetry
+                            or not deriv_cur.is_fresh_at(decision_now)
+                        ):
+                            continue
+                        q_cur = quotes_by_sym.get(sym)
+                        if (
+                            q_cur is None
+                            or not q_cur.is_valid_book
+                            or not q_cur.is_fresh_at(decision_now, max_age_seconds=60)
+                            or q_cur.mid > staged_cand.breakout_trigger * Decimal("1.005")
+                        ):
+                            continue
+                        if publication_rejection_reasons(
+                            staged_cand,
+                            top_gainer_symbols=live_top10,
+                            quote=q_cur,
+                            reference_at=decision_now,
+                        ):
+                            continue
+                        cand_dict = dict(staged_cand.as_dict())
+                        cand_dict["policy_version"] = policy_version
+                        if not is_actionable_watchlist_coil(cand_dict):
+                            continue
+                        await asyncio.to_thread(
+                            self._auto_watchlist.enroll_pre_ignition_coil,
+                            cand_dict,
+                            published_at=published_at,
+                            scan_id=scan_id,
+                        )
+                        active_long_symbols.add(sym)
 
                 if self._shadow_experiments is not None:
                     me_in_top_ignited = [inst for inst in top_ignited if inst.id.symbol in shadow_me_episodes]

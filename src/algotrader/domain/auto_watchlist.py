@@ -374,14 +374,36 @@ class AutoWatchEpisode:
         elif ref_now >= self.expires_at:
             blocker = "window_expired"
             label = "48h staging window elapsed"
-        elif self.was_promoted_to_watchlist:
-            stage = "ARMED_G2_CONFIRMATION"
-            blocker = "demoted_awaiting_trigger_hold"
-            label = "Demoted from Radar · awaiting 15m close & hold above trigger"
         else:
-            stage = "ARMED_G2_CONFIRMATION"
-            blocker = "awaiting_15m_close_and_hold"
-            label = "Armed for G2 · awaiting 15m close & hold + fresh 5/5"
+            from algotrader.domain.coil_graduation import (
+                MAX_HOLD_EXTENSION_RATIO,
+                has_graduatable_trigger_room,
+            )
+
+            if not has_graduatable_trigger_room(
+                self.trigger_price,
+                self.target_1,
+                self.target_2,
+                require_target_2=self.target_2 is not None,
+            ):
+                blocker = "insufficient_trigger_to_target_room"
+                label = "T1/T2 too close to trigger for G2 shelf floor (monitoring only)"
+            elif (
+                self.last_price.is_finite()
+                and self.last_price > Decimal("0")
+                and self.trigger_price is not None
+                and self.last_price > self.trigger_price * MAX_HOLD_EXTENSION_RATIO
+            ):
+                blocker = "extended_above_trigger_without_hold"
+                label = "Extended >2.5% above trigger without G2 5/5 hold (monitoring only)"
+            elif self.was_promoted_to_watchlist:
+                stage = "ARMED_G2_CONFIRMATION"
+                blocker = "demoted_awaiting_trigger_hold"
+                label = "Demoted from Radar · awaiting 15m close & hold above trigger"
+            else:
+                stage = "ARMED_G2_CONFIRMATION"
+                blocker = "awaiting_15m_close_and_hold"
+                label = "Armed for G2 · awaiting 15m close & hold + fresh 5/5"
 
         return {
             "watch_stage": stage,

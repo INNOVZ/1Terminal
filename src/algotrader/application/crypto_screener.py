@@ -31,7 +31,13 @@ from algotrader.domain.archetypes import (
     classify_long_archetype,
     classify_short_archetype,
 )
-from algotrader.domain.coil_graduation import graduate_coil, graduate_coil_futures
+from algotrader.domain.coil_graduation import (
+    EXTENDED_COIL_FAMILIES,
+    RECOVERY_GRADUATION_FAMILIES,
+    graduate_coil,
+    graduate_coil_futures,
+    has_graduatable_trigger_room,
+)
 from algotrader.domain.crypto_screener_models import (
     ChecklistVerification,
     CryptoMarketRegime,
@@ -87,6 +93,7 @@ from algotrader.domain.kinetic_readiness import (
     assess_t10_direct_admission,
     evaluate_v33_local_base_or_flag,
     has_recent_bearish_divergence_below_support,
+    is_actionable_watchlist_coil,
 )
 from algotrader.domain.liquidity import SymbolLiquidityMetrics, compute_ili_ranks
 from algotrader.domain.models import (
@@ -1209,14 +1216,85 @@ class CryptoOpportunityScreener:
                         self._note(symbol, "publication", "requested_score_floor")
                         continue
                 if enforce_quality or min_score is None:
+                    q_cur = quotes_by_symbol.get(symbol)
+                    ref_at = (
+                        recovery_publication_at
+                        or self._decision_at
+                        or self._evaluated_at
+                        or datetime.now(UTC)
+                    )
                     reasons = publication_rejection_reasons(
-                        opp, coi_score=effective_coi, top_gainer_symbols=effective_top10_gainers,
-                        quote=quotes_by_symbol.get(symbol), reference_at=recovery_publication_at or self._decision_at or self._evaluated_at or datetime.now(UTC),
+                        opp,
+                        coi_score=effective_coi,
+                        top_gainer_symbols=effective_top10_gainers,
+                        quote=q_cur,
+                        reference_at=ref_at,
                     )
                     if reasons:
-                        for reason in reasons:
-                            self._note(symbol, "publication", "publication:" + reason)
-                        continue
+                        rescued = False
+                        g2_families = (
+                            RECOVERY_GRADUATION_FAMILIES
+                            if self._settings.coil_trigger_15m_recovery_graduation_enabled
+                            else EXTENDED_COIL_FAMILIES
+                        )
+                        if (
+                            self._settings.kinetic_ignition_v33_enabled
+                            and opp.direction is Direction.LONG
+                            and opp.publication_lane == "ON_RADAR"
+                            and opp.setup_label in g2_families
+                            and len(opp.checklist) == 5
+                            and all(item[1] is True for item in opp.checklist)
+                            and set(reasons).issubset(
+                                {
+                                    "kinetic_live_entry_extension",
+                                    "kinetic_live_payoff_unavailable",
+                                    "checklist_consensus_below_5_of_5",
+                                }
+                            )
+                            and opp.breakout_trigger is not None
+                            and len(opp.suggested_targets) >= 2
+                            and has_graduatable_trigger_room(
+                                opp.breakout_trigger,
+                                opp.suggested_targets[0],
+                                opp.suggested_targets[1],
+                            )
+                        ):
+                            live_px = (
+                                q_cur.mid
+                                if (q_cur is not None and q_cur.is_valid_book)
+                                else opp.current_price
+                            )
+                            if (
+                                live_px.is_finite()
+                                and Decimal("0") < live_px <= opp.breakout_trigger * Decimal("1.005")
+                            ):
+                                staged_opp = replace(
+                                    opp,
+                                    publication_lane="WATCHLIST_COIL",
+                                    kinetic_reason=f"kinetic_extension_staged_for_g2({opp.kinetic_reason or 'coil'})",
+                                )
+                                fallback_reasons = publication_rejection_reasons(
+                                    staged_opp,
+                                    coi_score=effective_coi,
+                                    top_gainer_symbols=effective_top10_gainers,
+                                    quote=q_cur,
+                                    reference_at=ref_at,
+                                )
+                                if not fallback_reasons and is_actionable_watchlist_coil(
+                                    staged_opp.as_dict()
+                                ):
+                                    self._note(
+                                        symbol,
+                                        "publication",
+                                        "publication:staged_to_watchlist_for_g2",
+                                        original_reasons=list(reasons),
+                                    )
+                                    opp = staged_opp
+                                    rescued = True
+                        if not rescued:
+                            for reason in reasons:
+                                self._note(symbol, "publication", "publication:" + reason)
+                            continue
                 if target_direction is not None and opp.direction is not target_direction:
                     self._note(symbol, "publication", "direction_filter")
                     continue

@@ -431,6 +431,20 @@ def is_actionable_watchlist_coil(
         trig_dist = (trig - px) / px
         if trig_dist > Decimal("0.135"):
             return False
+    targets = candidate.get("suggested_targets")
+    if trig is not None and trig > Decimal("0") and isinstance(targets, (list, tuple)) and len(targets) >= 1:
+        try:
+            t1_raw = targets[0]
+            if t1_raw not in (None, "N/A", ""):
+                t1 = Decimal(str(t1_raw))
+                if t1.is_finite() and (t1 - trig) / trig < Decimal("0.024"):
+                    return False
+            if len(targets) >= 2 and targets[1] not in (None, "N/A", ""):
+                t2 = Decimal(str(targets[1]))
+                if t2.is_finite() and (t2 - trig) / trig < Decimal("0.035"):
+                    return False
+        except Exception:
+            pass
     kin_reason = str(candidate.get("kinetic_reason") or "")
     va6 = Decimal("1.0")
     if "va6=" in kin_reason:

@@ -7,7 +7,9 @@ from typing import Any
 
 from algotrader.domain.bearish_continuation import POLICY_VERSION as CONTINUATION_POLICY_VERSION
 from algotrader.domain.coil_graduation import (
+    MIN_G2_TRIGGER_TO_T1_ROOM_PCT,
     MIN_GRADUATION_NET_RR_T2,
+    RECOVERY_GRADUATION_FAMILIES,
     has_verified_coil_graduation,
 )
 from algotrader.domain.crypto_screener_models import CryptoOpportunity, SetupLabel
@@ -138,6 +140,18 @@ def publication_rejection_reasons(
             reasons.append("already_in_top10_gainers_exhaustion_guard")
         if getattr(opportunity, "execution_mode", None) == "WAIT_FOR_RETEST_ONLY":
             reasons.append("wait_for_retest_only_non_actionable")
+        if (
+            not has_verified_coil_graduation(opportunity)
+            and opportunity.breakout_trigger is not None
+            and opportunity.breakout_trigger.is_finite()
+            and opportunity.breakout_trigger > Decimal("0")
+            and opportunity.suggested_targets
+        ):
+            t1_px = opportunity.suggested_targets[0]
+            if (
+                t1_px - opportunity.breakout_trigger
+            ) / opportunity.breakout_trigger < MIN_G2_TRIGGER_TO_T1_ROOM_PCT:
+                reasons.append("insufficient_trigger_to_t1_room")
         rec_ev = opportunity.recovery_evidence or {}
         is_early_recovery_v1 = (
             opportunity.setup_label is SetupLabel.RECOVERY_RECLAIM_LONG
@@ -241,7 +255,13 @@ def publication_rejection_reasons(
                 and opportunity.checklist_verification.passed_count >= 4
                 and opportunity.checklist_verification.derivatives_positioning is True
             )
-            if not high_oi_override and not emerging_override:
+            staged_coil_override = (
+                opportunity.publication_lane == "WATCHLIST_COIL"
+                and opportunity.setup_label in RECOVERY_GRADUATION_FAMILIES
+                and opportunity.checklist_verification.passed_count >= 4
+                and opportunity.checklist_verification.derivatives_positioning is True
+            )
+            if not high_oi_override and not emerging_override and not staged_coil_override:
                 reasons.append("checklist_consensus_below_5_of_5")
     if opportunity.direction is Direction.SHORT:
         if opportunity.risk_reward_ratio < Decimal("1.50"):

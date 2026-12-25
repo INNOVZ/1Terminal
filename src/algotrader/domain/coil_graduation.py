@@ -32,6 +32,45 @@ SHELF_STOP_BUFFER_PCT = D("0.005")
 MIN_GRADUATION_NET_RR_T1 = D("1.00")
 MIN_GRADUATION_NET_RR_T2 = D("1.50")
 GRADUATION_FRICTION_RATIO = D("0.002")
+MIN_G2_TRIGGER_TO_T1_ROOM_PCT = (
+    MIN_GRADUATION_NET_RR_T1 * (MIN_BREAKOUT_RISK_PCT + GRADUATION_FRICTION_RATIO)
+    + GRADUATION_FRICTION_RATIO
+)  # Decimal("0.024") == 2.40%
+MIN_G2_TRIGGER_TO_T2_ROOM_PCT = (
+    MIN_GRADUATION_NET_RR_T2 * (MIN_BREAKOUT_RISK_PCT + GRADUATION_FRICTION_RATIO)
+    + GRADUATION_FRICTION_RATIO
+)  # Decimal("0.035") == 3.50%
+
+
+def has_graduatable_trigger_room(
+    trigger_price: Decimal | None,
+    target_1: Decimal | None,
+    target_2: Decimal | None = None,
+    *,
+    require_target_2: bool = True,
+) -> bool:
+    """Return True iff targets sit far enough above `trigger_price` to ever pass G2's net R:R floors at MIN_BREAKOUT_RISK_PCT."""
+    if (
+        trigger_price is None
+        or target_1 is None
+        or not trigger_price.is_finite()
+        or not target_1.is_finite()
+        or trigger_price <= 0
+    ):
+        return False
+    if (target_1 - trigger_price) / trigger_price < MIN_G2_TRIGGER_TO_T1_ROOM_PCT:
+        return False
+    if require_target_2:
+        if (
+            target_2 is None
+            or not target_2.is_finite()
+            or (target_2 - trigger_price) / trigger_price < MIN_G2_TRIGGER_TO_T2_ROOM_PCT
+        ):
+            return False
+    elif target_2 is not None and target_2.is_finite():
+        if (target_2 - trigger_price) / trigger_price < MIN_G2_TRIGGER_TO_T2_ROOM_PCT:
+            return False
+    return True
 
 COIL_FAMILIES = frozenset(
     (
