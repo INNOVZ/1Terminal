@@ -50,6 +50,16 @@ from algotrader.domain.scoring import (
 
 PublicationLane = Literal["ON_RADAR", "WATCHLIST_COIL"]
 
+_G2_STAGED_CEILING_BREAKOUT_LABELS: frozenset[SetupLabel] = frozenset(
+    {
+        SetupLabel.COIL_SPRING_LONG,
+        SetupLabel.VCP_COMPRESSION_LONG,
+        SetupLabel.SHORT_SQUEEZE_ABSORPTION_LONG,
+        SetupLabel.RANGE_BOTTOM_ACCUMULATION_LONG,
+        SetupLabel.OI_ACCUMULATION_LONG,
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class KineticAssessment:
@@ -382,6 +392,20 @@ def assess_kinetic_readiness(
         ):
             return KineticAssessment(True, "ON_RADAR", va6, f"recovery_kinetic(va6={va6})")
         return KineticAssessment(False, "WATCHLIST_COIL", va6, f"recovery_coiling(va6={va6})")
+
+    if (
+        opp.execution_mode == "CEILING_BREAKOUT"
+        and opp.setup_label in _G2_STAGED_CEILING_BREAKOUT_LABELS
+        and opp.breakout_trigger is not None
+        and opp.breakout_trigger > Decimal("0")
+        and opp.current_price < opp.breakout_trigger
+    ):
+        return KineticAssessment(
+            False,
+            "WATCHLIST_COIL",
+            va6,
+            f"ceiling_breakout_staged_for_g2(va6={va6})",
+        )
 
     if is_wait_dip:
         if velocity_ignition:

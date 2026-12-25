@@ -1,9 +1,9 @@
-"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1, V2, V3)."""
+"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1–V5)."""
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -29,7 +29,10 @@ from algotrader.domain.crypto_screener_models import (
     CryptoScreenerScoreBreakdown,
     SetupLabel,
 )
-from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
+from algotrader.domain.kinetic_readiness import (
+    assess_kinetic_readiness,
+    is_actionable_watchlist_coil,
+)
 from algotrader.domain.models import (
     AssetClass,
     Candle,
@@ -462,3 +465,260 @@ async def test_fix_v3_scout_stages_new_mid_hour_5of5_coil_without_extra_calls(
     assert eps[0].symbol == "CATIUSDT"
     assert eps[0].status is AutoWatchStatus.WATCHLIST
     assert eps[0].watchlist_readiness(now=NOW)["watch_stage"] == "ARMED_G2_CONFIRMATION"
+
+
+def _make_1h_bars(*, recent_vol_mult: Decimal | None = None) -> list[Candle]:
+    vol_mult = recent_vol_mult if recent_vol_mult is not None else D("1.65")
+    base_t = NOW - timedelta(hours=30)
+    bars: list[Candle] = []
+    for i in range(30):
+        opened = base_t + timedelta(hours=i)
+        closed = opened + timedelta(hours=1)
+        qvol = D("100000") * (vol_mult if i >= 24 else D("1.0"))
+        bars.append(
+            Candle(
+                opened_at=opened,
+                closed_at=closed,
+                open=D("0.990"),
+                high=D("1.005"),
+                low=D("0.985"),
+                close=D("0.990"),
+                volume=qvol,
+                quote_volume=qvol,
+                closed=True,
+            )
+        )
+    return bars
+
+
+def test_v4_premature_ceiling_breakout_below_trigger_stages_to_watchlist_while_recovery_and_broken_ceiling_stay_on_radar() -> None:
+    bars = _make_1h_bars(recent_vol_mult=D("1.65"))
+    deriv = DerivativesSnapshot(
+        funding_rate=D("0.00005"),
+        basis_rate=D("0.0001"),
+        open_interest=D("5000000"),
+        open_interest_change_1h=D("0.010"),
+        open_interest_change_4h=D("0.025"),
+        open_interest_change_7d=D("0.200"),
+        taker_buy_sell_ratio=D("1.12"),
+        taker_buy_sell_ratio_4h=D("1.15"),
+        bid_depth_notional=D("100000"),
+        ask_depth_notional=D("100000"),
+        observed_at=NOW,
+    )
+
+    # 1. Standard coil CEILING_BREAKOUT below unbroken trigger -> MUST stage to WATCHLIST_COIL for G2
+    for label in (
+        SetupLabel.COIL_SPRING_LONG,
+        SetupLabel.VCP_COMPRESSION_LONG,
+        SetupLabel.OI_ACCUMULATION_LONG,
+    ):
+        opp_below = replace(
+            _opp(
+                "SCRUSDT",
+                setup_label=label,
+                current_price="0.9900",
+                suggested_entry="1.0000",
+                breakout_trigger="1.0000",
+                suggested_stop="0.9400",
+                targets=("1.0800", "1.1400", "1.2000"),
+            ),
+            execution_mode="CEILING_BREAKOUT",
+            breakout_readiness_status="RETEST_ONLY_WAIT_FOR_DIP",
+            taker_ratio_1h=D("1.12"),
+            taker_ratio_4h=D("1.15"),
+            oi_change_7d=D("0.20"),
+        )
+        res_below = assess_kinetic_readiness(opp_below, bars, deriv)
+        assert res_below.is_radar_ignited is False
+        assert res_below.target_lane == "WATCHLIST_COIL"
+        assert res_below.reason.startswith("ceiling_breakout_staged_for_g2(")
+
+    # 2. Same coil once current_price >= breakout_trigger -> qualifies for ON_RADAR
+    opp_broken = replace(
+        _opp(
+            "SCRUSDT",
+            setup_label=SetupLabel.COIL_SPRING_LONG,
+            current_price="1.0020",
+            suggested_entry="1.0000",
+            breakout_trigger="1.0000",
+            suggested_stop="0.9400",
+            targets=("1.0800", "1.1400", "1.2000"),
+        ),
+        execution_mode="CEILING_BREAKOUT",
+        breakout_readiness_status="RETEST_ONLY_WAIT_FOR_DIP",
+        taker_ratio_1h=D("1.12"),
+        taker_ratio_4h=D("1.15"),
+        oi_change_7d=D("0.20"),
+    )
+    res_broken = assess_kinetic_readiness(opp_broken, bars, deriv)
+    assert res_broken.is_radar_ignited is True
+    assert res_broken.target_lane == "ON_RADAR"
+
+    # 3. RECOVERY_RECLAIM_LONG stays untouched (preserves PHAUSDT +11.50% & early-recovery contract)
+    opp_recovery = replace(
+        opp_broken,
+        setup_label=SetupLabel.RECOVERY_RECLAIM_LONG,
+        current_price=D("0.9900"),
+        breakout_trigger=D("1.0000"),
+    )
+    res_recovery = assess_kinetic_readiness(opp_recovery, bars, deriv)
+    assert res_recovery.is_radar_ignited is True
+    assert res_recovery.target_lane == "ON_RADAR"
+
+
+def test_v5a_screener_watchlist_ordering_prioritizes_imminent_positive_rs_armed_g2_over_dormant_laggards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    btc = _inst("BTCUSDT", "0.1")
+    slow_opp = replace(
+        _opp(
+            "SLOWUSDT",
+            setup_label=SetupLabel.COIL_SPRING_LONG,
+            publication_lane="WATCHLIST_COIL",
+            kinetic_reason="retest_wait_routed_to_watchlist(va6=0.65)",
+            current_price="1.0000",
+            suggested_entry="0.9900",
+            breakout_trigger="1.0750",
+            suggested_stop="0.9400",
+            targets=("1.1400", "1.2000", "1.2800"),
+        ),
+        residual_return_24h=D("-0.030"),
+        conviction=D("86.0"),
+    )
+    fast_opp = replace(
+        _opp(
+            "FASTUSDT",
+            setup_label=SetupLabel.VCP_COMPRESSION_LONG,
+            publication_lane="WATCHLIST_COIL",
+            kinetic_reason="retest_wait_routed_to_watchlist(va6=1.35)",
+            current_price="1.0000",
+            suggested_entry="0.9950",
+            breakout_trigger="1.0080",
+            suggested_stop="0.9500",
+            targets=("1.0700", "1.1400", "1.2200"),
+        ),
+        residual_return_24h=D("0.045"),
+        conviction=D("79.0"),
+    )
+
+    class _DummyMarket:
+        async def instruments(self) -> list[Instrument]:
+            return [btc, slow_opp.instrument, fast_opp.instrument]
+
+        async def quotes(self, _insts: Any) -> list[Quote]:
+            return [
+                Quote(btc.id, D("90000"), D("90001"), D("90000.5"), D("500000000"), price_change_pct_24h=D("0.5"), observed_at=NOW),
+                Quote(slow_opp.instrument.id, D("0.999"), D("1.001"), D("1.000"), D("50000000"), price_change_pct_24h=D("-1.2"), observed_at=NOW),
+                Quote(fast_opp.instrument.id, D("0.999"), D("1.001"), D("1.000"), D("15000000"), price_change_pct_24h=D("4.0"), observed_at=NOW),
+            ]
+
+        async def candles(self, _inst: Instrument, _iv: str, _lim: int) -> list[Candle]:
+            return []
+
+    class _DummyDeriv:
+        async def derivatives_snapshot(self, _inst: Instrument) -> DerivativesSnapshot:
+            return _deriv(NOW)
+
+    class _DummyMacro:
+        async def get_context(self) -> MacroSentimentContext:
+            return MacroSentimentContext(observed_at=NOW)
+
+    screener = CryptoOpportunityScreener(
+        Settings(
+            _env_file=None,
+            kinetic_ignition_v33_enabled=True,
+            kinetic_scout_15m_enabled=True,
+            coil_trigger_15m_futures_hold_enabled=True,
+        ),
+        macro_provider=_DummyMacro(),  # type: ignore[arg-type]
+        evaluated_at=NOW,
+        feature_contract="discovery_v2",
+    )
+
+    async def _fake_eval(
+        self: Any,
+        market: Any,
+        inst: Instrument,
+        *args: Any,
+        candle_cache: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[CryptoOpportunity]:
+        if candle_cache is not None:
+            candle_cache.setdefault(inst.id.symbol, ((), (), ()))
+        if inst.id.symbol == "SLOWUSDT":
+            return [slow_opp]
+        if inst.id.symbol == "FASTUSDT":
+            return [fast_opp]
+        return []
+
+    monkeypatch.setattr(CryptoOpportunityScreener, "_evaluate_single", _fake_eval)
+    result = asyncio.run(screener.screen(_DummyMarket(), derivatives_port=_DummyDeriv()))  # type: ignore[arg-type]
+    # Imminent positive-RS Armed G2 leader ranks first while quiet supply-exhaustion coil is preserved (never deleted!)
+    assert [o.instrument.id.symbol for o in result] == ["FASTUSDT", "SLOWUSDT"]
+
+
+def test_v5b_auto_watchlist_build_response_orders_imminent_armed_g2_above_slow_laggards_and_monitoring(
+    tmp_path: Path,
+) -> None:
+    ledger = AutoWatchlistService(tmp_path / "order.sqlite3")
+    # 1. Older imminent Armed G2 coil (+0.7% to trigger, +1.8% current return)
+    near_ep = replace(
+        _staged_episode(
+            symbol="NEARUSDT",
+            now=NOW - timedelta(hours=4),
+            trigger=D("1.0250"),
+            stop=D("0.9850"),
+            t1=D("1.1000"),
+            t2=D("1.1800"),
+        ),
+        episode_id="ep-near",
+        signal_price=D("1.0000"),
+        last_price=D("1.0180"),
+        last_observed_price=D("1.0180"),
+        current_return_pct=D("1.80"),
+        score=D("82.0"),
+    )
+    # 2. Newer dormant mega-cap Armed G2 coil (+8.5% to trigger, -1.4% current return)
+    avax_ep = replace(
+        _staged_episode(
+            symbol="AVAXUSDT",
+            now=NOW - timedelta(minutes=20),
+            trigger=D("1.0700"),
+            stop=D("1.0200"),
+            t1=D("1.1500"),
+            t2=D("1.2400"),
+        ),
+        episode_id="ep-avax",
+        signal_price=D("1.0000"),
+        last_price=D("0.9860"),
+        last_observed_price=D("0.9860"),
+        current_return_pct=D("-1.40"),
+        score=D("89.0"),
+    )
+    # 3. Newest Monitoring-Only non-G2 setup (even if right at trigger)
+    mon_ep = replace(
+        _staged_episode(
+            symbol="MOMUSDT",
+            now=NOW - timedelta(minutes=5),
+            trigger=D("1.0050"),
+            stop=D("0.9600"),
+            t1=D("1.0800"),
+            t2=D("1.1500"),
+        ),
+        episode_id="ep-mom",
+        setup_label="MOMENTUM_EMERGING_LONG",
+        signal_price=D("1.0000"),
+        last_price=D("1.0020"),
+        last_observed_price=D("1.0020"),
+        current_return_pct=D("0.20"),
+        score=D("91.0"),
+    )
+    with ledger._lock, ledger._get_connection() as conn:
+        ledger._upsert_episode_locked(conn, near_ep)
+        ledger._upsert_episode_locked(conn, avax_ep)
+        ledger._upsert_episode_locked(conn, mon_ep)
+
+    resp = ledger.build_response(days=7, live_radar_symbols=(), now=NOW)
+    assert [item["symbol"] for item in resp["watchlist"]] == ["NEARUSDT", "AVAXUSDT", "MOMUSDT"]
+    assert [item["symbol"] for item in resp["active"]] == ["NEARUSDT", "AVAXUSDT", "MOMUSDT"]

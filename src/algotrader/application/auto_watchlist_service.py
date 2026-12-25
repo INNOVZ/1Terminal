@@ -1727,6 +1727,43 @@ class AutoWatchlistService:
             e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
             for e in watchlist
         ]
+
+        def _watchlist_card_sort_key(
+            item: dict[str, Any],
+        ) -> tuple[int, int, int, float, float, float]:
+            readiness = item.get("watchlist_readiness") or {}
+            watch_stage = readiness.get("watch_stage")
+            stage_rank = 0 if watch_stage in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
+            payoff_rank = 0 if readiness.get("low_post_trigger_payoff") is not True else 1
+            raw_dist = item.get("dist_to_trigger_pct")
+            dist_val: float | None = None
+            if isinstance(raw_dist, (int, float)):
+                f_dist = float(raw_dist)
+                if f_dist == f_dist:
+                    dist_val = f_dist
+            if dist_val is not None and -2.5 <= dist_val <= 4.0:
+                imminent_band = 0
+            elif dist_val is not None and 4.0 < dist_val <= 13.5:
+                imminent_band = 1
+            else:
+                imminent_band = 2
+            trig_distance = abs(dist_val) if dist_val is not None else 999.0
+            raw_cur_ret = item.get("current_return_pct")
+            cur_ret = (
+                float(raw_cur_ret)
+                if isinstance(raw_cur_ret, (int, float))
+                and float(raw_cur_ret) == float(raw_cur_ret)
+                else 0.0
+            )
+            raw_score = item.get("score")
+            score_val = (
+                float(raw_score)
+                if isinstance(raw_score, (int, float)) and float(raw_score) == float(raw_score)
+                else 0.0
+            )
+            return (stage_rank, payoff_rank, imminent_band, trig_distance, -cur_ret, -score_val)
+
+        watchlist_dicts.sort(key=_watchlist_card_sort_key)
         armed_g2_count = sum(
             1
             for item in watchlist_dicts

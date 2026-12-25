@@ -33,6 +33,7 @@ from algotrader.domain.archetypes import (
 )
 from algotrader.domain.coil_graduation import (
     EXTENDED_COIL_FAMILIES,
+    MAX_HOLD_EXTENSION_RATIO,
     RECOVERY_GRADUATION_FAMILIES,
     graduate_coil,
     graduate_coil_futures,
@@ -1376,6 +1377,52 @@ class CryptoOpportunityScreener:
         # Partition ON_RADAR longs vs WATCHLIST_COIL longs into disjoint lanes (P0-2)
         radar_longs = [o for o in deduped_longs if o.publication_lane != "WATCHLIST_COIL"]
         watchlist_longs = [o for o in deduped_longs if o.publication_lane == "WATCHLIST_COIL"]
+        graduatable_watch_families = (
+            RECOVERY_GRADUATION_FAMILIES
+            if self._settings.early_recovery_enabled
+            else EXTENDED_COIL_FAMILIES
+        )
+
+        def _watchlist_priority(o: CryptoOpportunity) -> tuple[int, int, float, float]:
+            trig = o.breakout_trigger
+            t1 = o.suggested_targets[0] if len(o.suggested_targets) >= 1 else None
+            t2 = o.suggested_targets[1] if len(o.suggested_targets) >= 2 else None
+            is_armed_g2 = int(
+                o.setup_label in graduatable_watch_families
+                and trig is not None
+                and trig > Decimal("0")
+                and o.current_price <= trig * MAX_HOLD_EXTENSION_RATIO
+                and has_graduatable_trigger_room(
+                    trig,
+                    t1,
+                    t2,
+                    require_target_2=len(o.suggested_targets) >= 2,
+                )
+            )
+            near_trigger_band = 0
+            trig_dist_abs = 0.25
+            if trig is not None and trig > Decimal("0") and o.current_price > Decimal("0"):
+                signed_dist = float((trig - o.current_price) / o.current_price)
+                trig_dist_abs = abs(signed_dist)
+                if -0.025 <= signed_dist <= 0.060:
+                    near_trigger_band = 1
+            va6 = 1.0
+            kin_reason = str(o.kinetic_reason or "")
+            if "va6=" in kin_reason:
+                try:
+                    parsed_va6 = float(kin_reason.split("va6=")[1].split(")")[0].split(",")[0])
+                    if parsed_va6 == parsed_va6:
+                        va6 = min(max(parsed_va6, 0.3), 3.0)
+                except (ValueError, IndexError):
+                    va6 = 1.0
+            readiness_momentum_score = (
+                -100.0 * min(trig_dist_abs, 0.25)
+                + 40.0 * float(o.residual_return_24h)
+                + 4.0 * (va6 - 1.0)
+            )
+            return (is_armed_g2, near_trigger_band, readiness_momentum_score, _conviction(o))
+
+        watchlist_longs.sort(key=_watchlist_priority, reverse=True)
 
         # Regime-aware desk allocation caps governed by COI
         if effective_coi is not None and effective_coi >= COI_OVEREXTENDED_THRESHOLD:
