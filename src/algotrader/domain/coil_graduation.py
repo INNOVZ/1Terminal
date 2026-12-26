@@ -26,6 +26,7 @@ from algotrader.domain.spot_lead import SpotLeadEvidence
 
 D = Decimal
 MAX_HOLD_EXTENSION_RATIO = D("1.025")
+MAX_ARMED_WATCH_EXTENSION_RATIO = D("1.060")
 MIN_BREAKOUT_RISK_PCT = D("0.020")
 MAX_BREAKOUT_RISK_PCT = D("0.065")
 SHELF_STOP_BUFFER_PCT = D("0.005")

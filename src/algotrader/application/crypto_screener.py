@@ -33,7 +33,7 @@ from algotrader.domain.archetypes import (
 )
 from algotrader.domain.coil_graduation import (
     EXTENDED_COIL_FAMILIES,
-    MAX_HOLD_EXTENSION_RATIO,
+    MAX_ARMED_WATCH_EXTENSION_RATIO,
     RECOVERY_GRADUATION_FAMILIES,
     graduate_coil,
     graduate_coil_futures,
@@ -1391,7 +1391,7 @@ class CryptoOpportunityScreener:
                 o.setup_label in graduatable_watch_families
                 and trig is not None
                 and trig > Decimal("0")
-                and o.current_price <= trig * MAX_HOLD_EXTENSION_RATIO
+                and o.current_price <= trig * MAX_ARMED_WATCH_EXTENSION_RATIO
                 and has_graduatable_trigger_room(
                     trig,
                     t1,

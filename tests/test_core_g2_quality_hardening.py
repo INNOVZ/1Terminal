@@ -1,4 +1,4 @@
-"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1–V5)."""
+"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1–V6)."""
 from __future__ import annotations
 
 import asyncio
@@ -194,7 +194,24 @@ def test_fix_v2_reclassifies_impossible_and_overextended_coils_and_frees_scout_s
     assert wr_imp["readiness_blocker"] == "insufficient_trigger_to_target_room"
     assert has_graduatable_trigger_room(D("1.0000"), D("1.0131"), D("1.0450")) is False
 
-    # 2. Over-extended above trigger without graduating (FLOCKUSDT-like: last=1.038 > 1.00*1.025) -> MONITORING_ONLY
+    # 2a. Moderate breakout above trigger (+2.5% < +3.8% <= +6.0%, XMR/BAT/AIGENSYN class) stays ARMED_G2_CONFIRMATION
+    #     and stays in Scout's priority queue for pullback-into-hold-band graduation!
+    moderate_ext_ep = replace(
+        _staged_episode(
+            symbol="XMRUSDT",
+            now=NOW,
+            trigger=D("1.0000"),
+            stop=D("0.9200"),
+            t1=D("1.0600"),
+            t2=D("1.1200"),
+        ),
+        last_price=D("1.0380"),
+    )
+    wr_mod = moderate_ext_ep.watchlist_readiness(now=NOW)
+    assert wr_mod["watch_stage"] == "ARMED_G2_CONFIRMATION"
+    assert wr_mod["readiness_blocker"] == "awaiting_pullback_into_hold_band"
+
+    # 2b. Runaway extension > +6.0% above trigger without graduating (1.068 > 1.060) -> MONITORING_ONLY
     extended_ep = replace(
         _staged_episode(
             symbol="FLOCKUSDT",
@@ -204,7 +221,7 @@ def test_fix_v2_reclassifies_impossible_and_overextended_coils_and_frees_scout_s
             t1=D("1.0600"),
             t2=D("1.1200"),
         ),
-        last_price=D("1.0380"),
+        last_price=D("1.0680"),
     )
     wr_ext = extended_ep.watchlist_readiness(now=NOW)
     assert wr_ext["watch_stage"] == "MONITORING_ONLY"
@@ -227,19 +244,27 @@ def test_fix_v2_reclassifies_impossible_and_overextended_coils_and_frees_scout_s
     assert wr_ok["watch_stage"] == "ARMED_G2_CONFIRMATION"
     assert wr_ok["low_post_trigger_payoff"] is True
 
-    # 4. KineticScoutService skips impossible & >2.5%-extended coils from its priority coil queue!
+    # 4. KineticScoutService skips impossible & >6.0%-extended coils, while preserving +3.8% XMRUSDT & HYPEUSDT!
     ledger = AutoWatchlistService(tmp_path / "scout.sqlite3")
     with ledger._lock, ledger._get_connection() as conn:
         ledger._upsert_episode_locked(conn, replace(impossible_ep, episode_id="ep-imp"))
+        ledger._upsert_episode_locked(conn, replace(moderate_ext_ep, episode_id="ep-mod"))
         ledger._upsert_episode_locked(conn, replace(extended_ep, episode_id="ep-ext"))
         ledger._upsert_episode_locked(conn, replace(graduatable_thin_ep, episode_id="ep-ok"))
 
-    insts = [_inst("BTCUSDT", "0.1"), _inst("DOGEUSDT"), _inst("FLOCKUSDT"), _inst("HYPEUSDT")]
+    insts = [
+        _inst("BTCUSDT", "0.1"),
+        _inst("DOGEUSDT"),
+        _inst("XMRUSDT"),
+        _inst("FLOCKUSDT"),
+        _inst("HYPEUSDT"),
+    ]
     quotes = [
         Quote(insts[0].id, D("90000"), D("90001"), D("90000.5"), D("500000000"), observed_at=NOW),
         Quote(insts[1].id, D("0.995"), D("0.996"), D("0.9955"), D("5000000"), observed_at=NOW),
         Quote(insts[2].id, D("1.037"), D("1.039"), D("1.0380"), D("5000000"), observed_at=NOW),
-        Quote(insts[3].id, D("0.994"), D("0.996"), D("0.9950"), D("5000000"), observed_at=NOW),
+        Quote(insts[3].id, D("1.067"), D("1.069"), D("1.0680"), D("5000000"), observed_at=NOW),
+        Quote(insts[4].id, D("0.994"), D("0.996"), D("0.9950"), D("5000000"), observed_at=NOW),
     ]
     fetched: list[str] = []
 
@@ -271,9 +296,9 @@ def test_fix_v2_reclassifies_impossible_and_overextended_coils_and_frees_scout_s
     )
     res = asyncio.run(svc.run_scheduled_tick(scheduled_at=NOW))
     assert res["status"] == "ok"
-    # Only HYPEUSDT counted as a priority staged coil (DOGEUSDT & FLOCKUSDT skipped)!
-    assert set(res["_h1_evidence"]["staged"].keys()) == {"HYPEUSDT"}
-    assert "HYPEUSDT" in fetched
+    # HYPEUSDT + XMRUSDT (+3.8%) stay in priority staged queue; DOGEUSDT (impossible) & FLOCKUSDT (>+6%) skipped!
+    assert set(res["_h1_evidence"]["staged"].keys()) == {"HYPEUSDT", "XMRUSDT"}
+    assert "HYPEUSDT" in fetched and "XMRUSDT" in fetched
 
 
 def test_fix_v3_rescues_catiusdt_pre_trigger_coil_and_rejects_chased_quote(
@@ -722,3 +747,122 @@ def test_v5b_auto_watchlist_build_response_orders_imminent_armed_g2_above_slow_l
     resp = ledger.build_response(days=7, live_radar_symbols=(), now=NOW)
     assert [item["symbol"] for item in resp["watchlist"]] == ["NEARUSDT", "AVAXUSDT", "MOMUSDT"]
     assert [item["symbol"] for item in resp["active"]] == ["NEARUSDT", "AVAXUSDT", "MOMUSDT"]
+
+
+def test_v6_three_part_watchlist_anti_selection_and_ceiling_breakout_fix(tmp_path: Path) -> None:
+    # 1. RETEST_ACCUMULATION with >= 6.0% signal->T1 room (MORPHOUSDT class) stays ARMED_G2_CONFIRMATION
+    #    even when trigger->T1 is < 2.40%, whereas cramped < 6.0% signal->T1 (DOGEUSDT) stays MONITORING_ONLY.
+    morpho_ep = replace(
+        _staged_episode(
+            symbol="MORPHOUSDT",
+            now=NOW,
+            trigger=D("1.6102"),
+            stop=D("1.4226"),
+            t1=D("1.6346"),
+            t2=D("1.7200"),
+        ),
+        execution_mode="RETEST_ACCUMULATION",
+        signal_price=D("1.5338"),
+        entry_price=D("1.4837"),
+        last_price=D("1.5623"),
+        last_observed_price=D("1.5623"),
+    )
+    assert morpho_ep.watchlist_readiness(now=NOW)["watch_stage"] == "ARMED_G2_CONFIRMATION"
+
+    # 2. is_actionable_watchlist_coil blocks stalled/low-velocity CEILING_BREAKOUT (HMSTR, BCH)
+    #    while preserving tight-ceiling (TUSDT td=1.2%, va6=0.43) and active-velocity (XMR td=2.3%, va6=1.33).
+    hmstr_cb = replace(
+        _opp(
+            "HMSTRUSDT",
+            publication_lane="WATCHLIST_COIL",
+            kinetic_reason="ceiling_breakout_staged_for_g2(va6=0.31)",
+            current_price="1.0000",
+            suggested_entry="1.0420",
+            breakout_trigger="1.0420",
+            suggested_stop="0.9600",
+            targets=("1.1200", "1.1800", "1.2400"),
+        ),
+        execution_mode="CEILING_BREAKOUT",
+    )
+    bch_cb = replace(hmstr_cb, instrument=_inst("BCHUSDT"), breakout_trigger=D("1.0230"), kinetic_reason="ceiling_breakout_staged_for_g2(va6=0.41)")
+    tusdt_cb = replace(hmstr_cb, instrument=_inst("TUSDT"), breakout_trigger=D("1.0120"), kinetic_reason="ceiling_breakout_staged_for_g2(va6=0.43)")
+    xmr_cb = replace(hmstr_cb, instrument=_inst("XMRUSDT"), breakout_trigger=D("1.0230"), kinetic_reason="ceiling_breakout_staged_for_g2(va6=1.33)")
+
+    assert is_actionable_watchlist_coil(hmstr_cb.as_dict()) is False
+    assert is_actionable_watchlist_coil(bch_cb.as_dict()) is False
+    assert is_actionable_watchlist_coil(tusdt_cb.as_dict()) is True
+    assert is_actionable_watchlist_coil(xmr_cb.as_dict()) is True
+
+    # 3. Already-enrolled ungraduated CEILING_BREAKOUT drifted > 3.0% below trigger -> MONITORING_ONLY (stalled_below_ceiling_breakout)
+    stalled_jup = replace(
+        _staged_episode(
+            symbol="JUPUSDT",
+            now=NOW,
+            trigger=D("1.0440"),
+            stop=D("0.9400"),
+            t1=D("1.1400"),
+            t2=D("1.2200"),
+        ),
+        episode_id="ep-jup",
+        execution_mode="CEILING_BREAKOUT",
+        origin_lane="WATCHLIST_COIL",
+        signal_price=D("1.0300"),
+        entry_price=D("1.0440"),
+        last_price=D("0.9980"),
+        last_observed_price=D("0.9980"),
+        current_return_pct=D("-3.11"),
+        soft_gate_summary="ceiling_breakout_staged_for_g2(va6=0.98)",
+    )
+    wr_jup = stalled_jup.watchlist_readiness(now=NOW)
+    assert wr_jup["watch_stage"] == "MONITORING_ONLY"
+    assert wr_jup["readiness_blocker"] == "stalled_below_ceiling_breakout"
+
+    # 4. Card ordering ranks green trigger-crossing coil (even with low_post_trigger_payoff=True)
+    #    AHEAD of red CEILING_BREAKOUT coil (low_post_trigger_payoff=False) and MONITORING_ONLY!
+    ledger = AutoWatchlistService(tmp_path / "v6_order.sqlite3")
+    flock_green = replace(
+        _staged_episode(
+            symbol="FLOCKUSDT",
+            now=NOW - timedelta(hours=3),
+            trigger=D("1.0000"),
+            stop=D("0.8800"),  # wide staging stop -> low_post_trigger_payoff=True
+            t1=D("1.0800"),
+            t2=D("1.1600"),
+        ),
+        episode_id="ep-flock",
+        signal_price=D("0.9870"),
+        last_price=D("1.0215"),
+        last_observed_price=D("1.0215"),
+        current_return_pct=D("3.50"),
+        score=D("84.0"),
+    )
+    cake_red = replace(
+        _staged_episode(
+            symbol="CAKEUSDT",
+            now=NOW - timedelta(minutes=15),
+            trigger=D("1.0247"),
+            stop=D("0.9950"),  # tight handle stop -> low_post_trigger_payoff=False
+            t1=D("1.1200"),
+            t2=D("1.2000"),
+        ),
+        episode_id="ep-cake",
+        execution_mode="CEILING_BREAKOUT",
+        origin_lane="WATCHLIST_COIL",
+        signal_price=D("1.0160"),
+        entry_price=D("1.0247"),
+        last_price=D("1.0000"),
+        last_observed_price=D("1.0000"),
+        current_return_pct=D("-1.57"),
+        soft_gate_summary="ceiling_breakout_staged_for_g2(va6=1.19)",
+        score=D("92.0"),
+    )
+    with ledger._lock, ledger._get_connection() as conn:
+        ledger._upsert_episode_locked(conn, cake_red)
+        ledger._upsert_episode_locked(conn, flock_green)
+        ledger._upsert_episode_locked(conn, stalled_jup)
+
+    resp = ledger.build_response(days=7, live_radar_symbols=(), now=NOW)
+    assert [item["symbol"] for item in resp["watchlist"]] == ["FLOCKUSDT", "CAKEUSDT", "JUPUSDT"]
+    assert resp["watchlist"][0]["watchlist_readiness"]["low_post_trigger_payoff"] is True
+    assert resp["watchlist"][1]["watchlist_readiness"]["low_post_trigger_payoff"] is False
+    assert resp["watchlist"][2]["watchlist_readiness"]["watch_stage"] == "MONITORING_ONLY"

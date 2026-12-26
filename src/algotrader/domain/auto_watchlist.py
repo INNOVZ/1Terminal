@@ -376,30 +376,95 @@ class AutoWatchEpisode:
             label = "48h staging window elapsed"
         else:
             from algotrader.domain.coil_graduation import (
+                MAX_ARMED_WATCH_EXTENSION_RATIO,
                 MAX_HOLD_EXTENSION_RATIO,
                 has_graduatable_trigger_room,
             )
 
-            if not has_graduatable_trigger_room(
+            effective_px = (
+                self.last_observed_price
+                if self.last_observed_price is not None
+                and self.last_observed_price.is_finite()
+                and self.last_observed_price > Decimal("0")
+                else self.last_price
+            )
+            has_g2_trig_room = has_graduatable_trigger_room(
                 self.trigger_price,
                 self.target_1,
                 self.target_2,
                 require_target_2=self.target_2 is not None,
-            ):
+            )
+            has_retest_signal_room = (
+                self.execution_mode not in BREAKOUT_ONLY_MODES
+                and self.signal_price.is_finite()
+                and self.signal_price > Decimal("0")
+                and self.target_1.is_finite()
+                and self.target_1 > Decimal("0")
+                and (self.target_1 - self.signal_price) / self.signal_price >= Decimal("0.060")
+            )
+            cur_trig_dist = (
+                (self.trigger_price - effective_px) / effective_px
+                if self.trigger_price is not None
+                and effective_px.is_finite()
+                and effective_px > Decimal("0")
+                else Decimal("0")
+            )
+            init_trig_dist = (
+                (self.trigger_price - self.signal_price) / self.signal_price
+                if self.trigger_price is not None
+                and self.signal_price.is_finite()
+                and self.signal_price > Decimal("0")
+                else Decimal("0")
+            )
+            va6_opt: Decimal | None = None
+            soft_summary = str(self.soft_gate_summary or "")
+            if "va6=" in soft_summary:
+                try:
+                    va6_opt = Decimal(soft_summary.split("va6=")[1].split(")")[0].split(",")[0])
+                except Exception:
+                    va6_opt = None
+            stalled_ceiling_bo = (
+                self.execution_mode == "CEILING_BREAKOUT"
+                and self.effective_origin_lane == "WATCHLIST_COIL"
+                and not self.was_promoted_to_watchlist
+                and not self.breakout_touched
+                and (
+                    cur_trig_dist > Decimal("0.030")
+                    or (
+                        init_trig_dist > Decimal("0.015")
+                        and va6_opt is not None
+                        and va6_opt < Decimal("0.70")
+                    )
+                )
+            )
+
+            if not (has_g2_trig_room or has_retest_signal_room):
                 blocker = "insufficient_trigger_to_target_room"
                 label = "T1/T2 too close to trigger for G2 shelf floor (monitoring only)"
             elif (
-                self.last_price.is_finite()
-                and self.last_price > Decimal("0")
+                effective_px.is_finite()
+                and effective_px > Decimal("0")
                 and self.trigger_price is not None
-                and self.last_price > self.trigger_price * MAX_HOLD_EXTENSION_RATIO
+                and effective_px > self.trigger_price * MAX_ARMED_WATCH_EXTENSION_RATIO
             ):
                 blocker = "extended_above_trigger_without_hold"
-                label = "Extended >2.5% above trigger without G2 5/5 hold (monitoring only)"
+                label = "Extended >6.0% above trigger without G2 5/5 hold (monitoring only)"
+            elif stalled_ceiling_bo:
+                blocker = "stalled_below_ceiling_breakout"
+                label = "Stalled below unbroken ceiling resistance (monitoring only)"
             elif self.was_promoted_to_watchlist:
                 stage = "ARMED_G2_CONFIRMATION"
                 blocker = "demoted_awaiting_trigger_hold"
                 label = "Demoted from Radar · awaiting 15m close & hold above trigger"
+            elif (
+                effective_px.is_finite()
+                and effective_px > Decimal("0")
+                and self.trigger_price is not None
+                and effective_px > self.trigger_price * MAX_HOLD_EXTENSION_RATIO
+            ):
+                stage = "ARMED_G2_CONFIRMATION"
+                blocker = "awaiting_pullback_into_hold_band"
+                label = "Above trigger · armed for G2 on 15m hold <= +2.5% band"
             else:
                 stage = "ARMED_G2_CONFIRMATION"
                 blocker = "awaiting_15m_close_and_hold"

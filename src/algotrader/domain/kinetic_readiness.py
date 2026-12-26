@@ -476,6 +476,14 @@ def is_actionable_watchlist_coil(
             va6 = Decimal(kin_reason.split("va6=")[1].split(")")[0].split(",")[0])
         except Exception:
             va6 = Decimal("1.0")
+    exec_mode = str(candidate.get("execution_mode") or "").upper().strip()
+    if exec_mode == "CEILING_BREAKOUT" and px > Decimal("0") and trig is not None and trig > px:
+        trig_dist_cb = (trig - px) / px
+        if not (
+            trig_dist_cb <= Decimal("0.015")
+            or (trig_dist_cb <= Decimal("0.030") and va6 >= Decimal("0.70"))
+        ):
+            return False
     # ALFA v3.6 (Bug #6a): A coin that printed an explosive turnover spike (va6 >= 2.20x) yet
     # STILL failed ON_RADAR kinetic ignition (e.g. MAGICUSDT va6=7.25x) is a high-volume
     # distribution/rejection spike, NOT a pre-ignition 5/5 coil.

@@ -39,7 +39,7 @@ from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
 from algotrader.domain.coil_graduation import (
     COIL_FAMILIES,
     EXTENDED_COIL_FAMILIES,
-    MAX_HOLD_EXTENSION_RATIO,
+    MAX_ARMED_WATCH_EXTENSION_RATIO,
     RECOVERY_GRADUATION_FAMILIES,
     confirmed_coil_cross,
     confirmed_coil_cross_and_hold,
@@ -318,7 +318,16 @@ class KineticScoutService:
                 ):
                     continue
                 q_sym = quotes_by_sym.get(ep.symbol)
-                if q_sym is not None and q_sym.last > ep.trigger_price * MAX_HOLD_EXTENSION_RATIO:
+                if q_sym is not None and q_sym.last > ep.trigger_price * MAX_ARMED_WATCH_EXTENSION_RATIO:
+                    continue
+                if (
+                    ep.execution_mode == "CEILING_BREAKOUT"
+                    and not ep.was_promoted_to_watchlist
+                    and not ep.breakout_touched
+                    and q_sym is not None
+                    and q_sym.last > Decimal("0")
+                    and (ep.trigger_price - q_sym.last) / q_sym.last > Decimal("0.030")
+                ):
                     continue
                 if ep.was_promoted_to_watchlist:
                     if q_sym is None or q_sym.last < ep.trigger_price * Decimal("0.990"):
