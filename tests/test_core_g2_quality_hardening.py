@@ -1,4 +1,4 @@
-"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1–V6)."""
+"""Regression & adversarial tests for Core + G2 Architectural Hardening (Fixes V1–V7)."""
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +20,9 @@ from algotrader.domain.auto_watchlist import AutoWatchStatus
 from algotrader.domain.coil_graduation import (
     MIN_G2_TRIGGER_TO_T1_ROOM_PCT,
     MIN_G2_TRIGGER_TO_T2_ROOM_PCT,
+    graduate_staged_episode_futures,
     has_graduatable_trigger_room,
+    resolve_breakout_shelf_stop,
 )
 from algotrader.domain.crypto_screener_models import (
     ChecklistVerification,
@@ -866,3 +868,294 @@ def test_v6_three_part_watchlist_anti_selection_and_ceiling_breakout_fix(tmp_pat
     assert resp["watchlist"][0]["watchlist_readiness"]["low_post_trigger_payoff"] is True
     assert resp["watchlist"][1]["watchlist_readiness"]["low_post_trigger_payoff"] is False
     assert resp["watchlist"][2]["watchlist_readiness"]["watch_stage"] == "MONITORING_ONLY"
+
+
+def test_v7_g2_1_confirmed_trigger_handoff_recovers_id_and_zbt_while_preserving_oi_and_chase_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    btc = _inst("BTCUSDT", "0.1")
+
+    def _screen_with_ctx(
+        opp: CryptoOpportunity,
+        quote: Quote,
+        frozen_trigger: Decimal | None,
+    ) -> list[CryptoOpportunity]:
+        class _DummyMarket:
+            async def instruments(self) -> list[Instrument]:
+                return [btc, opp.instrument]
+
+            async def quotes(self, _insts: Any) -> list[Quote]:
+                return [
+                    Quote(
+                        btc.id,
+                        D("90000"),
+                        D("90001"),
+                        D("90000.5"),
+                        D("500000000"),
+                        price_change_pct_24h=D("0.5"),
+                        observed_at=NOW,
+                    ),
+                    quote,
+                ]
+
+            async def candles(self, _inst: Instrument, _iv: str, _lim: int) -> list[Candle]:
+                return []
+
+        class _DummyDeriv:
+            async def derivatives_snapshot(self, _inst: Instrument) -> DerivativesSnapshot:
+                return _deriv(NOW)
+
+        class _DummyMacro:
+            async def get_context(self) -> MacroSentimentContext:
+                return MacroSentimentContext(observed_at=NOW)
+
+        ctx = (
+            {opp.instrument.id.symbol: (_series_15m(NOW), None, frozen_trigger)}
+            if frozen_trigger is not None
+            else None
+        )
+        screener = CryptoOpportunityScreener(
+            Settings(
+                _env_file=None,
+                kinetic_ignition_v33_enabled=True,
+                kinetic_scout_15m_enabled=True,
+                coil_trigger_15m_futures_hold_enabled=True,
+                coil_trigger_15m_shelf_stop_enabled=True,
+            ),
+            macro_provider=_DummyMacro(),  # type: ignore[arg-type]
+            evaluated_at=NOW,
+            feature_contract="discovery_v2",
+            coil_trigger_context=ctx,
+        )
+
+        async def _fake_eval(
+            self: Any,
+            market: Any,
+            inst: Instrument,
+            *args: Any,
+            candle_cache: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> list[CryptoOpportunity]:
+            if inst.id.symbol == opp.instrument.id.symbol:
+                if candle_cache is not None:
+                    candle_cache.setdefault(inst.id.symbol, ((), (), ()))
+                return [opp]
+            return []
+
+        monkeypatch.setattr(CryptoOpportunityScreener, "_evaluate_single", _fake_eval)
+        return asyncio.run(screener.screen(_DummyMarket(), derivatives_port=_DummyDeriv()))  # type: ignore[arg-type]
+
+    # 1. IDUSDT case: broke into G2 [1.005, 1.025] hold band (ask=0.01882 = +1.24% above frozen trig 0.01859),
+    #    failing Direct ON_RADAR kinetic_live_entry_extension against lower pullback suggested_entry 0.01780.
+    id_opp = _opp(
+        "IDUSDT",
+        setup_label=SetupLabel.VCP_COMPRESSION_LONG,
+        publication_lane="ON_RADAR",
+        current_price="0.01880",
+        suggested_entry="0.01780",
+        breakout_trigger="0.01859",
+        suggested_stop="0.01709",
+        targets=("0.01950", "0.02050", "0.02180"),
+    )
+    q_id = Quote(
+        id_opp.instrument.id,
+        D("0.01880"),
+        D("0.01882"),
+        D("0.01881"),
+        D("5000000"),
+        price_change_pct_24h=D("5.5"),
+        observed_at=NOW,
+    )
+    assert "kinetic_live_entry_extension" in publication_rejection_reasons(
+        id_opp, quote=q_id, reference_at=NOW
+    )
+    # Without confirmed trigger context -> still rejected (zero Direct Radar loosening!)
+    assert _screen_with_ctx(id_opp, q_id, frozen_trigger=None) == []
+    # With confirmed 15m trigger context -> handed off to G2 as WATCHLIST_COIL!
+    rescued_id = _screen_with_ctx(id_opp, q_id, frozen_trigger=D("0.01859"))
+    assert len(rescued_id) == 1
+    assert rescued_id[0].publication_lane == "WATCHLIST_COIL"
+    assert str(rescued_id[0].kinetic_reason).startswith("confirmed_trigger_handoff_for_g2(")
+
+    # 2. ZBTUSDT case: fresh 5/5 passed, but execution_mode=WAIT_FOR_RETEST_ONLY -> handed off strictly under confirmed_trigger_context
+    zbt_opp = replace(
+        _opp(
+            "ZBTUSDT",
+            setup_label=SetupLabel.COIL_SPRING_LONG,
+            publication_lane="WATCHLIST_COIL",
+            current_price="0.05400",
+            suggested_entry="0.05250",
+            breakout_trigger="0.05359",
+            suggested_stop="0.04953",
+            targets=("0.05627", "0.05900", "0.06200"),
+        ),
+        execution_mode="WAIT_FOR_RETEST_ONLY",
+    )
+    q_zbt = Quote(
+        zbt_opp.instrument.id,
+        D("0.05398"),
+        D("0.05402"),
+        D("0.05400"),
+        D("5000000"),
+        price_change_pct_24h=D("4.0"),
+        observed_at=NOW,
+    )
+    assert _screen_with_ctx(zbt_opp, q_zbt, frozen_trigger=None) == []
+    rescued_zbt = _screen_with_ctx(zbt_opp, q_zbt, frozen_trigger=D("0.05359"))
+    assert len(rescued_zbt) == 1
+    assert rescued_zbt[0].publication_lane == "WATCHLIST_COIL"
+
+    # 3. Safety guards stay strictly enforced even WITH confirmed_trigger_context:
+    #    (a) Bleeding 7d OI without fresh inflow (XMRUSDT guard) -> MUST remain blocked!
+    xmr_bleed = replace(id_opp, instrument=_inst("XMRUSDT"), oi_change_7d=D("-0.040"), oi_change_1h=D("-0.005"))
+    q_xmr = Quote(
+        xmr_bleed.instrument.id,
+        D("0.01880"),
+        D("0.01882"),
+        D("0.01881"),
+        D("5000000"),
+        price_change_pct_24h=D("5.5"),
+        observed_at=NOW,
+    )
+    assert _screen_with_ctx(xmr_bleed, q_xmr, frozen_trigger=D("0.01859")) == []
+
+    #    (b) Chased > +2.5% above frozen trigger -> MUST remain blocked!
+    q_chased = Quote(
+        id_opp.instrument.id,
+        D("0.01918"),
+        D("0.01920"),  # +3.28% > 2.5% above 0.01859
+        D("0.01919"),
+        D("5000000"),
+        price_change_pct_24h=D("8.5"),
+        observed_at=NOW,
+    )
+    assert _screen_with_ctx(id_opp, q_chased, frozen_trigger=D("0.01859")) == []
+
+
+def test_v7_g2_2_ultra_tight_15m_coil_resolves_12bar_shelf_for_aigensyn_while_blocking_floki_and_wide_shelves() -> None:
+    # Exact live Dec 25 21:06 UTC AIGENSYNUSDT 15m lows (bar -7 is 0.01180 -> 2.33% honest shelf;
+    # bars -6..-1 had min 0.01184 -> 1.9967%, rejected by 1 tick under old 6-bar lookback!).
+    lows = [
+        D("0.01182"), D("0.01183"), D("0.01184"), D("0.01184"),
+        D("0.01184"), D("0.01180"), D("0.01184"), D("0.01185"),
+        D("0.01185"), D("0.01190"), D("0.01190"), D("0.01190"),
+    ]
+    closes = [
+        D("0.01185"), D("0.01186"), D("0.01186"), D("0.01185"),
+        D("0.01185"), D("0.01186"), D("0.01186"), D("0.01186"),
+        D("0.01192"), D("0.01192"), D("0.01193"), D("0.01195"),
+    ]
+    bars: list[Candle] = []
+    for idx, (lo, cl) in enumerate(zip(lows, closes, strict=True)):
+        closed_at = NOW - timedelta(minutes=15 * (len(lows) - 1 - idx))
+        opened_at = closed_at - timedelta(minutes=15)
+        is_cross = idx == len(lows) - 2
+        op = D("0.01190") if is_cross else lo
+        hi = D("0.01193") if is_cross else (cl + D("0.00002"))
+        tbqv = D("1500") if is_cross else D("600")
+        qv = D("2400") if is_cross else D("1000")
+        bars.append(
+            Candle(
+                opened_at=opened_at,
+                closed_at=closed_at,
+                open=op,
+                high=hi,
+                low=lo,
+                close=cl,
+                volume=qv,
+                quote_volume=qv,
+                taker_buy_volume=tbqv,
+                taker_buy_quote_volume=tbqv,
+                closed=True,
+            )
+        )
+
+    # 1. AIGENSYNUSDT resolves honest 12-bar shelf stop at 0.01174 (2.33% risk inside [2.0%, 6.5%]) without clamping!
+    resolved = resolve_breakout_shelf_stop(
+        bars,
+        entry=D("0.01202"),
+        tick_size=D("0.00001"),
+        fallback_stop=D("0.01091"),  # 9.23% > 6.5%
+    )
+    assert resolved is not None
+    stop_px, anchor, shelf_low = resolved
+    assert anchor == "15m_breakout_shelf"
+    assert shelf_low == D("0.01180")
+    assert stop_px == D("0.01174")
+
+    # End-to-end graduation succeeds on AIGENSYNUSDT!
+    staged_ai = replace(
+        _staged_episode(
+            symbol="AIGENSYNUSDT",
+            setup_label="RANGE_BOTTOM_ACCUMULATION_LONG",
+            now=NOW,
+            trigger=D("0.01193"),
+            stop=D("0.01091"),
+            t1=D("0.01331"),
+            t2=D("0.01478"),
+            t3=D("0.01692"),
+        ),
+        tick_size=D("0.00001"),
+    )
+    cur_ai = _opp(
+        "AIGENSYNUSDT",
+        setup_label=SetupLabel.MOMENTUM_EMERGING_LONG,
+        publication_lane="WATCHLIST_COIL",
+        current_price="0.01201",
+        suggested_entry="0.01155",
+        breakout_trigger="0.01193",
+        suggested_stop="0.01088",
+        targets=("0.01250", "0.01316", "0.01478"),
+    )
+    q_ai = Quote(
+        cur_ai.instrument.id, D("0.01201"), D("0.01202"), D("0.012015"), D("751100"), observed_at=NOW
+    )
+    grad_ai = graduate_staged_episode_futures(
+        staged_ai,
+        cur_ai,
+        q_ai,
+        bars,
+        _deriv(NOW),
+        now=NOW,
+        use_breakout_shelf_stop=True,
+    )
+    assert grad_ai is not None
+    assert grad_ai.publication_lane == "ON_RADAR"
+    assert grad_ai.suggested_stop == D("0.01174")
+
+    # 2. 1000FLOKIUSDT loser (T1 only +2.20% above trigger -> fails G2 net R:R >= 1.0R T1) STILL stays rejected!
+    staged_floki = replace(
+        staged_ai,
+        symbol="1000FLOKIUSDT",
+        target_1=D("0.01219"),  # only +1.41% above ask 0.01202 < 2.33% risk
+        target_2=D("0.01245"),
+    )
+    cur_floki = replace(cur_ai, instrument=_inst("1000FLOKIUSDT", "0.00001"))
+    q_floki = Quote(
+        cur_floki.instrument.id, D("0.01201"), D("0.01202"), D("0.012015"), D("5000000"), observed_at=NOW
+    )
+    assert (
+        graduate_staged_episode_futures(
+            staged_floki,
+            cur_floki,
+            q_floki,
+            bars,
+            _deriv(NOW),
+            now=NOW,
+            use_breakout_shelf_stop=True,
+        )
+        is None
+    )
+
+    # 3. Wide immediate shelf (> 6.5% risk) MUST still return None immediately (zero stop clamping!)
+    wide_bars = list(bars)
+    wide_bars[-2] = replace(wide_bars[-2], low=D("0.01110"))  # ~8.1% risk > 6.5%
+    assert (
+        resolve_breakout_shelf_stop(
+            wide_bars,
+            entry=D("0.01202"),
+            tick_size=D("0.00001"),
+            fallback_stop=D("0.01091"),
+        )
+        is None
+    )

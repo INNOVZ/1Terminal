@@ -33,7 +33,9 @@ from algotrader.domain.archetypes import (
 )
 from algotrader.domain.coil_graduation import (
     EXTENDED_COIL_FAMILIES,
+    GRADUATION_COMPATIBLE_BREAKOUT_LABELS,
     MAX_ARMED_WATCH_EXTENSION_RATIO,
+    MAX_HOLD_EXTENSION_RATIO,
     RECOVERY_GRADUATION_FAMILIES,
     graduate_coil,
     graduate_coil_futures,
@@ -1238,8 +1240,58 @@ class CryptoOpportunityScreener:
                             if self._settings.coil_trigger_15m_recovery_graduation_enabled
                             else EXTENDED_COIL_FAMILIES
                         )
+                        trigger_ctx = self._coil_trigger_context.get(symbol)
                         if (
-                            self._settings.kinetic_ignition_v33_enabled
+                            trigger_ctx is not None
+                            and self._settings.coil_trigger_15m_futures_hold_enabled
+                            and opp.direction is Direction.LONG
+                            and opp.setup_label in (g2_families | GRADUATION_COMPATIBLE_BREAKOUT_LABELS)
+                            and len(opp.checklist) == 5
+                            and all(item[1] is True for item in opp.checklist)
+                            and set(reasons).issubset(
+                                {
+                                    "kinetic_live_entry_extension",
+                                    "kinetic_live_payoff_unavailable",
+                                    "wait_for_retest_only_non_actionable",
+                                    "checklist_consensus_below_5_of_5",
+                                }
+                            )
+                            and (
+                                "checklist_consensus_below_5_of_5" not in reasons
+                                or (
+                                    opp.checklist_verification is not None
+                                    and opp.checklist_verification.passed_count >= 4
+                                    and opp.checklist_verification.derivatives_positioning
+                                )
+                            )
+                        ):
+                            _bars_ctx, _spot_ctx, frozen_trig = trigger_ctx
+                            live_px = (
+                                q_cur.ask
+                                if (q_cur is not None and q_cur.is_valid_book)
+                                else opp.current_price
+                            )
+                            if (
+                                frozen_trig.is_finite()
+                                and frozen_trig > Decimal("0")
+                                and live_px.is_finite()
+                                and Decimal("0") < live_px <= frozen_trig * MAX_HOLD_EXTENSION_RATIO
+                            ):
+                                self._note(
+                                    symbol,
+                                    "publication",
+                                    "publication:confirmed_trigger_handoff_for_g2",
+                                    original_reasons=list(reasons),
+                                )
+                                opp = replace(
+                                    opp,
+                                    publication_lane="WATCHLIST_COIL",
+                                    kinetic_reason=f"confirmed_trigger_handoff_for_g2({opp.kinetic_reason or 'coil'})",
+                                )
+                                rescued = True
+                        if (
+                            not rescued
+                            and self._settings.kinetic_ignition_v33_enabled
                             and opp.direction is Direction.LONG
                             and opp.publication_lane == "ON_RADAR"
                             and opp.setup_label in g2_families
