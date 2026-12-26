@@ -752,8 +752,9 @@ def test_v5b_auto_watchlist_build_response_orders_imminent_armed_g2_above_slow_l
 
 
 def test_v6_three_part_watchlist_anti_selection_and_ceiling_breakout_fix(tmp_path: Path) -> None:
-    # 1. RETEST_ACCUMULATION with >= 6.0% signal->T1 room (MORPHOUSDT class) stays ARMED_G2_CONFIRMATION
-    #    even when trigger->T1 is < 2.40%, whereas cramped < 6.0% signal->T1 (DOGEUSDT) stays MONITORING_ONLY.
+    # 1. RETEST_ACCUMULATION with >= 6.0% signal->T1 room (MORPHOUSDT class) but < 2.40% trigger->T1 room
+    #    MUST align with Scout's trigger geometry (MONITORING_ONLY with explicit retest_plan_only_trigger_near_t1 label),
+    #    never claiming ARMED_G2_CONFIRMATION when Scout will skip its frozen trigger.
     morpho_ep = replace(
         _staged_episode(
             symbol="MORPHOUSDT",
@@ -769,7 +770,9 @@ def test_v6_three_part_watchlist_anti_selection_and_ceiling_breakout_fix(tmp_pat
         last_price=D("1.5623"),
         last_observed_price=D("1.5623"),
     )
-    assert morpho_ep.watchlist_readiness(now=NOW)["watch_stage"] == "ARMED_G2_CONFIRMATION"
+    wr_morpho = morpho_ep.watchlist_readiness(now=NOW)
+    assert wr_morpho["watch_stage"] == "MONITORING_ONLY"
+    assert wr_morpho["readiness_blocker"] == "retest_plan_only_trigger_near_t1"
 
     # 2. is_actionable_watchlist_coil blocks stalled/low-velocity CEILING_BREAKOUT (HMSTR, BCH)
     #    while preserving tight-ceiling (TUSDT td=1.2%, va6=0.43) and active-velocity (XMR td=2.3%, va6=1.33).
@@ -1159,3 +1162,34 @@ def test_v7_g2_2_ultra_tight_15m_coil_resolves_12bar_shelf_for_aigensyn_while_bl
         )
         is None
     )
+
+    # 4. Strictly additive V7.1 guarantee: an already-valid frozen fallback_stop (97.50 @ entry 100.00)
+    #    MUST be preserved rather than widened to a deeper 12-bar wick (96.00 -> 95.52)!
+    tight_lows = [
+        D("96.00"), D("96.00"), D("96.00"), D("96.00"),
+        D("96.00"), D("96.00"), D("99.00"), D("99.00"),
+        D("99.00"), D("99.10"), D("99.20"), D("99.50"),
+    ]
+    tight_bars = [
+        Candle(
+            opened_at=NOW - timedelta(minutes=15 * (len(tight_lows) - idx)),
+            closed_at=NOW - timedelta(minutes=15 * (len(tight_lows) - 1 - idx)),
+            open=D("99.50"),
+            high=D("100.50"),
+            low=lo,
+            close=D("100.00"),
+            volume=D("1000"),
+            quote_volume=D("100000"),
+            taker_buy_volume=D("600"),
+            taker_buy_quote_volume=D("60000"),
+            closed=True,
+        )
+        for idx, lo in enumerate(tight_lows)
+    ]
+    preserved = resolve_breakout_shelf_stop(
+        tight_bars,
+        entry=D("100.00"),
+        tick_size=D("0.01"),
+        fallback_stop=D("97.50"),
+    )
+    assert preserved == (D("97.50"), "frozen_breakout_stop", D("97.50"))

@@ -191,9 +191,23 @@ def resolve_breakout_shelf_stop(
         if imm_risk_pct >= min_risk_pct:
             return imm_stop, "15m_breakout_shelf", immediate_shelf
 
-    # 2. If immediate shelf is ultra-tight (< min_risk_pct), inspect deeper 6-, 12-, and 16-bar
-    #    15m swing shelves (90m / 3h / 4h) before falling back. Never clamps a wide shelf (> max_risk_pct).
-    for lookback in (6, 12, 16):
+    # 2. If immediate shelf is ultra-tight (< min_risk_pct), inspect deeper 6-bar 15m swing shelf
+    lookback_6 = closed[-6:-1] if len(closed) >= 6 else closed[:-1]
+    if lookback_6:
+        shelf_6 = min(b.low for b in lookback_6)
+        if shelf_6.is_finite() and shelf_6 > 0:
+            stop_6 = _buffered(shelf_6)
+            if _in_band(stop_6):
+                return stop_6, "15m_breakout_shelf", shelf_6
+
+    # 3. Fallback to frozen plan stop ONLY if it honestly sits inside [min_risk_pct, max_risk_pct]
+    #    Checked before deeper 12/16-bar lookbacks so an already-valid frozen stop is never widened.
+    if _in_band(fallback_stop):
+        return fallback_stop, "frozen_breakout_stop", fallback_stop
+
+    # 4. Strictly additive fallback when immediate, 6-bar, and frozen stops all miss [min_risk_pct, max_risk_pct]:
+    #    inspect 12- and 16-bar 15m swing shelves (3h / 4h) without clamping wide shelves.
+    for lookback in (12, 16):
         lookback_bars = closed[-lookback:-1] if len(closed) >= lookback else closed[:-1]
         if not lookback_bars:
             continue
@@ -202,10 +216,6 @@ def resolve_breakout_shelf_stop(
             deeper_stop = _buffered(deeper_shelf)
             if _in_band(deeper_stop):
                 return deeper_stop, "15m_breakout_shelf", deeper_shelf
-
-    # 3. Fallback to frozen plan stop ONLY if it honestly sits inside [min_risk_pct, max_risk_pct]
-    if _in_band(fallback_stop):
-        return fallback_stop, "frozen_breakout_stop", fallback_stop
 
     return None
 

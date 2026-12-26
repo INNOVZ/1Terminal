@@ -438,9 +438,13 @@ class AutoWatchEpisode:
                 )
             )
 
-            if not (has_g2_trig_room or has_retest_signal_room):
-                blocker = "insufficient_trigger_to_target_room"
-                label = "T1/T2 too close to trigger for G2 shelf floor (monitoring only)"
+            if not has_g2_trig_room:
+                if has_retest_signal_room:
+                    blocker = "retest_plan_only_trigger_near_t1"
+                    label = "Retest plan only · T1 too close to trigger for G2 (monitoring only)"
+                else:
+                    blocker = "insufficient_trigger_to_target_room"
+                    label = "T1/T2 too close to trigger for G2 shelf floor (monitoring only)"
             elif (
                 effective_px.is_finite()
                 and effective_px > Decimal("0")

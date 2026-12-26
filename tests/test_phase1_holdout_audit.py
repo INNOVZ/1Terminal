@@ -392,3 +392,45 @@ def test_phase1_holdout_verifies_cross_hold_5of5_shelf_early_top10_and_displacem
     assert summary["displaced_published_baseline"] == 1
     assert summary["baseline_winners_displaced"] == 1
     assert summary["early_top10_catches_with_125_reward_left"] == 1
+
+
+def test_phase1_holdout_reads_live_staged_priority_shadow_receipt_schema(tmp_path: Path) -> None:
+    """Regression: KineticScoutService persists `staged_priority_shadow`, not `shadow_ranking`."""
+    receipts_dir = tmp_path / "scout-receipts"
+    evidence_dir = tmp_path / "scout-evidence"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = datetime(2026, 12, 26, 6, 15, tzinfo=UTC)
+    ev = {
+        "anchor_at": t0,
+        "candles_15m": {},
+        "rank_tickers": [],
+        "staged": {},
+        "baseline_enrichments": ["IDUSDT"],
+        "deep": {"published": []},
+    }
+    meta = write_scout_evidence(evidence_dir, t0, "scan-live-schema", ev)
+    receipt = {
+        "schema": "atlas-scout-slot-v1",
+        "scheduled_at": t0.isoformat(),
+        "scan_id": "scan-live-schema",
+        "h1_evidence": meta,
+        "staged_priority_shadow": {
+            "policy": "scout-staged-priority-v1",
+            "publication_enabled": False,
+            "baseline": ["ORCAUSDT", "IDUSDT"],
+            "challenger": ["ORCAUSDT", "FUSDT"],
+            "added": ["FUSDT"],
+            "displaced": ["IDUSDT"],
+        },
+    }
+    slot = scout_slot(t0)
+    (receipts_dir / f"{slot:03d}.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    rep = audit_phase1_scout_holdout(receipts_dir, evidence_dir)
+    assert rep["verification_summary"]["displacement_ticks"] == 1
+    assert rep["verification_summary"]["total_baseline_probes_displaced"] == 1
+    assert len(rep["displacement_events"]) == 1
+    assert rep["displacement_events"][0]["added"] == ["FUSDT"]
+    assert rep["displacement_events"][0]["displaced"][0]["symbol"] == "IDUSDT"

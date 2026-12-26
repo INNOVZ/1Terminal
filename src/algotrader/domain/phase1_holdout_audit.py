@@ -659,8 +659,11 @@ def audit_phase1_scout_holdout(
                 **h1,
             })
 
-        # 2c. Equal-budget displacement accounting from recorded Scout shadow_ranking
-        sr = tick["receipt"].get("shadow_ranking")
+        # 2c. Equal-budget displacement accounting from recorded Scout staged_priority_shadow
+        #     (falling back to legacy shadow_ranking key for older fixtures).
+        sr = tick["receipt"].get("staged_priority_shadow")
+        if not isinstance(sr, dict):
+            sr = tick["receipt"].get("shadow_ranking")
         if isinstance(sr, dict):
             baseline_list = [str(s).upper() for s in (sr.get("baseline") or [])]
             challenger_list = [str(s).upper() for s in (sr.get("challenger") or [])]
