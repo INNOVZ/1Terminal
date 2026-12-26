@@ -16,6 +16,7 @@ from algotrader.config import Settings
 from algotrader.domain.crypto_screener_models import CryptoOpportunity, ScreenerMode
 from algotrader.domain.models import Direction, Instrument, Quote
 from algotrader.domain.ports import DerivativesDataPort, MarketDataPort
+from algotrader.domain.post_blowoff_unwind_watch import PBU_NON_CRYPTO_BASES
 from algotrader.domain.scan_observations import ScanDecisionJournal
 from algotrader.domain.top_gainer_short_watch import (
     TopGainerWatchEpisode,
@@ -211,7 +212,16 @@ class TopGainerShortWatchService:
 
         active = self.store.active_episodes()
         active_by_symbol = {ep.symbol: ep for ep in active}
-        pinned_symbols = [ep.symbol for ep in active]
+        superseded_symbols: set[str] = set()
+        for ep in active:
+            if ep.policy_version == self.policy.version:
+                continue
+            q = quotes_by_symbol.get(ep.symbol)
+            if ep.base_asset.upper() in PBU_NON_CRYPTO_BASES or (
+                q is not None and q.quote_volume_24h < self.policy.min_quote_volume_24h
+            ):
+                superseded_symbols.add(ep.symbol)
+        pinned_symbols = [ep.symbol for ep in active if ep.symbol not in superseded_symbols]
 
         selected = select_top_gainer_instruments(
             instruments,
@@ -222,10 +232,12 @@ class TopGainerShortWatchService:
 
         # Unavailable active watches still own capacity until terminal. Otherwise each
         # outage could admit another full batch and defeat the bounded state contract.
-        new_capacity = max(0, self.policy.max_active_watches - len(active))
+        # Prior-policy rows being cleanly retired on policy upgrade do not block new capacity.
+        retained_active_count = len(active) - len(superseded_symbols)
+        new_capacity = max(0, self.policy.max_active_watches - retained_active_count)
         admitted: list[Instrument] = []
         for inst in selected:
-            if inst.id.symbol in active_by_symbol:
+            if inst.id.symbol in active_by_symbol and inst.id.symbol not in superseded_symbols:
                 admitted.append(inst)
             elif new_capacity > 0:
                 admitted.append(inst)
@@ -302,9 +314,27 @@ class TopGainerShortWatchService:
             updated_episodes.append(next_ep)
 
         evaluated_symbols = {e.symbol for e in updated_episodes}
+        unavailable_active_count = 0
         for previous in active:
             if previous.symbol in evaluated_symbols:
                 continue
+            if previous.symbol in superseded_symbols:
+                updated_episodes.append(
+                    replace(
+                        previous,
+                        updated_at=now,
+                        gates_passed=False,
+                        checklist_passed=0,
+                        state=TopGainerWatchState.INVALIDATED,
+                        watch_tier="invalidated",
+                        latest_blocker="superseded_by_liquid_crypto_policy",
+                        invalidation_reason="superseded_by_liquid_crypto_policy",
+                        collapse_streak=0,
+                        policy_version=self.policy.version,
+                    )
+                )
+                continue
+            unavailable_active_count += 1
             expired = now - previous.enrolled_at >= timedelta(hours=self.policy.max_watch_hours)
             updated_episodes.append(
                 replace(
@@ -324,10 +354,9 @@ class TopGainerShortWatchService:
             "cycle_id": str(uuid4()),
             "evaluated_at": now.isoformat(),
             "policy_version": self.policy.version,
-            "status": "degraded"
-            if any(e.symbol not in evaluated_symbols for e in active)
-            else "completed",
-            "unavailable_active_count": sum(e.symbol not in evaluated_symbols for e in active),
+            "status": "degraded" if unavailable_active_count > 0 else "completed",
+            "unavailable_active_count": unavailable_active_count,
+            "superseded_retired_count": len(superseded_symbols),
             "invalid_quote_count": len(quotes_list) - len(quotes_by_symbol),
             "watched_input_count": len(selected),
             "watching_count": sum(

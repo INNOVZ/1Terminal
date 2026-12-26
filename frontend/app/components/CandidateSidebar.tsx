@@ -796,7 +796,11 @@ const PbuEpisodeCard = memo(function PbuEpisodeCard({
   const gatesPassed = ep.gates_passed ?? 0;
   const gatesTotal = ep.gates_total ?? 5;
   const trackShort =
-    ep.track === "fast_blowoff_failure" ? "FAST BLOWOFF" : "HTF FAILED RETEST";
+    ep.track === "fast_blowoff_failure"
+      ? "FAST BLOWOFF"
+      : ep.track === "pre_loser_trend_break"
+        ? "PRE-LOSER BREAK"
+        : "HTF FAILED RETEST";
   const triggerPrice = pbuBreakdownLevel(ep);
 
   return (

@@ -68,6 +68,7 @@ from algotrader.domain.screener_policy import (
 from algotrader.domain.screener_policy import (
     screening_policy_version_for,
 )
+from algotrader.domain.top_gainer_short_watch import TopGainerWatchPolicy
 from algotrader.domain.watchlist_models import WatchlistItem, WatchlistPriority, WyckoffStage
 from algotrader.infrastructure.persistence import atomic_write_json
 from algotrader.infrastructure.post_blowoff_unwind_watch import PostBlowoffUnwindWatchStore
@@ -253,8 +254,14 @@ def _get_short_watch_service(runtime: Runtime | None = None) -> TopGainerShortWa
         settings = runtime.settings if runtime is not None else load_settings()
         macro_provider = runtime.macro_provider if runtime is not None else None
         store = TopGainerShortWatchStore(settings.state_db_path)
+        policy = TopGainerWatchPolicy(
+            version="top-gainer-short-watch-v3-liquid-crypto",
+            min_quote_volume_24h=settings.top_gainer_short_watch_min_quote_volume_24h,
+            min_24h_gain_pct=settings.top_gainer_short_watch_min_24h_gain_pct,
+            max_watch_hours=settings.top_gainer_short_watch_max_watch_hours,
+        )
         _short_watch_service = TopGainerShortWatchService(
-            store, settings, macro_provider=macro_provider
+            store, settings, policy=policy, macro_provider=macro_provider
         )
     if runtime is not None:
         _short_watch_service.macro_provider = runtime.macro_provider

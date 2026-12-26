@@ -34,6 +34,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     PBU_EMA20_DIST_CAP_SHADOW_PCT,
     PBU_EMA20_DIST_FORMULA_SPEC,
     PBU_GRADUATION_MIN_PRIOR_PUMP_PCT,
+    PBU_MTF_RSI_FORMULA_SPEC,
     PBU_PRIOR_PUMP_WINDOW_SPEC,
     PbuEnrollmentDerivatives,
     PbuEvaluation,
@@ -48,6 +49,7 @@ from algotrader.domain.post_blowoff_unwind_watch import (
     compute_market_breadth_24h_pct,
     compute_pbu_btc_closed_1h_ema20_state,
     compute_pbu_closed_4h_ema50_state,
+    compute_pbu_mtf_rsi_gate_state,
     create_pbu_episode,
     evaluate_pbu_candidate,
     evaluate_pbu_radar_graduation,
@@ -72,6 +74,9 @@ ENROLLMENT_DERIVATIVES_SHARED_TIMEOUT_SECONDS = 3.5
 MAX_ENROLLMENT_4H_EMA50_PER_CYCLE = 4
 ENROLLMENT_4H_EMA50_TIMEOUT_SECONDS = 3.0
 ENROLLMENT_4H_EMA50_SHARED_TIMEOUT_SECONDS = 3.5
+MAX_ENROLLMENT_MTF_RSI_PER_CYCLE = 4
+ENROLLMENT_MTF_RSI_TIMEOUT_SECONDS = 3.0
+ENROLLMENT_MTF_RSI_SHARED_TIMEOUT_SECONDS = 3.5
 MINUTE_REPAIR_GRACE = timedelta(hours=3)
 
 
@@ -89,6 +94,7 @@ class PostBlowoffUnwindWatchService:
     ) -> None:
         self.store = store
         self.settings = settings
+        v5_htf = bool(getattr(settings, "pbu_v5_high_conviction_htf_enabled", True))
         self.policy = policy or PbuWatchPolicy(
             enforce_prior_blowoff_pump_enrollment=bool(
                 getattr(settings, "pbu_enforce_prior_pump_enrollment", True)
@@ -96,6 +102,11 @@ class PostBlowoffUnwindWatchService:
             enforce_rebound_veto_enrollment=bool(
                 getattr(settings, "pbu_enforce_rebound_veto_enrollment", True)
             ),
+            enforce_dead_cat_and_stale_peak_enrollment=v5_htf,
+            require_btc_below_1h_ema20_htf=v5_htf,
+            htf_max_volume_decay=Decimal("0.60") if v5_htf else None,
+            htf_min_drawdown_pct=Decimal("-35.0") if v5_htf else None,
+            require_mtf_macro_or_daily_ob_gate=v5_htf,
         )
         self.top_gainer_store = top_gainer_store
         self._concurrency = max(1, int(concurrency))
@@ -248,6 +259,34 @@ class PostBlowoffUnwindWatchService:
             now=now,
         )
 
+    async def _capture_enrollment_mtf_rsi(
+        self,
+        market: MarketDataPort,
+        instrument: Instrument,
+        now: datetime,
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None, bool | None, str | None]:
+        async def _fetch_both() -> tuple[list[Candle], list[Candle]]:
+            bars_1d_raw, bars_1w_raw = await asyncio.gather(
+                market.candles(instrument, "1d", 40),
+                market.candles(instrument, "1w", 25),
+            )
+            return list(bars_1d_raw), list(bars_1w_raw)
+
+        try:
+            bars_1d, bars_1w = await asyncio.wait_for(
+                _fetch_both(),
+                timeout=ENROLLMENT_MTF_RSI_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            return None, None, None, None, f"fetch_error:{type(exc).__name__}"
+        return compute_pbu_mtf_rsi_gate_state(
+            candles_1d=bars_1d,
+            candles_1w=bars_1w,
+            now=now,
+            weekly_rsi_max=self.policy.mtf_weekly_rsi_max,
+            daily_7d_peak_rsi_min=self.policy.mtf_daily_7d_peak_rsi_min,
+        )
+
     async def run_cycle(
         self,
         market: MarketDataPort,
@@ -255,6 +294,7 @@ class PostBlowoffUnwindWatchService:
         evaluated_at: datetime | None = None,
         derivatives_port: DerivativesDataPort | None = None,
         capture_4h_ema50: bool | None = None,
+        capture_mtf_rsi: bool | None = None,
     ) -> dict[str, Any]:
         timestamp = evaluated_at or datetime.now(UTC)
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
@@ -264,6 +304,9 @@ class PostBlowoffUnwindWatchService:
         effective_capture_4h = (
             derivatives_port is not None if capture_4h_ema50 is None else bool(capture_4h_ema50)
         )
+        effective_capture_mtf = (
+            derivatives_port is not None if capture_mtf_rsi is None else bool(capture_mtf_rsi)
+        )
         try:
             return await self._run_cycle(
                 market,
@@ -272,6 +315,7 @@ class PostBlowoffUnwindWatchService:
                 cancel_event=cancel_event,
                 derivatives_port=derivatives_port,
                 capture_4h_ema50=effective_capture_4h,
+                capture_mtf_rsi=effective_capture_mtf,
             )
         except asyncio.CancelledError:
             cancel_event.set()
@@ -302,6 +346,7 @@ class PostBlowoffUnwindWatchService:
         cancel_event: threading.Event,
         derivatives_port: DerivativesDataPort | None = None,
         capture_4h_ema50: bool = False,
+        capture_mtf_rsi: bool = False,
     ) -> dict[str, Any]:
         instruments = list(await market.instruments())
         quotes_list = list(await market.quotes(instruments))
@@ -326,6 +371,7 @@ class PostBlowoffUnwindWatchService:
             tuple[str, ...],
             dict[str, dict[str, Any]],
             dict[str, dict[str, Any]],
+            dict[str, dict[str, Any]],
         ]:
             cooldown_loader = getattr(self.store, "latest_cooldown_state_by_symbol", None)
             cooldown_state: dict[str, tuple[datetime, PbuWatchState | None, Decimal | None]]
@@ -346,6 +392,7 @@ class PostBlowoffUnwindWatchService:
                 self._active_top_gainer_handoff_symbols(),
                 self.store.recent_staging_records(now=now, max_age_hours=24),
                 self.store.recent_staging_records(now=now, max_age_hours=6),
+                self.store.recent_staging_records(now=now, max_age_hours=36),
             )
 
         (
@@ -355,6 +402,7 @@ class PostBlowoffUnwindWatchService:
             handoff_symbols,
             prior_staging,
             recent_6h_staging,
+            recent_36h_staging,
         ) = await asyncio.to_thread(_load_store_state)
         active_by_symbol = {ep.symbol: ep for ep in active}
         # Cap persisted staging pins to the 5 most recently staged symbols (<= 6h old) so stale
@@ -365,7 +413,18 @@ class PostBlowoffUnwindWatchService:
             if rec.get("stage") == PbuFunnelStage.EXHAUSTION_STAGING.value
             and sym not in active_by_symbol
         )[:5]
-        combined_handoffs = tuple(dict.fromkeys((*handoff_symbols, *staged_exhaustion_symbols)))
+        # v5.0: Pin recent verified EARLY_WATCH blow-offs for up to 36h so cooling gainers
+        # never vanish in the +10% -> -8% 24h-change blind zone before printing their retest.
+        early_watch_pinned_symbols = tuple(
+            sym
+            for sym, rec in recent_36h_staging.items()
+            if rec.get("stage") == PbuFunnelStage.EARLY_WATCH.value
+            and sym not in active_by_symbol
+            and sym not in staged_exhaustion_symbols
+        )[:15]
+        combined_handoffs = tuple(
+            dict.fromkeys((*handoff_symbols, *staged_exhaustion_symbols, *early_watch_pinned_symbols))
+        )
 
         active_refreshes = {
             sym: inst_by_symbol[sym] for sym in active_by_symbol if sym in inst_by_symbol
@@ -467,6 +526,7 @@ class PostBlowoffUnwindWatchService:
         btc_ema20_1h, btc_below_1h_ema20, btc_1h_ema20_missing_reason = (
             compute_pbu_btc_closed_1h_ema20_state(btc_raw or (), now=now)
         )
+        btc_1h_ema20_known = btc_below_1h_ema20 is not None
 
         updated_episodes: list[PbuWatchEpisode] = []
         active_after: list[PbuWatchEpisode] = []
@@ -640,6 +700,8 @@ class PostBlowoffUnwindWatchService:
                 policy=self.policy,
                 market_breadth_24h_pct=market_breadth_24h_pct,
                 btc_ret_6h_pct=btc_ret_6h_pct,
+                btc_below_1h_ema20=btc_below_1h_ema20,
+                btc_1h_ema20_known=btc_1h_ema20_known,
             )
             if not ev.qualified:
                 rejection_counts[ev.reason] += 1
@@ -653,6 +715,8 @@ class PostBlowoffUnwindWatchService:
                         policy=cf_no_breadth_policy,
                         market_breadth_24h_pct=market_breadth_24h_pct,
                         btc_ret_6h_pct=btc_ret_6h_pct,
+                        btc_below_1h_ema20=btc_below_1h_ema20,
+                        btc_1h_ema20_known=btc_1h_ema20_known,
                     )
                     if cf_ev.qualified and cf_ev.bracket is not None:
                         breadth_cf_would_qualify_above_65.append(
@@ -710,6 +774,90 @@ class PostBlowoffUnwindWatchService:
             self.policy.non_priority_max_active_watches, self.policy.max_active_watches
         )
         non_priority_active = sum(1 for ep in active_after if not is_pbu_unified_blowoff(ep))
+
+        # v5.0 Pre-enrollment bounded fail-closed MTF RSI gate (`1W RSI14 < 45 OR 1D 7d-Peak >= 65`).
+        mtf_results: dict[
+            str, tuple[Decimal | None, Decimal | None, Decimal | None, bool | None, str | None]
+        ] = {}
+        mtf_rsi_evaluated = 0
+        mtf_rsi_passed_count = 0
+        mtf_rsi_blocked_failed = 0
+        mtf_rsi_blocked_missing = 0
+        if capture_mtf_rsi and qualified_new:
+            mtf_to_fetch: list[Instrument] = []
+            sim_active_count = len(active_after)
+            sim_non_priority = non_priority_active
+            sim_syms = set(active_symbols_after)
+            sim_bases = set(active_bases_after)
+            for is_priority, inst, _ev, _cand_bars in qualified_new:
+                sym = inst.id.symbol
+                if sym in sim_syms or inst.base_asset in sim_bases:
+                    continue
+                if sim_active_count >= self.policy.max_active_watches:
+                    continue
+                if not is_priority and sim_non_priority >= non_priority_cap:
+                    continue
+                sim_syms.add(sym)
+                sim_bases.add(inst.base_asset)
+                sim_active_count += 1
+                if not is_priority:
+                    sim_non_priority += 1
+                if len(mtf_to_fetch) < MAX_ENROLLMENT_MTF_RSI_PER_CYCLE:
+                    mtf_to_fetch.append(inst)
+                else:
+                    mtf_results[sym] = (
+                        None,
+                        None,
+                        None,
+                        None,
+                        "enrollment_mtf_rsi_budget_exhausted",
+                    )
+            if mtf_to_fetch:
+                mtf_task_map: dict[
+                    asyncio.Task[
+                        tuple[
+                            Decimal | None,
+                            Decimal | None,
+                            Decimal | None,
+                            bool | None,
+                            str | None,
+                        ]
+                    ],
+                    str,
+                ] = {
+                    asyncio.create_task(self._capture_enrollment_mtf_rsi(market, m_inst, now)): m_inst.id.symbol
+                    for m_inst in mtf_to_fetch
+                }
+                done_mtf, pending_mtf = await asyncio.wait(
+                    set(mtf_task_map),
+                    timeout=ENROLLMENT_MTF_RSI_SHARED_TIMEOUT_SECONDS,
+                )
+                for p_task in pending_mtf:
+                    p_task.cancel()
+                if pending_mtf:
+                    await asyncio.gather(*pending_mtf, return_exceptions=True)
+                for m_task, m_sym in mtf_task_map.items():
+                    if m_task in done_mtf and not m_task.cancelled():
+                        m_exc = m_task.exception()
+                        if m_exc is not None:
+                            mtf_results[m_sym] = (
+                                None,
+                                None,
+                                None,
+                                None,
+                                f"fetch_error:{type(m_exc).__name__}",
+                            )
+                        else:
+                            mtf_results[m_sym] = m_task.result()
+                    else:
+                        mtf_results[m_sym] = (
+                            None,
+                            None,
+                            None,
+                            None,
+                            "shared_timeout_exceeded",
+                        )
+
         deriv_fetches_used = 0
         pending_deriv_slots: list[tuple[int, int, Instrument]] = []
         ema50_4h_fetches_used = 0
@@ -757,7 +905,50 @@ class PostBlowoffUnwindWatchService:
                     "reason": "capacity_reserved_non_priority",
                 })
                 continue
-            prior_cycles = int(prior_staging.get(sym, {}).get("cycles_staged", 0))
+            rsi_1w, rsi_1d, rsi_1d_peak_7d, mtf_passed, mtf_missing_reason = mtf_results.get(
+                sym, (None, None, None, None, None)
+            )
+            if capture_mtf_rsi:
+                mtf_rsi_evaluated += 1
+                if mtf_passed is True:
+                    mtf_rsi_passed_count += 1
+                elif self.policy.require_mtf_macro_or_daily_ob_gate:
+                    block_reason = (
+                        "mtf_rsi_gate_failed" if mtf_passed is False else "mtf_rsi_unavailable"
+                    )
+                    rejection_counts[block_reason] += 1
+                    if mtf_passed is False:
+                        mtf_rsi_blocked_failed += 1
+                    else:
+                        mtf_rsi_blocked_missing += 1
+                    q_block = quotes_by_symbol.get(sym)
+                    if q_block is not None:
+                        staged_block = replace(
+                            ev,
+                            qualified=False,
+                            stage=PbuFunnelStage.EXHAUSTION_STAGING,
+                            reason=block_reason,
+                        ).stage_summary_dict(base_asset=inst.base_asset, last_price=q_block.last)
+                        staged_block["rsi_1w"] = (
+                            round(float(rsi_1w), 2) if rsi_1w is not None else None
+                        )
+                        staged_block["rsi_1d"] = (
+                            round(float(rsi_1d), 2) if rsi_1d is not None else None
+                        )
+                        staged_block["rsi_1d_peak_7d"] = (
+                            round(float(rsi_1d_peak_7d), 2) if rsi_1d_peak_7d is not None else None
+                        )
+                        staged_block["mtf_rsi_gate_passed"] = mtf_passed
+                        staged_block["mtf_rsi_missing_reason"] = mtf_missing_reason
+                        staging_candidates.append(staged_block)
+                    continue
+            prior_rec = prior_staging.get(sym)
+            prior_cycles = (
+                int(prior_rec.get("cycles_staged", 0))
+                if prior_rec is not None
+                and prior_rec.get("stage") == PbuFunnelStage.EXHAUSTION_STAGING.value
+                else 0
+            )
             new_ep = create_pbu_episode(
                 symbol=sym,
                 base_asset=inst.base_asset,
@@ -770,6 +961,11 @@ class PostBlowoffUnwindWatchService:
                 btc_ema20_1h=btc_ema20_1h,
                 btc_below_1h_ema20=btc_below_1h_ema20,
                 btc_1h_ema20_missing_reason=btc_1h_ema20_missing_reason,
+                rsi_1w=rsi_1w,
+                rsi_1d=rsi_1d,
+                rsi_1d_peak_7d=rsi_1d_peak_7d,
+                mtf_rsi_gate_passed=mtf_passed,
+                mtf_rsi_missing_reason=mtf_missing_reason,
             )
             if rebound_capture:
                 new_ep = replace(
@@ -981,6 +1177,7 @@ class PostBlowoffUnwindWatchService:
             ),
             "handoff_symbols_count": len(handoff_symbols),
             "persisted_staging_pinned_count": len(staged_exhaustion_symbols),
+            "persisted_early_watch_pinned_count": len(early_watch_pinned_symbols),
             "stage0_selected": len(selected),
             "stage0_selection": stage0_plan.as_dict(total_1h_kline_calls=len(to_fetch)),
             "f3_prior_pump_challenger": {
@@ -1019,13 +1216,26 @@ class PostBlowoffUnwindWatchService:
             },
             "btc_1h_ema20_challenger": {
                 "formula_spec": PBU_BTC_1H_EMA20_FORMULA_SPEC,
-                "shadow_only": True,
+                "shadow_only": not self.policy.require_btc_below_1h_ema20_htf,
+                "enforced_on_htf": self.policy.require_btc_below_1h_ema20_htf,
                 "btc_ema20_1h": float(btc_ema20_1h) if btc_ema20_1h is not None else None,
                 "btc_below_1h_ema20": btc_below_1h_ema20,
                 "missing_reason": btc_1h_ema20_missing_reason,
                 "enrolled_below_this_cycle": enrolled_btc_below_1h_ema20,
                 "enrolled_at_or_above_this_cycle": enrolled_btc_at_or_above_1h_ema20,
                 "enrolled_missing_this_cycle": enrolled_btc_1h_ema20_missing,
+            },
+            "mtf_rsi_challenger": {
+                "formula_spec": PBU_MTF_RSI_FORMULA_SPEC,
+                "enforced": bool(
+                    self.policy.require_mtf_macro_or_daily_ob_gate and capture_mtf_rsi
+                ),
+                "weekly_rsi_max": float(self.policy.mtf_weekly_rsi_max),
+                "daily_7d_peak_rsi_min": float(self.policy.mtf_daily_7d_peak_rsi_min),
+                "evaluated_this_cycle": mtf_rsi_evaluated,
+                "passed_this_cycle": mtf_rsi_passed_count,
+                "blocked_failed_this_cycle": mtf_rsi_blocked_failed,
+                "blocked_missing_this_cycle": mtf_rsi_blocked_missing,
             },
             "pending_25r_runners_checked": pending_25r_checked,
             "pending_25r_runners_completed": pending_25r_completed,
@@ -1054,11 +1264,22 @@ class PostBlowoffUnwindWatchService:
             cycle_summary["rebound_research_capture"] = True
         if minute_enabled:
             cycle_summary.update(minute_counts, minute_expiries_pending=deferred_minute_expiries)
+        persisted_early_watch = [
+            cand
+            for cand in early_watch_candidates
+            if (cand.get("pre_peak_pump_pct") or 0.0) >= 25.0
+            and cand.get("net_pump_vs_72h_open_pct") is not None
+            and float(cand["net_pump_vs_72h_open_pct"]) >= 15.0
+            and cand.get("peak_vs_98h_high_ratio") is not None
+            and float(cand["peak_vs_98h_high_ratio"]) >= 0.90
+            and cand.get("drawdown_from_peak_pct") is not None
+            and float(cand["drawdown_from_peak_pct"]) >= -38.0
+        ][:15]
         await asyncio.to_thread(
             self.store.save_cycle,
             cycle_summary,
             updated_episodes,
-            staged_candidates=staging_candidates,
+            staged_candidates=[*staging_candidates, *persisted_early_watch],
             enrolled_symbols=enrolled_symbols,
             evaluated_at=now,
             cancel_event=cancel_event,
@@ -1161,7 +1382,11 @@ class PostBlowoffUnwindWatchService:
             else []
         )
         version_matched = [ep for ep in combined if ep.policy_version == self.policy.version]
-        persisted_staging = list(staging_records.values())
+        persisted_staging = [
+            rec
+            for rec in staging_records.values()
+            if rec.get("stage") == PbuFunnelStage.EXHAUSTION_STAGING.value
+        ]
         stages: list[dict[str, Any]] = []
         if (
             self.settings.post_blowoff_unwind_watch_enabled
@@ -1183,6 +1408,7 @@ class PostBlowoffUnwindWatchService:
                         "symbol": symbol,
                         "stage": row["stage"],
                         "reason": row["reason"],
+                        "track": row.get("track"),
                         "observed_at": observed_at.isoformat(),
                         "expires_at": (observed_at + self._watchlist_max_age).isoformat(),
                         "radar_lane": "WATCHLIST" if is_wl_stage else "SHADOW_ONLY",

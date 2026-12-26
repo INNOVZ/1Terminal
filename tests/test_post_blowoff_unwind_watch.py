@@ -1250,6 +1250,7 @@ async def test_pbu_service_end_to_end_enroll_resolve_and_cooldown(
     settings = Settings(
         state_db_path=db_path, post_blowoff_unwind_watch_enabled=True,
         pbu_minute_outcomes_enabled=minute_enabled, pbu_rebound_research_enabled=rebound_enabled,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     service = PostBlowoffUnwindWatchService(store, settings)
 
@@ -1424,6 +1425,7 @@ def test_portal_pbu_watch_asgi_flag_off_and_flag_on(
             operator_token=token,
             screener_cron_enabled=False,
             post_blowoff_unwind_watch_enabled=True,
+            pbu_v5_high_conviction_htf_enabled=False,
         )
         return _FakeRuntime(active)
 
@@ -1434,6 +1436,7 @@ def test_portal_pbu_watch_asgi_flag_off_and_flag_on(
             operator_token=token,
             screener_cron_enabled=False,
             post_blowoff_unwind_watch_enabled=True,
+            pbu_v5_high_conviction_htf_enabled=False,
         )
     )
     with TestClient(app_on) as client_on:
@@ -1481,7 +1484,11 @@ async def test_pbu_performance_519_symbol_universe_bounded_latency(tmp_path: Pat
 
     market = _FakePbuMarket(insts, quotes, candles_map)
     store = PostBlowoffUnwindWatchStore(tmp_path / "perf.sqlite3")
-    settings = Settings(state_db_path=tmp_path / "perf.sqlite3", post_blowoff_unwind_watch_enabled=True)
+    settings = Settings(
+        state_db_path=tmp_path / "perf.sqlite3",
+        post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
+    )
     service = PostBlowoffUnwindWatchService(store, settings)
 
     t_start = time.perf_counter()
@@ -1504,7 +1511,11 @@ async def test_pbu_v4_persistent_staging_btc_relative_weakness_and_tier_a(tmp_pa
     """Verify persistent SQLite staging -> graduation traceability, BTC 6h relative weakness, and TIER_A tagging."""
     db_path = tmp_path / "v4_staging.sqlite3"
     store = PostBlowoffUnwindWatchStore(db_path)
-    settings = Settings(state_db_path=db_path, post_blowoff_unwind_watch_enabled=True)
+    settings = Settings(
+        state_db_path=db_path,
+        post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
+    )
     svc = PostBlowoffUnwindWatchService(store, settings)
 
     # BTCUSDT flat/slightly up over 6h (+1.0%)
@@ -1750,7 +1761,10 @@ async def test_pbu_v4_btc_gap_rejects_mislabeled_6h_telemetry(tmp_path: Path) ->
     """Missing hour in BTCUSDT history must produce btc_ret_6h_pct=None (never label 7h span as 6h)."""
     db = tmp_path / "btc_gap.sqlite3"
     store = PostBlowoffUnwindWatchStore(db)
-    svc = PostBlowoffUnwindWatchService(store, Settings(state_db_path=db))
+    svc = PostBlowoffUnwindWatchService(
+        store,
+        Settings(state_db_path=db, pbu_v5_high_conviction_htf_enabled=False),
+    )
 
     btc_bars: list[Candle] = []
     for i in range(-8, 0):
@@ -1930,6 +1944,7 @@ async def test_pbu_v4_timeout_504_followed_by_retry_never_creates_duplicate_acti
         state_db_path=db,
         operator_token=token,
         post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     service = PostBlowoffUnwindWatchService(store, settings)
     current = datetime.now(UTC)
@@ -2079,6 +2094,7 @@ async def test_pbu_v4_end_to_end_asgi_staging_enrollment_target_and_cooldown(
         state_db_path=db,
         operator_token=token,
         post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     store = PostBlowoffUnwindWatchStore(db)
     service = PostBlowoffUnwindWatchService(store, settings)
@@ -3176,7 +3192,12 @@ async def test_pbu_slot_reservation_and_enrollment_derivatives_telemetry(tmp_pat
     store2 = PostBlowoffUnwindWatchStore(db2)
     svc2 = PostBlowoffUnwindWatchService(
         store2,
-        Settings(_env_file=None, state_db_path=db2, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+        Settings(
+            _env_file=None,
+            state_db_path=db2,
+            post_blowoff_unwind_watch_enabled=True,
+            pbu_v5_high_conviction_htf_enabled=False,
+        ),  # type: ignore[call-arg]
     )
     cyc2 = await svc2.run_cycle(
         _FakePbuMarket([_inst("BTCUSDT"), _inst("NEWA1USDT")], quotes[:1] + quotes[2:3], {"BTCUSDT": btc_bars, "NEWA1USDT": ta_bars}),
@@ -3206,7 +3227,12 @@ async def test_pbu_enrollment_derivatives_parallel_shared_deadline(
     store = PostBlowoffUnwindWatchStore(db)
     svc = PostBlowoffUnwindWatchService(
         store,
-        Settings(_env_file=None, state_db_path=db, post_blowoff_unwind_watch_enabled=True),  # type: ignore[call-arg]
+        Settings(
+            _env_file=None,
+            state_db_path=db,
+            post_blowoff_unwind_watch_enabled=True,
+            pbu_v5_high_conviction_htf_enabled=False,
+        ),  # type: ignore[call-arg]
     )
     btc_bars = _custom_series_candles(
         T0,
@@ -3436,6 +3462,7 @@ async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_
         post_blowoff_unwind_watch_enabled=True,
         pbu_enforce_prior_pump_enrollment=False,
         pbu_enforce_rebound_veto_enrollment=False,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     svc_shadow = PostBlowoffUnwindWatchService(store_shadow, settings_shadow)
     assert svc_shadow.policy.enforce_prior_blowoff_pump_enrollment is False
@@ -3470,6 +3497,7 @@ async def test_f3_prior_pump_challenger_logs_counterfactual_and_enforces_single_
     settings_enf = Settings(
         state_db_path=db_enf,
         post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     svc_enf = PostBlowoffUnwindWatchService(store_enf, settings_enf)
     assert svc_enf.policy.enforce_prior_blowoff_pump_enrollment is True

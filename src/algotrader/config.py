@@ -103,6 +103,14 @@ class Settings(BaseSettings):
     pbu_handoff_derivatives_capture_enabled: bool = True
     pbu_enforce_prior_pump_enrollment: bool = True
     pbu_enforce_rebound_veto_enrollment: bool = True
+    pbu_v5_high_conviction_htf_enabled: bool = True
+    top_gainer_short_watch_min_quote_volume_24h: Decimal = Field(
+        default=Decimal("20000000"), ge=0
+    )
+    top_gainer_short_watch_min_24h_gain_pct: Decimal = Field(
+        default=Decimal("15.0"), ge=0, le=Decimal("200")
+    )
+    top_gainer_short_watch_max_watch_hours: int = Field(default=36, ge=6, le=168)
     watchlist_unknown_telemetry_grace_cycles: int = Field(default=0, ge=0, le=3)
     continuation_canary_max_symbols: int = Field(default=30, ge=1, le=100)
     continuation_canary_seconds: float = Field(default=10.0, gt=0, le=30)

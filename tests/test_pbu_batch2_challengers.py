@@ -264,7 +264,10 @@ async def test_service_logs_breadth_above_65_counterfactual_and_captures_4h_ema5
             return c_quiet
 
     store1 = PostBlowoffUnwindWatchStore(tmp_path / "rally.sqlite")
-    svc1 = PostBlowoffUnwindWatchService(store1, Settings(pbu_minute_outcomes_enabled=False))
+    svc1 = PostBlowoffUnwindWatchService(
+        store1,
+        Settings(pbu_minute_outcomes_enabled=False, pbu_v5_high_conviction_htf_enabled=False),
+    )
     cyc_rally = await svc1.run_cycle(_Market(insts_rally, quotes_rally), evaluated_at=t0, capture_4h_ema50=True)  # type: ignore[arg-type]
 
     assert cyc_rally["enrolled_count"] == 0
@@ -284,7 +287,10 @@ async def test_service_logs_breadth_above_65_counterfactual_and_captures_4h_ema5
         _q("BTCUSDT", "90000", "-1"),
     ]
     store2 = PostBlowoffUnwindWatchStore(tmp_path / "bear.sqlite")
-    svc2 = PostBlowoffUnwindWatchService(store2, Settings(pbu_minute_outcomes_enabled=False))
+    svc2 = PostBlowoffUnwindWatchService(
+        store2,
+        Settings(pbu_minute_outcomes_enabled=False, pbu_v5_high_conviction_htf_enabled=False),
+    )
     cyc_bear = await svc2.run_cycle(_Market(insts_rally, quotes_bear), evaluated_at=t0, capture_4h_ema50=True)  # type: ignore[arg-type]
 
     assert cyc_bear["enrolled_count"] == 1
@@ -655,6 +661,7 @@ async def test_v42_parabolic_new_peak_resets_stop_breached_cooldown(tmp_path: Pa
         _env_file=None,  # type: ignore[call-arg]
         state_db_path=db,
         post_blowoff_unwind_watch_enabled=True,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     svc = PostBlowoffUnwindWatchService(store, settings)
 
@@ -964,7 +971,7 @@ async def test_v42_shadow_instrumentation_live_cycle_and_10_cohorts_without_poli
         _quote,
     )
 
-    assert POLICY_VERSION == "pbu-shadow-watch-v4.2-unified-blowoff"
+    assert POLICY_VERSION == "pbu-shadow-watch-v5.0-unified-preloser"
     t0 = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
     db = tmp_path / "shadow_v42.sqlite3"
     store = PostBlowoffUnwindWatchStore(db)
@@ -973,6 +980,7 @@ async def test_v42_shadow_instrumentation_live_cycle_and_10_cohorts_without_poli
         state_db_path=db,
         post_blowoff_unwind_watch_enabled=True,
         pbu_minute_outcomes_enabled=False,
+        pbu_v5_high_conviction_htf_enabled=False,
     )
     svc = PostBlowoffUnwindWatchService(store, settings)
     token_bars = _blowoff_unwind_candles(t0, peak=2.00, low_base=1.00, final_close=1.18, bars_count=98)
@@ -990,7 +998,7 @@ async def test_v42_shadow_instrumentation_live_cycle_and_10_cohorts_without_poli
         {"BTCUSDT": btc_bars, "BLOWUSDT": token_bars},
     )
     cyc = await svc.run_cycle(market, evaluated_at=t0)
-    assert cyc["policy_version"] == "pbu-shadow-watch-v4.2-unified-blowoff"
+    assert cyc["policy_version"] == "pbu-shadow-watch-v5.0-unified-preloser"
     assert cyc["enrolled_count"] == 1
     assert cyc["btc_1h_ema20_challenger"]["btc_below_1h_ema20"] is True
     assert cyc["btc_1h_ema20_challenger"]["enrolled_below_this_cycle"] == 1

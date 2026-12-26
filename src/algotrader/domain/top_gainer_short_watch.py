@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from algotrader.domain.crypto_screener_models import CryptoOpportunity
 from algotrader.domain.models import Direction, Instrument, MarketKind, Quote, Venue
+from algotrader.domain.post_blowoff_unwind_watch import PBU_NON_CRYPTO_BASES
 
 ZERO = Decimal("0")
 
@@ -36,6 +37,7 @@ class TopGainerWatchPolicy:
     confirmed_checklist_required: int = 5
     squeeze_stop_cap_pct: Decimal = Decimal("0.06")
     bottom_collapse_cycles_required: int = 2
+    max_unwound_drawdown_pct: Decimal = Decimal("-38.0")
 
     def __post_init__(self) -> None:
         if self.top_n_gainers < 1 or self.max_active_watches < self.top_n_gainers:
@@ -130,6 +132,7 @@ def _deduplicated_liquid_usdm(
             or inst.market_kind != MarketKind.FUTURES
             or inst.id.venue != Venue.BINANCE_USDM
             or inst.quote_asset not in ("USDT", "USDC")
+            or inst.base_asset.upper() in PBU_NON_CRYPTO_BASES
         ):
             continue
         q = quotes.get(inst.id.symbol)
@@ -431,6 +434,22 @@ def advance_top_gainer_watch_episode(
             latest_blocker=None,
             confirmed_at=now,
             confirmed_opportunity=opportunity.as_dict() if opportunity is not None else None,
+            collapse_streak=0,
+        )
+
+    drawdown_from_peak_pct = (
+        (price - base_update.peak_price) / base_update.peak_price * Decimal("100")
+        if base_update.peak_price > ZERO
+        else ZERO
+    )
+    if drawdown_from_peak_pct <= policy.max_unwound_drawdown_pct:
+        return replace(
+            base_update,
+            state=TopGainerWatchState.INVALIDATED,
+            watch_tier="invalidated",
+            confirmed_at=None,
+            confirmed_opportunity=None,
+            invalidation_reason="blowoff_already_unwound_38pct",
             collapse_streak=0,
         )
 

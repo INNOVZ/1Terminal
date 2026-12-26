@@ -190,6 +190,13 @@ class PostBlowoffUnwindWatchStore:
             "btc_ema20_1h": str(ep.btc_ema20_1h) if ep.btc_ema20_1h is not None else None,
             "btc_below_1h_ema20": ep.btc_below_1h_ema20,
             "btc_1h_ema20_missing_reason": ep.btc_1h_ema20_missing_reason,
+            "rsi_1w": str(ep.rsi_1w) if ep.rsi_1w is not None else None,
+            "rsi_1d": str(ep.rsi_1d) if ep.rsi_1d is not None else None,
+            "rsi_1d_peak_7d": (
+                str(ep.rsi_1d_peak_7d) if ep.rsi_1d_peak_7d is not None else None
+            ),
+            "mtf_rsi_gate_passed": ep.mtf_rsi_gate_passed,
+            "mtf_rsi_missing_reason": ep.mtf_rsi_missing_reason,
             "entry_bid_price": (
                 str(ep.entry_bid_price) if ep.entry_bid_price is not None else None
             ),
@@ -387,6 +394,21 @@ class PostBlowoffUnwindWatchStore:
             btc_1h_ema20_missing_reason=(
                 str(d["btc_1h_ema20_missing_reason"])
                 if d.get("btc_1h_ema20_missing_reason") is not None
+                else None
+            ),
+            rsi_1w=Decimal(str(d["rsi_1w"])) if d.get("rsi_1w") is not None else None,
+            rsi_1d=Decimal(str(d["rsi_1d"])) if d.get("rsi_1d") is not None else None,
+            rsi_1d_peak_7d=(
+                Decimal(str(d["rsi_1d_peak_7d"])) if d.get("rsi_1d_peak_7d") is not None else None
+            ),
+            mtf_rsi_gate_passed=(
+                bool(d["mtf_rsi_gate_passed"])
+                if d.get("mtf_rsi_gate_passed") is not None
+                else None
+            ),
+            mtf_rsi_missing_reason=(
+                str(d["mtf_rsi_missing_reason"])
+                if d.get("mtf_rsi_missing_reason") is not None
                 else None
             ),
             entry_bid_price=(
@@ -774,12 +796,28 @@ class PostBlowoffUnwindWatchStore:
                     sym = str(cand.get("symbol") or "").strip()
                     if not sym:
                         continue
+                    cand_stage = str(cand.get("stage") or "exhaustion_staging")
                     existing = conn.execute(
-                        "SELECT first_staged_at, cycles_staged FROM pbu_shadow_staging WHERE symbol = ?",
+                        "SELECT stage, first_staged_at, cycles_staged FROM pbu_shadow_staging WHERE symbol = ?",
                         (sym,),
                     ).fetchone()
-                    first_at = str(existing["first_staged_at"]) if existing is not None else eval_iso
-                    cycles_n = int(existing["cycles_staged"]) + 1 if existing is not None else 1
+                    if cand_stage == "early_watch":
+                        first_at = (
+                            str(existing["first_staged_at"]) if existing is not None else eval_iso
+                        )
+                        cycles_n = (
+                            int(existing["cycles_staged"])
+                            if existing is not None and str(existing["stage"]) == "exhaustion_staging"
+                            else 0
+                        )
+                    else:
+                        is_continuing_staging = (
+                            existing is not None and str(existing["stage"]) == "exhaustion_staging"
+                        )
+                        first_at = (
+                            str(existing["first_staged_at"]) if is_continuing_staging else eval_iso
+                        )
+                        cycles_n = int(existing["cycles_staged"]) + 1 if is_continuing_staging else 1
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO pbu_shadow_staging
@@ -788,7 +826,7 @@ class PostBlowoffUnwindWatchStore:
                         """,
                         (
                             sym,
-                            str(cand.get("stage") or "exhaustion_staging"),
+                            cand_stage,
                             str(cand.get("reason") or ""),
                             first_at,
                             eval_iso,

@@ -122,6 +122,7 @@ interface PbuWatchPayload {
 }
 
 function formatTrack(track: string): string {
+  if (track === "pre_loser_trend_break") return "Pre-Loser Break";
   if (track === "fast_blowoff_failure") return "Fast Blow-Off";
   if (track === "htf_downtrend_failed_retest") return "HTF Failed Retest";
   return track.replace(/_/g, " ");
@@ -134,6 +135,12 @@ function formatReason(reason: string): string {
     early_watch_above_htf_trend: "Above HTF trend / EMA20>EMA50",
     broad_market_rally_guard: "Blocked by rally breadth guard",
     market_breadth_unavailable: "Breadth unavailable",
+    btc_above_1h_ema20_headwind: "BTC >= 1H EMA20 headwind",
+    btc_1h_ema20_unavailable: "BTC 1H EMA20 unavailable",
+    mtf_rsi_gate_failed: "Blocked by 1W/1D MTF RSI gate",
+    mtf_rsi_unavailable: "1W/1D MTF RSI unavailable",
+    pre_loser_macd_1h_not_falling: "Awaiting 1H MACD rollover",
+    volume_not_decayed_above_060: "Volume not decayed (>0.60x)",
   };
   return labels[reason] ?? reason.replace(/_/g, " ");
 }
