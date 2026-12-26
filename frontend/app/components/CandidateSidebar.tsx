@@ -1317,7 +1317,6 @@ function CandidateSidebar({
   const quoteNow = Math.max(quoteTickNow, radarQuotesClock ?? 0);
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
-  const [showMonitoringOnly, setShowMonitoringOnly] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollNavIdRef = useRef<string | null>(null);
@@ -1331,14 +1330,10 @@ function CandidateSidebar({
     return watchlistEpisodes.filter((ep) => !radarSymbols.has(ep.symbol.toUpperCase()));
   }, [opportunities, watchlistEpisodes]);
 
-  // Phase 0 display-only split: keep Armed G2 coils (including thin-staging-payoff coils) in main Watchlist,
-  // and tuck non-G2 Monitoring-Only cards behind a collapsed secondary toggle.
+  // Display-only Watchlist view: show Armed G2 coils (including thin-staging-payoff coils)
+  // in the Watchlist tab and omit non-G2 Monitoring-Only cards from the Watchlist UI.
   const armedWatchlist = useMemo(
     () => disjointWatchlist.filter(isArmedOrRadarWatchEpisode),
-    [disjointWatchlist],
-  );
-  const monitoringWatchlist = useMemo(
-    () => disjointWatchlist.filter((ep) => !isArmedOrRadarWatchEpisode(ep)),
     [disjointWatchlist],
   );
 
@@ -1415,8 +1410,8 @@ function CandidateSidebar({
     });
   }, [opportunities, normalizedQuery, isSearching, filter]);
 
-  // Filtered 5/5 / 4/5 Watchlist episodes:
-  // - In default Watchlist tab, show Armed G2 coils (Monitoring-Only sits behind collapsed toggle).
+  // Filtered Watchlist episodes:
+  // - In the Watchlist tab, show Armed G2 coils only (Monitoring-Only is omitted from the Watchlist UI).
   // - While searching, search across all disjointWatchlist episodes so any symbol remains findable.
   const filteredWatchlist = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST") return [];
@@ -1425,11 +1420,6 @@ function CandidateSidebar({
       normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : true,
     );
   }, [disjointWatchlist, armedWatchlist, normalizedQuery, isSearching, filter]);
-
-  const visibleMonitoringWatchlist = useMemo(() => {
-    if (isSearching || filter !== "WATCHLIST" || !showMonitoringOnly) return [];
-    return monitoringWatchlist;
-  }, [isSearching, filter, showMonitoringOnly, monitoringWatchlist]);
 
   const filteredPbuCards = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST") return [];
@@ -1544,16 +1534,6 @@ function CandidateSidebar({
       }
     }
 
-    for (const ep of visibleMonitoringWatchlist) {
-      items.push({
-        id: watchlistNavId(ep.episode_id),
-        isSelected: !hasSpecialSelection && ep.symbol.toUpperCase() === activeUpper,
-        select: () => {
-          onSelectWatchlist?.(ep);
-        },
-      });
-    }
-
     for (const token of filteredUniverse) {
       items.push({
         id: universeNavId(token.symbol),
@@ -1573,7 +1553,6 @@ function CandidateSidebar({
     filteredOpps,
     filteredSt2Cards,
     filteredWatchlist,
-    visibleMonitoringWatchlist,
     filteredPbuCards,
     filteredUniverse,
     onSelect,
@@ -2172,9 +2151,7 @@ function CandidateSidebar({
               <section aria-label="Main watchlist setups">
                 {totalWatchlistShown === 0 ? (
                   <div style={{ textAlign: "center", padding: "22px 14px", color: "var(--text-muted)", fontSize: "11.5px", lineHeight: 1.5 }}>
-                    {monitoringWatchlist.length > 0
-                      ? "No armed Watchlist setups right now."
-                      : "No setups in the Watchlist right now."}
+                    No armed Watchlist setups right now.
                   </div>
                 ) : (
                   <>
@@ -2182,41 +2159,6 @@ function CandidateSidebar({
                     {filteredWatchlist.map(renderWatchlistEpisodeCard)}
                     {renderPbuCards()}
                   </>
-                )}
-
-                {monitoringWatchlist.length > 0 && (
-                  <div style={{ marginTop: "10px", paddingTop: "8px", borderTop: "1px solid var(--border-subtle)" }}>
-                    <button
-                      type="button"
-                      onClick={() => setShowMonitoringOnly((prev) => !prev)}
-                      style={{
-                        width: "100%",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        padding: "6px 10px",
-                        borderRadius: "7px",
-                        fontSize: "10.5px",
-                        fontWeight: 700,
-                        fontFamily: "var(--font-mono)",
-                        cursor: "pointer",
-                        background: showMonitoringOnly
-                          ? "rgba(250, 204, 21, 0.12)"
-                          : "rgba(255, 255, 255, 0.03)",
-                        color: showMonitoringOnly ? "#facc15" : "var(--text-muted)",
-                        border: `1px solid ${
-                          showMonitoringOnly
-                            ? "rgba(250, 204, 21, 0.35)"
-                            : "var(--border-subtle)"
-                        }`,
-                        marginBottom: showMonitoringOnly ? "8px" : "0px",
-                      }}
-                    >
-                      <span>Monitoring Only ({monitoringWatchlist.length})</span>
-                      <span>{showMonitoringOnly ? "Hide" : "Show"}</span>
-                    </button>
-                    {showMonitoringOnly && visibleMonitoringWatchlist.map(renderWatchlistEpisodeCard)}
-                  </div>
                 )}
               </section>
             )}

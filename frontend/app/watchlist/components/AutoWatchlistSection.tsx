@@ -18,11 +18,9 @@ import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsig
 import {
   filterActiveWatchEpisodes,
   filterResolvedEpisodes,
-  isArmedOrRadarWatchEpisode,
   isUntriggeredWatchlistCancellation,
   resolveOutcomeDisplay,
   resolveRadarLineage,
-  type ActiveWatchFilter,
   type ResolvedLedgerFilter,
 } from "../../lib/autoWatchLedger";
 
@@ -204,7 +202,6 @@ export default function AutoWatchlistSection({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [subTab, setSubTab] = useState<"active" | "resolved" | "analytics">("active");
-  const [activeFilter, setActiveFilter] = useState<ActiveWatchFilter>("ARMED");
   const [days, setDays] = useState<number>(14);
   const [resolvedFilter, setResolvedFilter] = useState<ResolvedLedgerFilter>("EXECUTED");
   const [liveQuotes, setLiveQuotes] = useState<Record<string, RadarQuote>>({});
@@ -357,9 +354,7 @@ export default function AutoWatchlistSection({
   const summary = data?.summary;
   const activeList = data?.active ?? [];
   const resolvedList = data?.resolved ?? [];
-  const armedActiveList = activeList.filter(isArmedOrRadarWatchEpisode);
-  const monitoringActiveList = activeList.filter((ep) => !isArmedOrRadarWatchEpisode(ep));
-  const displayedActiveList = filterActiveWatchEpisodes(activeList, activeFilter);
+  const displayedActiveList = filterActiveWatchEpisodes(activeList, "ARMED");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -631,7 +626,7 @@ export default function AutoWatchlistSection({
       {/* Sub-navigation tabs */}
       <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
         {[
-          { key: "active", label: `Active 48h Watch (${activeList.length})` },
+          { key: "active", label: `Active 48h Watch (${displayedActiveList.length})` },
           { key: "resolved", label: `Resolved Outcomes (${resolvedList.length})` },
           { key: "analytics", label: "Daily & Archetype Performance" },
         ].map((t) => {
@@ -679,18 +674,6 @@ export default function AutoWatchlistSection({
             >
               Armed G2: {data.watchlist_readiness_summary.armed_g2_count}
             </span>
-            <span
-              style={{
-                padding: "4px 8px",
-                borderRadius: "6px",
-                background: "rgba(250, 204, 21, 0.10)",
-                color: C.yellow,
-                border: "1px solid rgba(250, 204, 21, 0.28)",
-                fontWeight: 700,
-              }}
-            >
-              Monitoring Only: {data.watchlist_readiness_summary.monitoring_only_count}
-            </span>
           </div>
         )}
       </div>
@@ -698,48 +681,7 @@ export default function AutoWatchlistSection({
       {/* VIEW 1: ACTIVE 48H WATCH */}
       {subTab === "active" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-          {activeList.length > 0 && (
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
-              {[
-                {
-                  id: "ARMED" as const,
-                  label: `Armed G2 + 5/5 (${armedActiveList.length})`,
-                },
-                {
-                  id: "ALL" as const,
-                  label: `All Active (${activeList.length})`,
-                },
-                {
-                  id: "MONITORING" as const,
-                  label: `Monitoring Only (${monitoringActiveList.length})`,
-                },
-              ].map((opt) => {
-                const isSelected = activeFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setActiveFilter(opt.id)}
-                    style={{
-                      padding: "6px 11px",
-                      borderRadius: "6px",
-                      fontSize: "11px",
-                      fontWeight: 700,
-                      fontFamily: "var(--font-mono)",
-                      cursor: "pointer",
-                      background: isSelected ? "rgba(56, 189, 248, 0.16)" : "rgba(255, 255, 255, 0.04)",
-                      color: isSelected ? "#38bdf8" : C.muted,
-                      border: `1px solid ${isSelected ? "rgba(56, 189, 248, 0.4)" : "var(--border-subtle)"}`,
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {activeList.length === 0 ? (
+          {displayedActiveList.length === 0 ? (
             <div
               className="glass-panel"
               style={{
@@ -750,44 +692,7 @@ export default function AutoWatchlistSection({
                 fontSize: "13px",
               }}
             >
-              No currently active 48h auto-watch tokens. Fresh 5/5 Radar signals enroll automatically on every scan.
-            </div>
-          ) : displayedActiveList.length === 0 ? (
-            <div
-              className="glass-panel"
-              style={{
-                padding: "32px 24px",
-                textAlign: "center",
-                color: C.muted,
-                fontFamily: "var(--font-mono)",
-                fontSize: "12.5px",
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: "12px",
-              }}
-            >
-              <div>
-                No active 5/5 Radar or Armed G2 coils right now —{" "}
-                <strong style={{ color: C.yellow }}>{monitoringActiveList.length}</strong>{" "}
-                monitoring-only setup{monitoringActiveList.length === 1 ? "" : "s"} in the secondary tab.
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveFilter("ALL")}
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: "8px",
-                  fontSize: "12px",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                  background: "rgba(250, 204, 21, 0.14)",
-                  color: C.yellow,
-                  border: "1px solid rgba(250, 204, 21, 0.35)",
-                }}
-              >
-                Show All Active ({activeList.length})
-              </button>
+              No currently active 5/5 Radar or Armed G2 Watchlist setups right now. Fresh qualified setups enroll automatically on every scan.
             </div>
           ) : (
           <div
