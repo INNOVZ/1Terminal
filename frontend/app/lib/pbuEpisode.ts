@@ -159,12 +159,37 @@ function isStaleLowerHighBelow98hPeak(peakRatio98h?: number | null): boolean {
   return typeof peakRatio98h === "number" && Number.isFinite(peakRatio98h) && peakRatio98h < 0.9;
 }
 
+function isPreT1RunningPbuWinner(episode: PbuShadowEpisode): boolean {
+  if (
+    episode.radar_lane !== "SHADOW_ONLY" ||
+    episode.graduation_reason !== "remaining_net_rr_below_1_25"
+  ) {
+    return false;
+  }
+  if (episode.partial_t1_armed === true) return false;
+  const entry = Number(episode.entry_price);
+  const stop = Number(episode.stop_price);
+  const latest = Number(episode.latest_price);
+  if (
+    !Number.isFinite(entry) ||
+    !Number.isFinite(stop) ||
+    !Number.isFinite(latest) ||
+    entry <= 0 ||
+    stop <= entry ||
+    latest <= 0
+  ) {
+    return false;
+  }
+  const t1 = pbuEffectiveTargets(episode)[0] ?? (entry - (stop - entry));
+  return Number.isFinite(t1) && t1 > 0 && t1 < entry && latest < entry && latest > t1 * (1 + 1e-9);
+}
+
 export function isPbuMainWatchlistEpisode(episode: PbuShadowEpisode): boolean {
   if (isDeadCatBounceBelowNet72hPump(episode.net_pump_vs_72h_open_pct)) return false;
   if (isStaleLowerHighBelow98hPeak(episode.peak_vs_98h_high_ratio)) return false;
   return episode.state === "watching" && episode.direction === "short"
     && episode.shadow_only === true && episode.coverage_complete === true
-    && episode.radar_lane === "WATCHLIST";
+    && (episode.radar_lane === "WATCHLIST" || isPreT1RunningPbuWinner(episode));
 }
 
 function hasVerifiedPbuPriorPump(pump72h?: number | null): pump72h is number {

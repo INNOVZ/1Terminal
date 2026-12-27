@@ -320,3 +320,34 @@ test("v4.2 unifies TIER B blow-offs onto Watchlist and blocks stale lower-highs 
     true,
   );
 });
+
+test("Active PBU shorts stay on Watchlist sidebar until T1 (1.0R) is reached", () => {
+  // baseEpisode has entry=1.0, stop=1.1, target=0.8 -> T1 = 0.9
+  const preT1Winner = {
+    ...baseEpisode,
+    symbol: "MOVEUSDT",
+    radar_lane: "SHADOW_ONLY",
+    graduation_reason: "remaining_net_rr_below_1_25",
+    latest_price: 0.94,
+    partial_t1_armed: false,
+    net_pump_vs_72h_open_pct: 52.45,
+    peak_vs_98h_high_ratio: 1.0,
+  };
+  assert.equal(isPbuMainWatchlistEpisode(preT1Winner), true);
+  // Once T1 (0.9) is touched or partial_t1_armed is true, auto-hide from Watchlist sidebar.
+  assert.equal(isPbuMainWatchlistEpisode({ ...preT1Winner, partial_t1_armed: true }), false);
+  assert.equal(isPbuMainWatchlistEpisode({ ...preT1Winner, latest_price: 0.90 }), false);
+  assert.equal(isPbuMainWatchlistEpisode({ ...preT1Winner, latest_price: 0.85 }), false);
+  // Underwater or stopped-out price (>= entry) must never qualify as a pre-T1 running winner.
+  assert.equal(isPbuMainWatchlistEpisode({ ...preT1Winner, latest_price: 1.00 }), false);
+  assert.equal(isPbuMainWatchlistEpisode({ ...preT1Winner, latest_price: 1.12 }), false);
+  // Other SHADOW_ONLY reasons (adverse squeeze, prior policy) remain hidden.
+  assert.equal(
+    isPbuMainWatchlistEpisode({ ...preT1Winner, graduation_reason: "adverse_squeeze_over_0_5r" }),
+    false,
+  );
+  assert.equal(
+    isPbuMainWatchlistEpisode({ ...preT1Winner, graduation_reason: "coverage_or_policy_ineligible" }),
+    false,
+  );
+});
