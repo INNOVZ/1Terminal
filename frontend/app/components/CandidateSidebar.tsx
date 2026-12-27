@@ -1290,7 +1290,6 @@ function CandidateSidebar({
   opportunities,
   watchlistEpisodes = [],
   shadowShorts = [],
-  pbuWatchlistStages = [],
   st2Momentum = [],
   selectedPbuId,
   selectedPbuStageSymbol,
@@ -1338,11 +1337,13 @@ function CandidateSidebar({
     [disjointWatchlist],
   );
 
+  // Watchlist sidebar shows Active Confirmed PBU shorts only; staged PBU candidates
+  // remain in the dedicated Shadow Short Watch section on /watchlist.
   const pbuCards = useMemo(() => rankPbuWatchlistCards(
     shadowShorts,
-    pbuWatchlistStages,
+    [],
     opportunities.map((opportunity) => opportunity.symbol),
-  ), [opportunities, pbuWatchlistStages, shadowShorts]);
+  ), [opportunities, shadowShorts]);
 
   const disjointSt2 = useMemo(
     () =>
