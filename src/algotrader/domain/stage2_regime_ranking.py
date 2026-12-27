@@ -1,0 +1,226 @@
+"""Read-only BTC-regime-aware Stage-2 tail-seat shadow allocation (Core + G2 Upgrade #3).
+
+Evaluates a single discretionary tail seat within the existing 75-probe Core Stage-2
+budget without altering live probes or adding exchange calls:
+- Control: last non-protected seat currently admitted to Stage 2.
+- Challenger: #1 Stage-2 overflow candidate under continuous closed-bar BTC-regime ranking
+  (RS6 + positive abs return when BTC <= -1%; abs return + turnover accel when BTC >= +1%).
+- Rotation benchmark: deterministic same-budget hourly rotation over the identical overflow pool.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+
+from algotrader.domain.coil_graduation import MAX_G2_SPREAD_BPS, MIN_G2_QUOTE_VOLUME
+from algotrader.domain.models import Candle, Quote
+
+D = Decimal
+ZERO = D("0")
+HUNDRED = D("100")
+BTC_REGIME_THRESHOLD_PCT = D("1.0")
+
+Btc6hRegime = Literal["BTC_WEAK", "BTC_NEUTRAL", "BTC_STRONG"]
+
+
+def classify_btc_6h_regime(
+    btc_candles_1h: Sequence[Candle],
+    reference_at: datetime,
+) -> tuple[Decimal | None, Btc6hRegime]:
+    """Return strictly closed-bar 6h BTC return (%) and discrete regime label."""
+    closed = sorted(
+        (c for c in btc_candles_1h if c.closed and c.closed_at <= reference_at),
+        key=lambda c: c.opened_at,
+    )
+    if len(closed) < 7:
+        return None, "BTC_NEUTRAL"
+    c_now = closed[-1].close
+    c_prev = closed[-7].close
+    if not (c_now.is_finite() and c_prev.is_finite() and c_prev > ZERO):
+        return None, "BTC_NEUTRAL"
+    ret6 = ((c_now - c_prev) / c_prev * HUNDRED).quantize(D("0.01"))
+    if ret6 <= -BTC_REGIME_THRESHOLD_PCT:
+        return ret6, "BTC_WEAK"
+    if ret6 >= BTC_REGIME_THRESHOLD_PCT:
+        return ret6, "BTC_STRONG"
+    return ret6, "BTC_NEUTRAL"
+
+
+def compute_closed_1h_regime_features(
+    candles_1h: Sequence[Candle],
+    *,
+    btc_6h_return_pct: Decimal,
+    reference_at: datetime,
+) -> dict[str, Decimal] | None:
+    """Compute strictly point-in-time closed 1h features (zero unclosed-bar lookahead)."""
+    closed = sorted(
+        (c for c in candles_1h if c.closed and c.closed_at <= reference_at),
+        key=lambda c: c.opened_at,
+    )
+    if len(closed) < 24:
+        return None
+    recent24 = closed[-24:]
+    c_now = recent24[-1].close
+    c_6h = recent24[-7].close
+    if not (c_now.is_finite() and c_6h.is_finite() and c_6h > ZERO):
+        return None
+    abs_6h_pct = ((c_now - c_6h) / c_6h * HUNDRED).quantize(D("0.01"))
+    rs6_pp = (abs_6h_pct - btc_6h_return_pct).quantize(D("0.01"))
+
+    qv_6h = sum((c.quote_volume for c in recent24[-6:]), ZERO) / D("6")
+    qv_prev18 = sum((c.quote_volume for c in recent24[:-6]), ZERO) / D("18")
+    if qv_prev18 <= ZERO or not qv_6h.is_finite() or not qv_prev18.is_finite():
+        turnover_accel = D("1.00")
+    else:
+        turnover_accel = min(D("10.00"), (qv_6h / qv_prev18).quantize(D("0.01")))
+
+    return {
+        "abs_6h_pct": abs_6h_pct,
+        "rs6_pp": rs6_pp,
+        "turnover_accel": turnover_accel,
+    }
+
+
+def score_regime_tail_candidate(
+    regime: Btc6hRegime,
+    *,
+    rs6_pp: Decimal,
+    abs_6h_pct: Decimal,
+    turnover_accel: Decimal,
+) -> Decimal:
+    """Continuous regime-aware ranking score (no hard RS or volume cutoffs)."""
+    accel_bonus = min(D("3.0"), max(ZERO, turnover_accel - D("1.0")))
+    if regime == "BTC_WEAK":
+        # Falling BTC: reward persistent relative strength + positive absolute participation.
+        raw = rs6_pp + max(ZERO, abs_6h_pct) * D("0.75") + accel_bonus * D("1.50")
+    elif regime == "BTC_STRONG":
+        # Rising BTC: reward absolute participation + turnover acceleration, not extreme RS.
+        raw = abs_6h_pct + accel_bonus * D("2.00") + max(ZERO, rs6_pp) * D("0.35")
+    else:
+        raw = rs6_pp * D("0.65") + abs_6h_pct * D("0.65") + accel_bonus * D("1.50")
+    return raw.quantize(D("0.01"))
+
+
+def _serialize_candidate(
+    symbol: str,
+    quote: Quote,
+    features: Mapping[str, Decimal],
+    score: Decimal,
+) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "score": float(score),
+        "rs6_pp": float(features["rs6_pp"]),
+        "abs_6h_pct": float(features["abs_6h_pct"]),
+        "turnover_accel": float(features["turnover_accel"]),
+        "quote_volume_24h": float(quote.quote_volume_24h),
+        "ask": str(quote.ask),
+        "spread_bps": float(quote.spread_bps),
+    }
+
+
+def evaluate_stage2_regime_tail_shadow(
+    *,
+    btc_candles_1h: Sequence[Candle],
+    candle_cache_1h: Mapping[str, Sequence[Candle]],
+    quotes_by_symbol: Mapping[str, Quote],
+    stage2_probe_symbols: Sequence[str],
+    protected_probe_symbols: frozenset[str],
+    overflow_symbols: Sequence[str],
+    top10_symbols: frozenset[str],
+    probe_limit: int,
+    reference_at: datetime,
+    published_symbols: frozenset[str] = frozenset(),
+) -> dict[str, Any] | None:
+    """Build an immutable shadow record for the 1-seat BTC-regime Stage-2 tail allocation."""
+    btc_6h, regime = classify_btc_6h_regime(btc_candles_1h, reference_at)
+    if btc_6h is None:
+        return None
+
+    saturated = len(stage2_probe_symbols) >= probe_limit and probe_limit > 0
+    discretionary_tail = (
+        next(
+            (sym for sym in reversed(stage2_probe_symbols) if sym not in protected_probe_symbols),
+            None,
+        )
+        if saturated
+        else None
+    )
+
+    scored_overflow: list[tuple[tuple[Decimal, Decimal, str], str, Quote, dict[str, Decimal], Decimal]] = []
+    seen: set[str] = set()
+    for sym in overflow_symbols:
+        if sym in seen or sym in top10_symbols:
+            continue
+        seen.add(sym)
+        q = quotes_by_symbol.get(sym)
+        if (
+            q is None
+            or not q.is_valid_book
+            or q.quote_volume_24h < MIN_G2_QUOTE_VOLUME
+            or q.spread_bps > MAX_G2_SPREAD_BPS
+        ):
+            continue
+        feats = compute_closed_1h_regime_features(
+            candle_cache_1h.get(sym) or (),
+            btc_6h_return_pct=btc_6h,
+            reference_at=reference_at,
+        )
+        if feats is None:
+            continue
+        sc = score_regime_tail_candidate(
+            regime,
+            rs6_pp=feats["rs6_pp"],
+            abs_6h_pct=feats["abs_6h_pct"],
+            turnover_accel=feats["turnover_accel"],
+        )
+        scored_overflow.append(((-sc, -q.quote_volume_24h, sym), sym, q, feats, sc))
+
+    regime_challenger: dict[str, Any] | None = None
+    rotation_control: dict[str, Any] | None = None
+    if scored_overflow:
+        scored_overflow.sort(key=lambda item: item[0])
+        _, top_sym, top_q, top_feats, top_sc = scored_overflow[0]
+        regime_challenger = _serialize_candidate(top_sym, top_q, top_feats, top_sc)
+
+        # Deterministic same-budget hourly rotation benchmark over the exact same overflow pool.
+        by_sym = sorted(scored_overflow, key=lambda item: item[1])
+        rot_idx = int(reference_at.timestamp() // 3600) % len(by_sym)
+        _, rot_sym, rot_q, rot_feats, rot_sc = by_sym[rot_idx]
+        rotation_control = _serialize_candidate(rot_sym, rot_q, rot_feats, rot_sc)
+
+    tail_info: dict[str, Any] | None = None
+    if discretionary_tail is not None:
+        tq = quotes_by_symbol.get(discretionary_tail)
+        t_feats = compute_closed_1h_regime_features(
+            candle_cache_1h.get(discretionary_tail) or (),
+            btc_6h_return_pct=btc_6h,
+            reference_at=reference_at,
+        )
+        tail_info = {
+            "symbol": discretionary_tail,
+            "qualified_live": discretionary_tail in published_symbols,
+            "rs6_pp": float(t_feats["rs6_pp"]) if t_feats else None,
+            "abs_6h_pct": float(t_feats["abs_6h_pct"]) if t_feats else None,
+            "turnover_accel": float(t_feats["turnover_accel"]) if t_feats else None,
+            "quote_volume_24h": float(tq.quote_volume_24h) if tq is not None else None,
+        }
+
+    return {
+        "publication_enabled": False,
+        "zero_live_admission_impact": True,
+        "evaluated_at": reference_at.isoformat(),
+        "btc_6h_return_pct": float(btc_6h),
+        "btc_regime": regime,
+        "probe_limit": probe_limit,
+        "probes_used": len(stage2_probe_symbols),
+        "saturated": saturated,
+        "overflow_pool_size": len(scored_overflow),
+        "discretionary_tail": tail_info,
+        "regime_challenger": regime_challenger,
+        "rotation_control": rotation_control,
+    }
+

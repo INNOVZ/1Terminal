@@ -41,6 +41,11 @@ from algotrader.domain.auto_watchlist import (
     grade_invalidation_followthrough,
     update_post_t1_continuation,
 )
+from algotrader.domain.g2_watchlist_attention import (
+    ATTENTION_RANK,
+    WATCHLIST_DISPLAY_QUOTE_MAX_AGE_SECONDS,
+    watchlist_quote_attention,
+)
 from algotrader.domain.models import Candle, Instrument, Quote
 from algotrader.domain.ports import MarketDataPort
 
@@ -155,6 +160,7 @@ class AutoWatchlistService:
         self._lock = Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh_at: datetime | None = None
+        self._watchlist_books: dict[str, Quote] = {}
         self._hour_1m_cache: dict[tuple[str, datetime], tuple[Candle, ...]] = {}
         self._minute_request_cursor: tuple[str, datetime] | None = None
         self._ensure_table()
@@ -1452,6 +1458,7 @@ class AutoWatchlistService:
             # 1. Reuse fresh Stage-0 quotes when available (ALFA v3.7 P0-4 saves 55 weight);
             # fall back to live bulk quotes ONLY for symbols missing from preloaded_quotes.
             live_quotes: dict[str, tuple[Decimal, datetime]] = {}
+            watchlist_books: dict[str, Quote] = {}
             missing_quote_insts: list[Instrument] = []
             for s in active_symbols:
                 inst = inst_map.get(s)
@@ -1461,6 +1468,7 @@ class AutoWatchlistService:
                 if pq is not None and pq.is_valid_book and pq.is_fresh_at(ref_now, max_age_seconds=300.0):
                     obs_dt = pq.exchange_observed_at or pq.observed_at
                     live_quotes[s] = (pq.mid, obs_dt)
+                    watchlist_books[s] = pq
                 else:
                     missing_quote_insts.append(inst)
             if missing_quote_insts:
@@ -1470,6 +1478,9 @@ class AutoWatchlistService:
                         if q.is_valid_book and q.is_fresh_at(ref_now, max_age_seconds=300.0):
                             obs_dt = q.exchange_observed_at or q.observed_at
                             live_quotes[q.instrument_id.symbol] = (q.mid, obs_dt)
+                            watchlist_books[q.instrument_id.symbol] = q
+            self._watchlist_books = {ep.episode_id: watchlist_books[ep.symbol] for ep in live_eps
+                                     if ep.symbol in watchlist_books}
 
             # 2. Fetch 1h candles covering each symbol's earliest active published_at + true 200-bar 4h candles
             #    ONLY for active WATCHLIST long non-recovery episodes (ALFA v3.7 P0-4 + P1-2: reuse Stage-1 candles first,
@@ -1698,6 +1709,7 @@ class AutoWatchlistService:
         now: datetime | None = None,
         early_recovery_enabled: bool = True,
         g2_supported_families: frozenset[str] = DEFAULT_G2_WATCH_FAMILIES,
+        scout_quotes: Mapping[str, Quote] | None = None,
     ) -> dict[str, Any]:
         """Serialize disjoint 48h Potential Watchlist, On-Radar cohort, Resolved Outcomes, and Summary."""
         ref_now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -1723,52 +1735,67 @@ class AutoWatchlistService:
         resolved = [e for e in episodes if e.is_resolved]
         resolved.sort(key=lambda e: e.resolved_at or e.published_at, reverse=True)
         summary = compute_performance_summary(episodes)
-        watchlist_dicts = [
-            e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
-            for e in watchlist
-        ]
+        watchlist_dicts = []
+        for episode in watchlist:
+            card = episode.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
+            scout_quote = scout_quotes.get(episode.episode_id) if scout_quotes is not None else None
+            watchlist_quote = self._watchlist_books.get(episode.episode_id)
+            quote = max(
+                (
+                    q
+                    for q in (scout_quote, watchlist_quote)
+                    if q is not None
+                    and q.is_valid_book
+                    and q.is_fresh_at(
+                        ref_now,
+                        max_age_seconds=WATCHLIST_DISPLAY_QUOTE_MAX_AGE_SECONDS,
+                        max_future_seconds=0,
+                    )
+                ),
+                key=lambda q: q.book_observed_at or q.observed_at,
+                default=None,
+            )
+            attention = watchlist_quote_attention(
+                episode,
+                quote,
+                ref_now,
+                max_quote_age_seconds=WATCHLIST_DISPLAY_QUOTE_MAX_AGE_SECONDS,
+            )
+            card["watchlist_readiness"]["attention"] = attention
+            trigger = episode.trigger_price
+            if quote is not None and trigger is not None and trigger > 0:
+                card["watchlist_readiness"]["ask_dist_to_trigger_pct"] = round(
+                    float((trigger - quote.ask) / trigger * 100), 2
+                )
+            watchlist_dicts.append(card)
 
-        def _watchlist_card_sort_key(
-            item: dict[str, Any],
-        ) -> tuple[int, int, float, float, float]:
-            readiness = item.get("watchlist_readiness") or {}
-            watch_stage = readiness.get("watch_stage")
-            stage_rank = 0 if watch_stage in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
-            raw_dist = item.get("dist_to_trigger_pct")
-            dist_val: float | None = None
-            if isinstance(raw_dist, (int, float)):
-                f_dist = float(raw_dist)
-                if f_dist == f_dist:
-                    dist_val = f_dist
-            if dist_val is not None and -6.0 <= dist_val <= 2.5:
-                imminent_band = 0
-            elif dist_val is not None and 2.5 < dist_val <= 5.0:
-                imminent_band = 1
-            else:
-                imminent_band = 2
-            raw_cur_ret = item.get("current_return_pct")
-            cur_ret = (
-                float(raw_cur_ret)
-                if isinstance(raw_cur_ret, (int, float))
-                and float(raw_cur_ret) == float(raw_cur_ret)
-                else 0.0
-            )
-            prox_and_momentum = (
-                (max(0.0, dist_val) if dist_val is not None else 999.0) - 1.2 * cur_ret
-            )
-            raw_score = item.get("score")
-            score_val = (
-                float(raw_score)
-                if isinstance(raw_score, (int, float)) and float(raw_score) == float(raw_score)
-                else 0.0
-            )
-            return (stage_rank, imminent_band, prox_and_momentum, -cur_ret, -score_val)
+        def _watchlist_card_sort_key(item: dict[str, Any]) -> tuple[int, int, float, float, str]:
+            readiness = item["watchlist_readiness"]
+            stage_rank = 0 if readiness.get("watch_stage") in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
+            att = str(readiness.get("attention") or "AWAITING_FRESH_BOOK")
+            att_rank = ATTENTION_RANK.get(att, 9)
+            use_ask_dist = att in ("NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK")
+            distance = readiness.get("ask_dist_to_trigger_pct") if use_ask_dist else item.get("dist_to_trigger_pct")
+            magnitude = abs(float(distance)) if isinstance(distance, (float, int)) else float("inf")
+            return stage_rank, att_rank, magnitude, -float(item.get("score") or 0), item["symbol"]
 
         watchlist_dicts.sort(key=_watchlist_card_sort_key)
         armed_g2_count = sum(
             1
             for item in watchlist_dicts
             if (item.get("watchlist_readiness") or {}).get("watch_stage") == "ARMED_G2_CONFIRMATION"
+        )
+        near_viable_trigger_count = sum(
+            1
+            for item in watchlist_dicts
+            if (item.get("watchlist_readiness") or {}).get("watch_stage") == "ARMED_G2_CONFIRMATION"
+            and (item.get("watchlist_readiness") or {}).get("attention") == "NEAR_VIABLE_TRIGGER"
+        )
+        building_base_count = sum(
+            1
+            for item in watchlist_dicts
+            if (item.get("watchlist_readiness") or {}).get("watch_stage") == "ARMED_G2_CONFIRMATION"
+            and (item.get("watchlist_readiness") or {}).get("attention") == "BUILDING_BASE"
         )
         monitoring_only_count = len(watchlist_dicts) - armed_g2_count
         low_payoff_count = sum(
@@ -1792,6 +1819,8 @@ class AutoWatchlistService:
             ],
             "watchlist_readiness_summary": {
                 "armed_g2_count": armed_g2_count,
+                "near_viable_trigger_count": near_viable_trigger_count,
+                "building_base_count": building_base_count,
                 "monitoring_only_count": monitoring_only_count,
                 "low_post_trigger_payoff_count": low_payoff_count,
                 "g2_supported_families": sorted(g2_supported_families),

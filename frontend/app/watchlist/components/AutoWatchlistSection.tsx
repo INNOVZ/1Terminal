@@ -83,6 +83,8 @@ export interface AutoWatchEpisode {
   is_untriggered_watchlist_cancellation?: boolean;
   radar_lineage?: "ON_RADAR" | "GRADUATED_G2" | "WATCHLIST_STAGED" | "EVICTED_FROM_RADAR" | string;
   watchlist_readiness?: {
+    attention?: string;
+    ask_dist_to_trigger_pct?: number;
     watch_stage: "ON_RADAR" | "ARMED_G2_CONFIRMATION" | "MONITORING_ONLY" | "RESOLVED" | string;
     g2_supported_family: boolean;
     readiness_blocker: string | null;
@@ -793,6 +795,64 @@ export default function AutoWatchlistSection({
                         >
                           {stageBadgeText}
                         </span>
+                        {isArmedG2 && readiness?.attention && (() => {
+                          const att = readiness.attention;
+                          const labels: Record<string, { label: string; color: string; bg: string; border: string }> = {
+                            NEAR_VIABLE_TRIGGER: {
+                              label: "NEAR TRIGGER",
+                              color: C.green,
+                              bg: "rgba(16, 185, 129, 0.14)",
+                              border: "rgba(16, 185, 129, 0.35)",
+                            },
+                            AWAITING_PULLBACK: {
+                              label: "PULLBACK WATCH",
+                              color: "#38bdf8",
+                              bg: "rgba(56, 189, 248, 0.14)",
+                              border: "rgba(56, 189, 248, 0.35)",
+                            },
+                            BUILDING_BASE: {
+                              label: "BUILDING BASE",
+                              color: "#cbd5e1",
+                              bg: "rgba(148, 163, 184, 0.12)",
+                              border: "rgba(148, 163, 184, 0.28)",
+                            },
+                            BELOW_BOOK_REQUIREMENTS: {
+                              label: "LOW LIQ / SPREAD",
+                              color: C.amber,
+                              bg: "rgba(244, 157, 13, 0.14)",
+                              border: "rgba(244, 157, 13, 0.35)",
+                            },
+                            INSUFFICIENT_PAYOFF_ROOM: {
+                              label: "TIGHT ROOM",
+                              color: C.amber,
+                              bg: "rgba(244, 157, 13, 0.14)",
+                              border: "rgba(244, 157, 13, 0.35)",
+                            },
+                            AWAITING_FRESH_BOOK: {
+                              label: "QUOTE PENDING",
+                              color: C.muted,
+                              bg: "rgba(148, 163, 184, 0.10)",
+                              border: "rgba(148, 163, 184, 0.22)",
+                            },
+                          };
+                          const m = labels[att];
+                          if (!m) return null;
+                          return (
+                            <span
+                              style={{
+                                fontSize: "9.5px",
+                                fontWeight: 800,
+                                padding: "1px 6px",
+                                borderRadius: "4px",
+                                color: m.color,
+                                background: m.bg,
+                                border: `1px solid ${m.border}`,
+                              }}
+                            >
+                              {m.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                       <div style={{ fontSize: "10.5px", color: C.muted, marginTop: "4px" }}>
                         {ep.setup_label} · Score <strong style={{ color: C.white }}>{ep.score.toFixed(1)}</strong>

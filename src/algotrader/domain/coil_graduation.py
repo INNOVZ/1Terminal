@@ -25,6 +25,8 @@ from algotrader.domain.scoring import classify_opportunity_grade, compute_3tier_
 from algotrader.domain.spot_lead import SpotLeadEvidence
 
 D = Decimal
+MIN_G2_QUOTE_VOLUME = D("500000")
+MAX_G2_SPREAD_BPS = D("25")
 MAX_HOLD_EXTENSION_RATIO = D("1.025")
 MAX_ARMED_WATCH_EXTENSION_RATIO = D("1.060")
 MIN_BREAKOUT_RISK_PCT = D("0.020")
@@ -149,6 +151,7 @@ def resolve_breakout_shelf_stop(
     entry: Decimal,
     tick_size: Decimal,
     fallback_stop: Decimal,
+    require_hold: bool = True,
     min_risk_pct: Decimal = MIN_BREAKOUT_RISK_PCT,
     max_risk_pct: Decimal = MAX_BREAKOUT_RISK_PCT,
 ) -> tuple[Decimal, Literal["15m_breakout_shelf", "frozen_breakout_stop"], Decimal] | None:
@@ -160,10 +163,11 @@ def resolve_breakout_shelf_stop(
     if not entry.is_finite() or entry <= 0 or not tick_size.is_finite() or tick_size <= 0:
         return None
     closed = sorted((b for b in bars if b.closed), key=lambda b: b.opened_at)
-    if len(closed) < 3:
+    shelf_bars = closed[:-1] if require_hold else closed
+    if len(shelf_bars) < 2:
         return None
 
-    prev_bar, cross_bar, _hold_bar = closed[-3], closed[-2], closed[-1]
+    prev_bar, cross_bar = shelf_bars[-2:]
     immediate_shelf = min(prev_bar.low, cross_bar.low)
     if not immediate_shelf.is_finite() or immediate_shelf <= 0:
         return None
@@ -192,7 +196,7 @@ def resolve_breakout_shelf_stop(
             return imm_stop, "15m_breakout_shelf", immediate_shelf
 
     # 2. If immediate shelf is ultra-tight (< min_risk_pct), inspect deeper 6-bar 15m swing shelf
-    lookback_6 = closed[-6:-1] if len(closed) >= 6 else closed[:-1]
+    lookback_6 = shelf_bars[-5:]
     if lookback_6:
         shelf_6 = min(b.low for b in lookback_6)
         if shelf_6.is_finite() and shelf_6 > 0:
@@ -208,7 +212,7 @@ def resolve_breakout_shelf_stop(
     # 4. Strictly additive fallback when immediate, 6-bar, and frozen stops all miss [min_risk_pct, max_risk_pct]:
     #    inspect 12- and 16-bar 15m swing shelves (3h / 4h) without clamping wide shelves.
     for lookback in (12, 16):
-        lookback_bars = closed[-lookback:-1] if len(closed) >= lookback else closed[:-1]
+        lookback_bars = shelf_bars[-(lookback - 1):]
         if not lookback_bars:
             continue
         deeper_shelf = min(b.low for b in lookback_bars)
@@ -394,6 +398,7 @@ def graduate_coil_futures(
     now: datetime,
     evidence: SpotLeadEvidence | None = None,
     require_hold: bool = True,
+    use_ask: bool = False,
     use_breakout_shelf_stop: bool = False,
     include_recovery_family: bool = False,
     staging_episode_id: str | None = None,
@@ -432,7 +437,7 @@ def graduate_coil_futures(
         and evidence.observed_at <= now
         and (now - evidence.observed_at).total_seconds() <= 300
     )
-    entry = quote.mid
+    entry = quote.ask if use_ask else quote.mid
     fallback_stop = opp.breakout_stop or opp.suggested_stop
     stop_anchor: Literal["15m_breakout_shelf", "frozen_breakout_stop"] = "frozen_breakout_stop"
     shelf_low = fallback_stop
@@ -442,6 +447,7 @@ def graduate_coil_futures(
             entry=entry,
             tick_size=opp.instrument.price_tick,
             fallback_stop=fallback_stop,
+            require_hold=require_hold,
         )
         if resolved is None:
             return None
@@ -535,6 +541,8 @@ def graduate_staged_episode_futures(
     evidence: SpotLeadEvidence | None = None,
     top_gainer_symbols: frozenset[str] = frozenset(),
     use_breakout_shelf_stop: bool = True,
+    require_hold: bool = True,
+    use_ask: bool = False,
     include_recovery_family: bool = False,
     allowed_families_override: frozenset[SetupLabel] | None = None,
 ) -> CryptoOpportunity | None:
@@ -600,8 +608,8 @@ def graduate_staged_episode_futures(
     if (
         not quote.is_valid_book
         or not quote.is_fresh_at(now, max_age_seconds=60, max_future_seconds=5)
-        or quote.quote_volume_24h < D("500000")
-        or quote.spread_bps > D("25")
+        or quote.quote_volume_24h < MIN_G2_QUOTE_VOLUME
+        or quote.spread_bps > MAX_G2_SPREAD_BPS
         or quote.last <= orig_stop
         or quote.mid >= t1
     ):
@@ -649,9 +657,10 @@ def graduate_staged_episode_futures(
     # Require strict contiguous 15m bar coverage from episode.published_at through confirmation!
     # Reject missing barrier history AND reject any cross-and-hold completed before staging.
     closed_all = sorted((b for b in bars if b.closed and b.closed_at <= now), key=lambda b: b.opened_at)
-    if len(closed_all) < 3:
+    if len(closed_all) < (3 if require_hold else 2):
         return None
-    _prev_bar, cross_bar, hold_bar = closed_all[-3], closed_all[-2], closed_all[-1]
+    cross_bar = closed_all[-2 if require_hold else -1]
+    confirmation_bar = closed_all[-1]
     if cross_bar.opened_at < episode.published_at:
         return None
 
@@ -666,7 +675,7 @@ def graduate_staged_episode_futures(
         for a, b in zip(post_pub_bars, post_pub_bars[1:], strict=False)
     ):
         return None
-    if post_pub_bars[-1].closed_at != hold_bar.closed_at:
+    if post_pub_bars[-1].closed_at != confirmation_bar.closed_at:
         return None
 
     # Audit every contiguous closed 15m bar after publication: stop must NOT have breached
@@ -674,7 +683,8 @@ def graduate_staged_episode_futures(
     if any(b.low <= orig_stop or b.high >= t1 for b in post_pub_bars):
         return None
 
-    if not confirmed_coil_cross_and_hold(closed_all, trig, now=now):
+    confirm = confirmed_coil_cross_and_hold if require_hold else confirmed_coil_cross
+    if not confirm(closed_all, trig, now=now):
         return None
 
     targets: tuple[Decimal, ...] = (t1, t2, t3) if (t3 is not None and t3 > t2) else (t1, t2)
@@ -698,7 +708,8 @@ def graduate_staged_episode_futures(
         frozen_trigger=trig,
         now=now,
         evidence=evidence,
-        require_hold=True,
+        require_hold=require_hold,
+        use_ask=use_ask,
         use_breakout_shelf_stop=use_breakout_shelf_stop,
         include_recovery_family=include_recovery_family,
         staging_episode_id=episode.episode_id,

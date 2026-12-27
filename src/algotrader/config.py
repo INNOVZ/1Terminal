@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     kinetic_local_base_enabled: bool = False
     kinetic_scout_15m_enabled: bool = False
     scout_h1_evidence_capture_enabled: bool = False
+    scout_first_cross_shadow_enabled: bool = False
     coil_trigger_15m_enabled: bool = False
     coil_trigger_15m_futures_hold_enabled: bool = False
     coil_trigger_15m_shelf_stop_enabled: bool = False

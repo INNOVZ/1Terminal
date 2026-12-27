@@ -797,6 +797,7 @@ async def _flush_core_shadow_observations(job: dict[str, Any]) -> None:
                 recent_episodes=recent_eps,
                 blocked_radar_pairs=job["blocked_radar_pairs"],
                 all_verified_longs=job["all_verified_longs"],
+                stage2_regime_tail_shadow=job.get("stage2_regime_tail_shadow"),
             ),
             timeout=1.0,
         )
@@ -1466,6 +1467,7 @@ async def _do_crypto_screen_locked(
                         "published_radar": list(final_opps),
                         "pre_ignition_coils": list(pre_ignition_coils),
                         "stage1_candles_1h": dict(getattr(run, "stage1_candles_1h", None) or {}),
+                        "stage2_regime_tail_shadow": getattr(run, "stage2_regime_tail_shadow", None),
                         "blocked_radar_pairs": dict(blocked_radar_pairs),
                         "all_verified_longs": [
                             o for o in opps_list
@@ -2436,6 +2438,7 @@ async def get_auto_watchlist(
             live_radar_symbols=live_syms,
             early_recovery_enabled=rec_enabled,
             g2_supported_families=_g2_supported_families_for(active_settings),
+            scout_quotes=_kinetic_scout_service.watchlist_quotes if _kinetic_scout_service is not None else None,
         )
         if refresh_warning is not None:
             payload["refresh_warning"] = refresh_warning

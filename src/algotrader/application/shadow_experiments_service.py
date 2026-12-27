@@ -188,6 +188,7 @@ class ShadowExperimentsService:
         recent_episodes: Sequence[AutoWatchEpisode],
         blocked_radar_pairs: Mapping[tuple[str, str], str] | None = None,
         all_verified_longs: Sequence[Mapping[str, Any]] = (),
+        stage2_regime_tail_shadow: Mapping[str, Any] | None = None,
     ) -> dict[str, int]:
         """Record zero-extra-API-call shadow receipts AFTER releasing the live scan lock."""
         ref_now = now.astimezone(UTC)
@@ -197,6 +198,25 @@ class ShadowExperimentsService:
             "radar_t2_runner": 0,
             "post_eviction_requalification": 0,
         }
+        if stage2_regime_tail_shadow:
+            counts["stage2_regime_tail_seat"] = 0
+            challenger = stage2_regime_tail_shadow.get("regime_challenger")
+            challenger_sym = (
+                str(challenger.get("symbol") or "*")
+                if isinstance(challenger, Mapping)
+                else "*"
+            )
+            if self.record_receipt(
+                experiment="stage2_regime_tail_seat",
+                episode_id=f"stage2_tail:{scan_id}",
+                scan_id=scan_id,
+                symbol=challenger_sym,
+                origin_lane="STAGE2_OVERFLOW",
+                setup_label=str(stage2_regime_tail_shadow.get("btc_regime") or "BTC_NEUTRAL"),
+                payload=dict(stage2_regime_tail_shadow),
+                recorded_at=ref_now,
+            ):
+                counts["stage2_regime_tail_seat"] += 1
 
         ep_by_sym_dir: dict[tuple[str, str], AutoWatchEpisode] = {}
         hard_inv_by_sym: dict[str, AutoWatchEpisode] = {}
@@ -624,6 +644,14 @@ class ShadowExperimentsService:
             "delta_cum_r": 0.0,
         }
         requal_stats: Counter[str] = Counter()
+        first_cross_stats: Counter[str] = Counter()
+        stage2_tail_stats: dict[str, Any] = {
+            "scans": 0,
+            "saturated_scans": 0,
+            "challenger_nominated": 0,
+            "tail_qualified_live_count": 0,
+            "by_regime": {},
+        }
         recent: list[dict[str, Any]] = []
 
         def _blank_spike_bucket() -> dict[str, Any]:
@@ -702,6 +730,21 @@ class ShadowExperimentsService:
                 br = payload.get("block_reason")
                 if br:
                     requal_stats[f"block:{br}"] += 1
+            elif exp == "g2_first_cross_probe":
+                first_cross_stats["probed"] += 1
+                st = str(payload.get("status") or "unknown")
+                first_cross_stats[f"status:{st}"] += 1
+            elif exp == "stage2_regime_tail_seat":
+                stage2_tail_stats["scans"] += 1
+                if payload.get("saturated"):
+                    stage2_tail_stats["saturated_scans"] += 1
+                if payload.get("regime_challenger"):
+                    stage2_tail_stats["challenger_nominated"] += 1
+                tail_obj = payload.get("discretionary_tail")
+                if isinstance(tail_obj, dict) and tail_obj.get("qualified_live"):
+                    stage2_tail_stats["tail_qualified_live_count"] += 1
+                reg = str(payload.get("btc_regime") or "UNKNOWN")
+                stage2_tail_stats["by_regime"][reg] = int(stage2_tail_stats["by_regime"].get(reg, 0)) + 1
 
             if len(recent) < limit:
                 recent.append(
@@ -747,5 +790,7 @@ class ShadowExperimentsService:
             },
             "radar_t2_runner_shadow": t2_stats,
             "post_eviction_requalification_shadow": dict(requal_stats),
+            "g2_first_cross_probe_shadow": dict(first_cross_stats),
+            "stage2_regime_tail_seat_shadow": stage2_tail_stats,
             "recent_receipts": recent,
         }

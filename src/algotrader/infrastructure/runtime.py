@@ -32,6 +32,7 @@ class ScreeningRun:
     stage0_quotes: dict[str, Quote] = field(default_factory=dict)
     stage1_candles_1h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage1_candles_4h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
+    stage2_regime_tail_shadow: dict[str, Any] | None = None
     capture_started_at: datetime | None = None
     capture_completed_at: datetime | None = None
 
@@ -103,6 +104,13 @@ class Runtime:
                         stage1_candles_1h[sym_arg] = bars
                     elif interval_arg == "4h" and len(bars) > len(stage1_candles_4h.get(sym_arg, ())):
                         stage1_candles_4h[sym_arg] = bars
+        stage2_regime_tail_shadow: dict[str, Any] | None = None
+        for dec in reversed(captured.record.decisions):
+            if dec.get("stage") == "stage2_regime_tail_shadow" and dec.get("reason") == "evaluated":
+                stage2_regime_tail_shadow = {
+                    k: v for k, v in dec.items() if k not in ("symbol", "stage", "reason")
+                }
+                break
         return ScreeningRun(
             captured.opportunities,
             dict(captured.record.counts),
@@ -110,6 +118,7 @@ class Runtime:
             stage0_quotes=stage0_quotes,
             stage1_candles_1h=stage1_candles_1h,
             stage1_candles_4h=stage1_candles_4h,
+            stage2_regime_tail_shadow=stage2_regime_tail_shadow,
             capture_started_at=captured.record.started_at,
             capture_completed_at=captured.record.completed_at,
         )

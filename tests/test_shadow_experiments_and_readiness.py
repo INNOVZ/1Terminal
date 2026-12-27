@@ -468,7 +468,7 @@ def test_shadow_service_scan_observations_requalification_and_readonly_endpoint(
     db_path = tmp_path / "state.sqlite3"
     aw = AutoWatchlistService(db_path)
     shadow = ShadowExperimentsService(db_path)
-    t0 = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
+    t0 = (datetime.now(UTC) - timedelta(days=2)).replace(hour=16, minute=0, second=0, microsecond=0)
     t2 = t0 + timedelta(hours=2)
 
     # Enroll & hard-invalidate TNSRUSDT (simulating 18:02Z Trend Baseline eviction)

@@ -162,6 +162,7 @@ from algotrader.domain.stage2_allocation import (
     SHORTLIST_LIMIT,
     stage2_capacity,
 )
+from algotrader.domain.stage2_regime_ranking import evaluate_stage2_regime_tail_shadow
 from algotrader.domain.structure import classify as classify_structure
 
 log = structlog.get_logger(__name__)
@@ -275,6 +276,7 @@ class CryptoOpportunityScreener:
         self._stage1_ready_symbols: set[str] = set()
         self._vvi_symbols: set[str] = set()
         self._emerging_symbols: set[str] = set()
+        self.last_stage2_regime_tail_shadow: dict[str, Any] | None = None
 
     def _note(self, symbol: str, stage: str, reason: str, **details: object) -> None:
         if self._journal is not None:
@@ -994,6 +996,28 @@ class CryptoOpportunityScreener:
                 | set(rec_overflow_ids)
                 | {i.id.symbol for _, i in st2_overflow_items}
             )
+            if self._feature_contract == "discovery_v2" and target_direction is not Direction.SHORT:
+                protected_probe_syms = frozenset(
+                    rec_admitted_ids
+                    | {i.id.symbol for i in st2_admitted}
+                    | {i.id.symbol for i in st2_bw055_admitted}
+                )
+                overflow_1h = {
+                    sym: bars[0]
+                    for sym, bars in candle_cache.items()
+                    if bars and len(bars) >= 1 and (sym in probe_overflow_symbols or sym in final_probe_ids)
+                }
+                self.last_stage2_regime_tail_shadow = evaluate_stage2_regime_tail_shadow(
+                    btc_candles_1h=btc_candles_1h,
+                    candle_cache_1h=overflow_1h,
+                    quotes_by_symbol=quotes_by_symbol,
+                    stage2_probe_symbols=[i.id.symbol for i in stage2_probes],
+                    protected_probe_symbols=protected_probe_syms,
+                    overflow_symbols=sorted(probe_overflow_symbols),
+                    top10_symbols=effective_top10_gainers,
+                    probe_limit=capacity.probe_limit,
+                    reference_at=scan_started_at,
+                )
         self.scan_counts["stage2_probes"] = len(stage2_probes)
         self.scan_counts["stage2_rollover_admitted"] = (
             max(0, len(stage2_probes) - DISCOVERY_PROBE_LIMIT) if capacity.rollover_slots else 0
@@ -1507,6 +1531,7 @@ class CryptoOpportunityScreener:
             final_ids = {id(opp) for opp in final_opps}
             for opp in (*deduped_longs, *deduped_shorts):
                 self._note(opp.instrument.id.symbol, "curation", "published" if id(opp) in final_ids else "desk_cap")
+            self._finalize_stage2_regime_tail_shadow(final_opps)
             self.scan_counts["returned"] = len(final_opps)
             return final_opps
 
@@ -1520,8 +1545,21 @@ class CryptoOpportunityScreener:
         final_ids = {id(opp) for opp in final_opps}
         for opp in (*deduped_longs, *deduped_shorts):
             self._note(opp.instrument.id.symbol, "curation", "published" if id(opp) in final_ids else "desk_cap")
+        self._finalize_stage2_regime_tail_shadow(final_opps)
         self.scan_counts["returned"] = len(final_opps)
         return final_opps
+
+    def _finalize_stage2_regime_tail_shadow(
+        self, final_opps: Sequence[CryptoOpportunity]
+    ) -> None:
+        shadow = self.last_stage2_regime_tail_shadow
+        if shadow is None:
+            return
+        published_syms = frozenset(opp.instrument.id.symbol for opp in final_opps)
+        tail = shadow.get("discretionary_tail")
+        if isinstance(tail, dict) and isinstance(tail.get("symbol"), str):
+            tail["qualified_live"] = tail["symbol"] in published_syms
+        self._note("*", "stage2_regime_tail_shadow", "evaluated", **shadow)
 
     async def evaluate_symbol_inspection(
         self,

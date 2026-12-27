@@ -49,6 +49,7 @@ from algotrader.domain.coil_graduation import (
 )
 from algotrader.domain.crypto_screener_models import ScreenerMode, SetupLabel
 from algotrader.domain.discovery_selection import scout_features, scout_selection
+from algotrader.domain.g2_watchlist_attention import first_cross_probe_room
 from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
 from algotrader.domain.models import (
     Candle,
@@ -161,6 +162,7 @@ class KineticScoutService:
         self._clock = clock
         self._last_started_slot: datetime | None = None
         self._shadow_experiments = shadow_experiments
+        self.watchlist_quotes: dict[str, Quote] = {}
 
     def _live_now(self) -> datetime:
         return self._clock().astimezone(UTC) if self._clock is not None else datetime.now(UTC)
@@ -203,6 +205,79 @@ class KineticScoutService:
             await asyncio.sleep(SCOUT_LOCK_RETRY_SECONDS)
         raise AssertionError("scheduled scout retry loop must return a receipt")
 
+    async def _evaluate_first_cross_shadow(
+        self, instrument: Instrument, btc: Instrument, episode: AutoWatchEpisode,
+        bars: Sequence[Candle], quotes: dict[str, Quote], top10: frozenset[str],
+    ) -> dict[str, Any]:
+        assert self._derivatives is not None
+        local_quotes = dict(quotes)
+        with contextlib.suppress(Exception):
+            fresh_books = await asyncio.wait_for(
+                self._market.quotes([btc, instrument]), timeout=1.5
+            )
+            for q in fresh_books:
+                if q.is_valid_book:
+                    local_quotes[q.instrument_id.symbol] = q
+        at = self._live_now()
+        snapshots = _ScoutDerivatives(self._derivatives)
+        journal = ScanDecisionJournal(defer_serialization=True)
+        settings = self._settings.model_copy(update={
+            "kinetic_ignition_v33_enabled": True,
+            "excluded_base_assets": tuple(sorted(set(self._settings.excluded_base_assets) | {"BTC"})),
+        })
+        async def decision_clock(_instrument: Instrument | None) -> datetime:
+            return self._live_now()
+
+        screener = CryptoOpportunityScreener(
+            settings, self._macro_provider, evaluated_at=at, feature_contract="discovery_v2",
+            recovery_clock=decision_clock, journal=journal,
+            coil_trigger_context={instrument.id.symbol: (bars, None, episode.trigger_price)}
+            if episode.trigger_price is not None else {},
+        )
+        opportunities = await screener.screen(
+            _SubsetScoutMarket(self._market, [btc, instrument], local_quotes),
+            derivatives_port=snapshots, mode=ScreenerMode.ALL, target_direction=Direction.LONG,
+            max_symbols=2, enforce_quality=True, top_gainer_symbols=top10,
+        )
+        current = next((o for o in opportunities if o.instrument.id == instrument.id
+                        and o.publication_lane == "WATCHLIST_COIL"), None)
+        quote = local_quotes[instrument.id.symbol]
+        derivatives = snapshots.snapshots.get(instrument.id)
+        observed = self._live_now()
+        payload: dict[str, Any] = {
+            "publication_enabled": False, "status": "no_fresh_staged_setup",
+            "ask": str(quote.ask), "bid": str(quote.bid),
+            "book_observed_at": (quote.book_observed_at or quote.observed_at).isoformat(),
+            "decision_at": observed.isoformat(), "trigger": str(episode.trigger_price),
+            "stage2_derivatives_attempted": len(snapshots.snapshots),
+            "stage2_quote_refresh_requests": screener.scan_counts.get("stage2_quote_refresh_requests", 0),
+            "target_1": str(episode.target_1), "target_2": str(episode.target_2),
+            "derivatives_observed_at": derivatives.observed_at.isoformat() if derivatives else None,
+            "decision_reasons": [(r["stage"], r["reason"]) for r in journal.events
+                                 if r["symbol"] == instrument.id.symbol],
+        }
+        if current is None or current.evaluated_at < at:
+            return payload
+        payload["fresh_checklist"] = [[label, passed] for label, passed, _ in current.checklist]
+        opportunity = graduate_staged_episode_futures(
+            episode, current, quote, bars, derivatives, now=observed, top_gainer_symbols=top10,
+            include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
+            require_hold=False, use_ask=True,
+        )
+        payload["status"] = "graduation_rejected"
+        if opportunity is not None:
+            reasons = publication_rejection_reasons(
+                opportunity, quote=quote, reference_at=observed, top_gainer_symbols=top10,
+            )
+            payload.update(
+                status="publication_rejected" if reasons else "qualified",
+                publication_rejections=list(reasons),
+                stop=str(opportunity.suggested_stop),
+                graduation=(opportunity.coil_graduation_evidence.as_dict()
+                            if opportunity.coil_graduation_evidence else None),
+            )
+        return payload
+
     async def run_quarter_hour_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         ref_now = (now or self._live_now()).astimezone(UTC)
         if ref_now.minute < 6 or ref_now.minute >= 58:
@@ -222,6 +297,8 @@ class KineticScoutService:
                 "promoted_count": 0,
             }
 
+        deadline = asyncio.get_running_loop().time() + 20.0
+        shadow_ret24: dict[str, Decimal] = {}
         pending_shadow_receipts: list[dict[str, Any]] = []
         captured_bars_for_t2_grading: dict[str, Sequence[Candle]] = {}
         capture_h1 = self._settings.scout_h1_evidence_capture_enabled
@@ -336,6 +413,10 @@ class KineticScoutService:
                     continue
                 coil_triggers[ep.symbol] = ep.trigger_price
                 coil_episodes[ep.symbol] = ep
+            self.watchlist_quotes = {
+                ep.episode_id: quotes_by_sym[sym]
+                for sym, ep in coil_episodes.items() if sym in quotes_by_sym
+            }
             unseen = datetime.min.replace(tzinfo=UTC)
             coil_symbols = sorted(coil_episodes, key=lambda symbol: (self._seen_at.get(symbol, unseen), symbol))
             chosen_insts = [inst_by_sym[sym] for sym in coil_symbols[:SCOUT_MAX_SYMBOLS]]
@@ -396,6 +477,8 @@ class KineticScoutService:
                         rel_6h = Decimal(str(feats["relative_6h_pp"]))
                         accel = Decimal(str(feats["turnover_acceleration"]))
                         ret24 = Decimal(str(feats["return_24h_pct"]))
+                        if self._settings.scout_first_cross_shadow_enabled:
+                            shadow_ret24[inst.id.symbol] = ret24
                         trigger = coil_triggers.get(inst.id.symbol)
                         futures_hold_on = self._settings.coil_trigger_15m_futures_hold_enabled
                         spot_cross_on = self._settings.coil_trigger_15m_enabled
@@ -1032,6 +1115,61 @@ class KineticScoutService:
                     "displaced": [s for s in baseline if s not in shadow],
                     "pool": ranking_pool,
                 }
+            # Optional work runs after the live path. A full tick never yields a baseline slot.
+            if (
+                self._settings.scout_first_cross_shadow_enabled
+                and self._settings.coil_trigger_15m_futures_hold_enabled
+                and self._settings.coil_trigger_15m_shelf_stop_enabled
+                and self._shadow_experiments is not None and self._derivatives is not None
+                and len(top_ignited) < MAX_IGNITION_ENRICHMENTS
+            ):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining >= 2.0:
+                    observed = self._live_now()
+                    active_symbols = {inst.id.symbol for inst in top_ignited}
+                    board = [
+                        (q.price_change_pct_24h, sym) for sym, q in quotes_by_sym.items()
+                        if q.price_change_pct_24h is not None and q.quote_volume_24h >= Decimal("500000")
+                    ]
+                    top10 = frozenset(sym for change, sym in sorted(board, reverse=True)[:10]
+                                      if change is not None and change >= Decimal("10"))
+                    candidates = []
+                    for sym, ep in coil_episodes.items():
+                        ret24 = shadow_ret24.get(sym)
+                        if sym in active_symbols or sym in top10 or ret24 is None or not -2 <= ret24 <= 18:
+                            continue
+                        room = first_cross_probe_room(
+                            ep, quotes_by_sym.get(sym), checked_bars_15m.get(sym, ()), observed,
+                        )
+                        if room is not None:
+                            candidates.append((-room, sym))
+                    if candidates:
+                        _, sym = min(candidates)
+                        episode = coil_episodes[sym]
+                        try:
+                            payload = await asyncio.wait_for(self._evaluate_first_cross_shadow(
+                                inst_by_sym[sym], btc_inst, episode, checked_bars_15m[sym], quotes_by_sym, top10,
+                            ), timeout=min(4.0, remaining))
+                        except TimeoutError:
+                            payload = {"publication_enabled": False, "status": "timed_out"}
+                        except Exception as exc:
+                            payload = {"publication_enabled": False, "status": "evaluation_error",
+                                       "error_type": type(exc).__name__}
+                        payload["spare_slots_before"] = MAX_IGNITION_ENRICHMENTS - len(top_ignited)
+                        payload["eligible_first_cross_count"] = len(candidates)
+                        tick_result["first_cross_shadow_probe"] = {
+                            "symbol": sym,
+                            "status": payload["status"],
+                            "spare_slots_before": MAX_IGNITION_ENRICHMENTS - len(top_ignited),
+                            "eligible_count": len(candidates),
+                        }
+                        pending_shadow_receipts.append({
+                            "experiment": "g2_first_cross_probe",
+                            "episode_id": episode.episode_id,
+                            "scan_id": tick_result.setdefault("scan_id", f"scout-{uuid4()}"),
+                            "symbol": sym, "origin_lane": episode.effective_origin_lane,
+                            "setup_label": episode.setup_label, "payload": payload, "recorded_at": ref_now,
+                        })
         # Flush receipts and grade pending T2 runners outside the scan lock.
         if self._shadow_experiments is not None and (
             pending_shadow_receipts or captured_bars_for_t2_grading

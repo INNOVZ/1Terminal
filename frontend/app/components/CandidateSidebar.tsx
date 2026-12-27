@@ -757,6 +757,7 @@ export interface SidebarWatchlistEpisode {
   peak_mfe_pct: number;
   worst_mae_pct: number;
   watchlist_readiness?: {
+    attention?: string;
     watch_stage: "ON_RADAR" | "ARMED_G2_CONFIRMATION" | "MONITORING_ONLY" | "RESOLVED" | string;
     g2_supported_family: boolean;
     readiness_blocker: string | null;
@@ -1774,6 +1775,64 @@ function CandidateSidebar({
             >
               <ShieldCheck size={10} /> {ep.gates_passed}/{ep.gates_total}
             </span>
+            {!isMonitoringOnly && ep.watchlist_readiness?.attention && (() => {
+              const att = ep.watchlist_readiness.attention;
+              const meta: Record<string, { label: string; color: string; bg: string; border: string }> = {
+                NEAR_VIABLE_TRIGGER: {
+                  label: "Near trigger",
+                  color: "#10b981",
+                  bg: "rgba(16, 185, 129, 0.14)",
+                  border: "rgba(16, 185, 129, 0.35)",
+                },
+                AWAITING_PULLBACK: {
+                  label: "Pullback watch",
+                  color: "#38bdf8",
+                  bg: "rgba(56, 189, 248, 0.14)",
+                  border: "rgba(56, 189, 248, 0.35)",
+                },
+                BUILDING_BASE: {
+                  label: "Building base",
+                  color: "#cbd5e1",
+                  bg: "rgba(148, 163, 184, 0.12)",
+                  border: "rgba(148, 163, 184, 0.28)",
+                },
+                BELOW_BOOK_REQUIREMENTS: {
+                  label: "Low liq / spread",
+                  color: "#f59e0b",
+                  bg: "rgba(245, 158, 11, 0.12)",
+                  border: "rgba(245, 158, 11, 0.30)",
+                },
+                INSUFFICIENT_PAYOFF_ROOM: {
+                  label: "Tight room",
+                  color: "#f59e0b",
+                  bg: "rgba(245, 158, 11, 0.12)",
+                  border: "rgba(245, 158, 11, 0.30)",
+                },
+                AWAITING_FRESH_BOOK: {
+                  label: "Quote pending",
+                  color: "#94a3b8",
+                  bg: "rgba(148, 163, 184, 0.10)",
+                  border: "rgba(148, 163, 184, 0.22)",
+                },
+              };
+              const style = meta[att];
+              if (!style) return null;
+              return (
+                <span
+                  style={{
+                    fontSize: "8.5px",
+                    fontWeight: 700,
+                    padding: "1px 5px",
+                    borderRadius: "4px",
+                    color: style.color,
+                    background: style.bg,
+                    border: `1px solid ${style.border}`,
+                  }}
+                >
+                  {style.label}
+                </span>
+              );
+            })()}
             {isMonitoringOnly && (
               <span
                 style={{
