@@ -288,6 +288,62 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             component_observed_at=component_times,
         )
 
+    async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | None] | None:
+        """Fetch optional public Top-Trader vs Global Retail L/S ratios (100% fail-open)."""
+        symbol = instrument.id.symbol
+
+        async def _fetch(path: str) -> Any:
+            try:
+                return await asyncio.wait_for(
+                    self._request_with_retry(
+                        "GET",
+                        path,
+                        params={"symbol": symbol, "period": "1h", "limit": 7},
+                        retries=1,
+                    ),
+                    timeout=3.5,
+                )
+            except Exception:
+                return None
+
+        top_raw, glob_raw = await asyncio.gather(
+            _fetch("/futures/data/topLongShortPositionRatio"),
+            _fetch("/futures/data/globalLongShortAccountRatio"),
+        )
+        if not isinstance(top_raw, list) or not isinstance(glob_raw, list) or not top_raw or not glob_raw:
+            return None
+
+        def _extract_series(rows: list[Any]) -> list[float]:
+            parsed: list[tuple[int, float]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                raw_ratio = row.get("longShortRatio")
+                if raw_ratio is None:
+                    continue
+                try:
+                    ratio = _decimal(raw_ratio)
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                if not ratio.is_finite() or ratio <= Decimal("0"):
+                    continue
+                raw_ts = row.get("timestamp")
+                ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float, str)) and str(raw_ts).isdigit() else 0
+                parsed.append((ts_ms, float(ratio)))
+            parsed.sort(key=lambda item: item[0])
+            return [val for _, val in parsed]
+
+        top_series = _extract_series(top_raw)
+        glob_series = _extract_series(glob_raw)
+        if not top_series or not glob_series:
+            return None
+        return {
+            "top_trader_ls_ratio": top_series[-1],
+            "global_ls_ratio": glob_series[-1],
+            "top_trader_prev_6h_ratio": top_series[0] if len(top_series) >= 2 else None,
+            "global_prev_6h_ratio": glob_series[0] if len(glob_series) >= 2 else None,
+        }
+
     async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Quote]:
         """Stage 0 Bulk Quote & Premium/Funding Ingestion (Weight: 40 + 5 + 10 = 55)."""
         wanted = {instrument.id.symbol for instrument in instruments}

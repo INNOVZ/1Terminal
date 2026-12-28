@@ -226,6 +226,7 @@ class AutoWatchEpisode:
     post_t1_continuation: dict[str, Any] | None = None
     invalidation_followthrough: dict[str, Any] | None = None
     origin_lane: str | None = None
+    leadership_flow: dict[str, Any] | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -573,6 +574,10 @@ class AutoWatchEpisode:
                 {"invalidation_followthrough": self.invalidation_followthrough}
                 if self.invalidation_followthrough is not None else {}
             ),
+            **(
+                {"leadership_flow": dict(self.leadership_flow)}
+                if self.leadership_flow is not None else {}
+            ),
         }
 
     def as_dict(
@@ -758,6 +763,10 @@ class AutoWatchEpisode:
             **(
                 {"invalidation_followthrough": self.invalidation_followthrough}
                 if self.invalidation_followthrough is not None else {}
+            ),
+            **(
+                {"leadership_flow": dict(self.leadership_flow)}
+                if self.leadership_flow is not None else {}
             ),
         }
 
@@ -946,6 +955,11 @@ def build_auto_watch_episode(
         policy_version=(
             str(candidate["screening_policy_version"]).strip()
             if candidate.get("screening_policy_version")
+            else None
+        ),
+        leadership_flow=(
+            dict(candidate["leadership_flow"])
+            if isinstance(candidate.get("leadership_flow"), Mapping)
             else None
         ),
     )

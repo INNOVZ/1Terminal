@@ -17,6 +17,7 @@ from urllib.parse import quote
 import httpx
 
 from algotrader.config import Settings
+from algotrader.domain.leadership_flow import extract_leadership_flow_score
 from algotrader.infrastructure.telegram_alerts import (
     OutboxMessage,
     PendingTelegramMessage,
@@ -212,6 +213,7 @@ def canonicalize_radar_baseline(opportunities: Sequence[Mapping[str, Any]]) -> d
             "direction": str(opp.get("direction") or "long").strip().upper(),
             "setup_label": str(opp.get("setup_label") or "").strip(),
             "score": _fmt_score(opp.get("score")),
+            "lf_score": extract_leadership_flow_score(opp.get("leadership_flow")),
             "entry": _fmt_price(opp.get("suggested_entry") or opp.get("pullback_entry")),
             "stop": _fmt_price(opp.get("suggested_stop")),
             "t1": _fmt_price(t1),
@@ -1231,6 +1233,7 @@ def build_status_digest_message(
             ret_num = float(ret_val) if ret_val is not None and ret_val != "" else None
         except (TypeError, ValueError):
             ret_num = None
+        lf_score = extract_leadership_flow_score(row.get("leadership_flow"))
         wl_rows_norm.append(
             {
                 "symbol": sym,
@@ -1238,6 +1241,7 @@ def build_status_digest_message(
                 "direction": direction.upper(),
                 "score": float(row["score"]) if _fmt_score(row.get("score")) is not None else 0.0,
                 "score_str": _fmt_score(row.get("score")),
+                "lf_score": lf_score,
                 "ret_num": ret_num,
                 "ret_str": _fmt_pct(ret_val),
                 "t1": _fmt_price(row.get("target_1")),
@@ -1246,7 +1250,14 @@ def build_status_digest_message(
                 "gates_total": row.get("gates_total"),
             }
         )
-    wl_rows_norm.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
+    wl_rows_norm.sort(
+        key=lambda r: (
+            0 if r["lf_score"] is not None else 1,
+            -(float(r["lf_score"]) if r["lf_score"] is not None else 0.0),
+            -float(r["score"]),
+            str(r["symbol"]),
+        )
+    )
 
     pbu_map = canonicalize_pbu_active_baseline(pbu_active_rows)
     pbu_rows_norm: list[dict[str, Any]] = []
@@ -1308,13 +1319,25 @@ def build_status_digest_message(
         lines.append("<i>None qualified.</i>")
     else:
         radar_rows: list[str] = []
-        shown_radar = list(radar_map.values())[:8]
+        shown_radar = sorted(
+            radar_map.values(),
+            key=lambda item: (
+                0 if item.get("lf_score") is not None else 1,
+                -(float(item["lf_score"]) if item.get("lf_score") is not None else 0.0),
+                -(float(item["score"]) if item.get("score") else 0.0),
+                str(item.get("symbol") or ""),
+            ),
+        )[:8]
         for item in shown_radar:
             side = "S" if str(item.get("direction") or "").upper() == "SHORT" else "L"
             tkr = _short_ticker(str(item["symbol"]), max_len=11)
-            score_txt = str(item.get("score") or "--").rjust(4)
+            rank_txt = (
+                f"F{float(item['lf_score']):.0f}"
+                if item.get("lf_score") is not None
+                else str(item.get("score") or "--")
+            ).rjust(4)
             t1_txt = f"T1 {item['t1']}" if item.get("t1") else (f"E {item['entry']}" if item.get("entry") else "")
-            radar_rows.append(f"{side} {tkr:<11} {score_txt}  {t1_txt}".rstrip())
+            radar_rows.append(f"{side} {tkr:<11} {rank_txt}  {t1_txt}".rstrip())
         if len(radar_map) > len(shown_radar):
             radar_rows.append(f"+{len(radar_map) - len(shown_radar)} more")
         lines.append(f"<pre>{html.escape(chr(10).join(radar_rows))}</pre>")

@@ -237,6 +237,7 @@ class CryptoOpportunity:
     resistance_state: str | None = None
     coil_graduation_evidence: CoilGraduationEvidence | None = None
     t10_admission_receipt: dict[str, Any] | None = None
+    leadership_flow: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, object]:
         tick = self.instrument.price_tick
@@ -341,6 +342,8 @@ class CryptoOpportunity:
             result["overhead_vpvr_status"] = self.overhead_vpvr_status
         if self.resistance_state is not None:
             result["resistance_state"] = self.resistance_state
+        if self.leadership_flow is not None:
+            result["leadership_flow"] = dict(self.leadership_flow)
         result["plan_diagnostics"] = describe_plan(
             direction=self.direction, execution_mode=self.execution_mode,
             entry=self.suggested_entry, stop=self.suggested_stop, targets=self.suggested_targets,

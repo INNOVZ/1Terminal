@@ -147,9 +147,17 @@ class CallTape:
 
 
 class RecordingMarketData:
-    def __init__(self, market: MarketDataPort, derivatives: DerivativesDataPort | None, tape: CallTape) -> None:
+    def __init__(
+        self,
+        market: MarketDataPort,
+        derivatives: DerivativesDataPort | None,
+        tape: CallTape,
+        *,
+        spot_market: MarketDataPort | None = None,
+    ) -> None:
         self.market = market
         self.derivatives = derivatives
+        self.spot_market = spot_market
         self.tape = tape
         self.venue = getattr(market, "venue", Venue.BINANCE_USDM)
 
@@ -167,6 +175,63 @@ class RecordingMarketData:
             raise ValueError("no derivatives provider")
         provider = self.derivatives
         return cast(DerivativesSnapshot, await self.tape.capture("derivatives_snapshot", {"instrument": instrument}, lambda: provider.derivatives_snapshot(instrument)))
+
+    async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | None] | None:
+        fn = getattr(self.derivatives, "smart_money_positioning", None) if self.derivatives is not None else None
+        if not callable(fn):
+            return None
+
+        async def _safe_pos() -> dict[str, float | None] | None:
+            try:
+                raw = await fn(instrument)
+            except Exception:
+                return None
+            if not isinstance(raw, dict):
+                return None
+            top_r = raw.get("top_trader_ls_ratio")
+            glob_r = raw.get("global_ls_ratio")
+            if not isinstance(top_r, (int, float)) or not isinstance(glob_r, (int, float)):
+                return None
+            prev_top = raw.get("top_trader_prev_6h_ratio")
+            prev_glob = raw.get("global_prev_6h_ratio")
+            return {
+                "top_trader_ls_ratio": float(top_r),
+                "global_ls_ratio": float(glob_r),
+                "top_trader_prev_6h_ratio": float(prev_top) if isinstance(prev_top, (int, float)) else None,
+                "global_prev_6h_ratio": float(prev_glob) if isinstance(prev_glob, (int, float)) else None,
+            }
+
+        return cast(
+            dict[str, float | None] | None,
+            await self.tape.capture(
+                "smart_money_positioning",
+                {"instrument": instrument},
+                _safe_pos,
+            ),
+        )
+
+    async def spot_candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+        if self.spot_market is None:
+            return ()
+        spot = self.spot_market
+
+        async def _safe_spot() -> Sequence[Candle]:
+            try:
+                raw = await asyncio.wait_for(spot.candles(instrument, interval, limit), timeout=3.5)
+            except Exception:
+                return ()
+            if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+                return ()
+            return tuple(bar for bar in raw if isinstance(bar, Candle))
+
+        return cast(
+            Sequence[Candle],
+            await self.tape.capture(
+                "spot_candles",
+                {"instrument": instrument, "interval": interval, "limit": limit},
+                _safe_spot,
+            ),
+        )
 
 
 class RecordingMacroProvider:
@@ -188,7 +253,7 @@ class CapturedScan:
 async def capture_scan(
     market: MarketDataPort, derivatives: DerivativesDataPort | None,
     macro: MacroContextSource, settings: Settings, arguments: dict[str, Any],
-    *, feature_contract: str = "legacy",
+    *, feature_contract: str = "legacy", spot_market: MarketDataPort | None = None,
 ) -> CapturedScan:
     from algotrader.application.crypto_screener import CryptoOpportunityScreener
 
@@ -203,7 +268,7 @@ async def capture_scan(
         identity = {"recording_error": metadata_error}
     identity["configuration"] = screening_configuration(settings)
     tape = CallTape()
-    recorded_market = RecordingMarketData(market, derivatives, tape)
+    recorded_market = RecordingMarketData(market, derivatives, tape, spot_market=spot_market)
     journal = ScanDecisionJournal()
     from algotrader.application.continuation_context import ContinuationContext
     context = ContinuationContext(market, tape) if settings.bearish_continuation_enabled else None

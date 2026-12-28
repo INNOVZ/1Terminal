@@ -98,6 +98,11 @@ from algotrader.domain.kinetic_readiness import (
     has_recent_bearish_divergence_below_support,
     is_actionable_watchlist_coil,
 )
+from algotrader.domain.leadership_flow import (
+    SmartMoneyPositioning,
+    compute_leadership_flow,
+    extract_leadership_flow_score,
+)
 from algotrader.domain.liquidity import SymbolLiquidityMetrics, compute_ili_ranks
 from algotrader.domain.models import (
     AssetClass,
@@ -1185,6 +1190,11 @@ class CryptoOpportunityScreener:
             *(enrich_probe(inst) for inst in stage2_probes),
             return_exceptions=True,
         )
+        finalist_1h_tail: dict[str, Sequence[Candle]] = {
+            sym: tuple(bars[0][-30:])
+            for sym, bars in candle_cache.items()
+            if bars and bars[0]
+        }
         candle_cache.clear()
         continuation_publication_at = None
         if self._continuation_context is not None and any(
@@ -1403,9 +1413,122 @@ class CryptoOpportunityScreener:
             quote_refresh_weight=quote_refresh_weight,
         )
 
-        # Rank descending by composite conviction (multi-system confluence, score & win rate)
+        # Enrich deduplicated finalists with Market-Leadership + Smart-Money Flow metrics:
+        # 6h BTC-relative strength (RS6), 1h/6h turnover surge (VA1/VA6), Spot-vs-Perp CVD,
+        # and Binance Top-Trader vs Global Retail positioning divergence.
+        if opportunities:
+            lf_reference_at = (
+                recovery_publication_at
+                or self._decision_at
+                or self._evaluated_at
+                or datetime.now(UTC)
+            )
+            finalist_inst_order: list[Instrument] = []
+            seen_lf_syms: set[str] = set()
+            for cand in sorted(
+                opportunities,
+                key=lambda o: (
+                    0 if o.publication_lane != "WATCHLIST_COIL" else 1,
+                    -float(o.score),
+                    o.instrument.id.symbol,
+                ),
+            ):
+                sym = cand.instrument.id.symbol
+                if sym not in seen_lf_syms:
+                    seen_lf_syms.add(sym)
+                    finalist_inst_order.append(cand.instrument)
+            fetch_insts = finalist_inst_order[:30]
+            pos_fn = (
+                getattr(derivatives_port, "smart_money_positioning", None)
+                if derivatives_port is not None
+                else None
+            )
+            spot_fn = getattr(market, "spot_candles", None)
+            pos_by_symbol: dict[str, SmartMoneyPositioning | None] = {}
+            spot_by_symbol: dict[str, Sequence[Candle]] = {}
+            if fetch_insts and (callable(pos_fn) or callable(spot_fn)):
+                lf_sem = asyncio.Semaphore(6)
+
+                async def _fetch_lf_extras(
+                    inst: Instrument,
+                ) -> tuple[str, SmartMoneyPositioning | None, Sequence[Candle]]:
+                    sym = inst.id.symbol
+                    pos_obj: SmartMoneyPositioning | None = None
+                    spot_bars: Sequence[Candle] = ()
+                    async with lf_sem:
+                        if callable(pos_fn):
+                            try:
+                                raw_pos = await asyncio.wait_for(pos_fn(inst), timeout=4.5)
+                                if isinstance(raw_pos, SmartMoneyPositioning):
+                                    pos_obj = raw_pos
+                                elif isinstance(raw_pos, dict):
+                                    top_r = raw_pos.get("top_trader_ls_ratio")
+                                    glob_r = raw_pos.get("global_ls_ratio")
+                                    if isinstance(top_r, (int, float)) and isinstance(glob_r, (int, float)):
+                                        prev_top = raw_pos.get("top_trader_prev_6h_ratio")
+                                        prev_glob = raw_pos.get("global_prev_6h_ratio")
+                                        pos_obj = SmartMoneyPositioning(
+                                            top_trader_ls_ratio=float(top_r),
+                                            global_ls_ratio=float(glob_r),
+                                            top_trader_prev_6h_ratio=(
+                                                float(prev_top)
+                                                if isinstance(prev_top, (int, float))
+                                                else None
+                                            ),
+                                            global_prev_6h_ratio=(
+                                                float(prev_glob)
+                                                if isinstance(prev_glob, (int, float))
+                                                else None
+                                            ),
+                                        )
+                            except Exception:
+                                pos_obj = None
+                        if callable(spot_fn):
+                            try:
+                                raw_spot = await asyncio.wait_for(
+                                    spot_fn(inst, "1h", 8), timeout=4.5
+                                )
+                                if isinstance(raw_spot, Sequence):
+                                    spot_bars = raw_spot
+                            except Exception:
+                                spot_bars = ()
+                    return sym, pos_obj, spot_bars
+
+                extras = await asyncio.gather(
+                    *(_fetch_lf_extras(inst) for inst in fetch_insts),
+                    return_exceptions=True,
+                )
+                for item in extras:
+                    if isinstance(item, tuple):
+                        sym, pos_obj, spot_bars = item
+                        pos_by_symbol[sym] = pos_obj
+                        spot_by_symbol[sym] = spot_bars
+
+            enriched_lf_opps: list[CryptoOpportunity] = []
+            for opp in opportunities:
+                sym = opp.instrument.id.symbol
+                perp_1h: Sequence[Candle] = finalist_1h_tail.get(sym, ())
+                lf = compute_leadership_flow(
+                    direction=opp.direction,
+                    perp_candles_1h=perp_1h,
+                    btc_candles_1h=btc_candles_1h,
+                    reference_at=lf_reference_at,
+                    spot_candles_1h=spot_by_symbol.get(sym),
+                    positioning=pos_by_symbol.get(sym),
+                )
+                enriched_lf_opps.append(
+                    replace(opp, leadership_flow=lf) if lf is not None else opp
+                )
+            opportunities = enriched_lf_opps
+
+        # Rank descending by Market-Leadership + Smart-Money Flow (with checklist consensus multiplier),
+        # falling back to legacy conviction/score only when 1H history is unavailable.
         def _conviction(o: CryptoOpportunity) -> float:
-            base = float(o.conviction) if o.conviction is not None else float(o.estimated_win_rate_pct) * 0.4 + float(o.score) * 0.6
+            lf_score = extract_leadership_flow_score(o.leadership_flow)
+            if lf_score is not None:
+                base = lf_score
+            else:
+                base = float(o.conviction) if o.conviction is not None else float(o.estimated_win_rate_pct) * 0.4 + float(o.score) * 0.6
             if o.checklist_verification is not None:
                 passed = o.checklist_verification.passed_count
                 if passed == 5:
@@ -1425,7 +1548,10 @@ class CryptoOpportunityScreener:
         # ALFA v3.7 (P0-2): Prioritize active ON_RADAR breakouts ahead of passive WATCHLIST_COIL
         # staging setups so high-scoring passive coils can never starve live ON_RADAR signals.
         longs.sort(
-            key=lambda o: (1 if o.publication_lane == "ON_RADAR" else 0, _conviction(o)),
+            key=lambda o: (
+                1 if o.publication_lane == "ON_RADAR" else 0,
+                _conviction(o),
+            ),
             reverse=True,
         )
         shorts.sort(key=_conviction, reverse=True)
@@ -1482,20 +1608,25 @@ class CryptoOpportunityScreener:
                 trig_dist_abs = abs(signed_dist)
                 if -0.025 <= signed_dist <= 0.060:
                     near_trigger_band = 1
-            va6 = 1.0
-            kin_reason = str(o.kinetic_reason or "")
-            if "va6=" in kin_reason:
-                try:
-                    parsed_va6 = float(kin_reason.split("va6=")[1].split(")")[0].split(",")[0])
-                    if parsed_va6 == parsed_va6:
-                        va6 = min(max(parsed_va6, 0.3), 3.0)
-                except (ValueError, IndexError):
-                    va6 = 1.0
-            readiness_momentum_score = (
-                -100.0 * min(trig_dist_abs, 0.25)
-                + 40.0 * float(o.residual_return_24h)
-                + 4.0 * (va6 - 1.0)
-            )
+            lf_score = extract_leadership_flow_score(o.leadership_flow)
+            if lf_score is not None:
+                # Primary Watchlist rank: Market-Leadership + Smart-Money Flow with gentle trigger-distance tie-break
+                readiness_momentum_score = lf_score - 25.0 * min(trig_dist_abs, 0.25)
+            else:
+                va6 = 1.0
+                kin_reason = str(o.kinetic_reason or "")
+                if "va6=" in kin_reason:
+                    try:
+                        parsed_va6 = float(kin_reason.split("va6=")[1].split(")")[0].split(",")[0])
+                        if parsed_va6 == parsed_va6:
+                            va6 = min(max(parsed_va6, 0.3), 3.0)
+                    except (ValueError, IndexError):
+                        va6 = 1.0
+                readiness_momentum_score = (
+                    -100.0 * min(trig_dist_abs, 0.25)
+                    + 40.0 * float(o.residual_return_24h)
+                    + 4.0 * (va6 - 1.0)
+                )
             return (is_armed_g2, near_trigger_band, readiness_momentum_score, _conviction(o))
 
         watchlist_longs.sort(key=_watchlist_priority, reverse=True)

@@ -21,6 +21,7 @@ PUBLIC_PATHS = frozenset({
     "/fapi/v1/ticker/bookTicker", "/fapi/v1/klines", "/fapi/v1/depth",
     "/fapi/v1/premiumIndex", "/fapi/v1/openInterest", "/fapi/v1/fundingRate",
     "/futures/data/openInterestHist", "/futures/data/takerlongshortRatio",
+    "/futures/data/topLongShortPositionRatio", "/futures/data/globalLongShortAccountRatio",
 })
 
 

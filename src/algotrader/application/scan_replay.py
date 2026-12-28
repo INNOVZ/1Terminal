@@ -44,6 +44,18 @@ class ReplayTape:
             raise RuntimeError("recorded provider failure: " + call.error)
         return call.result
 
+    def take_optional(self, method: str, arguments: dict[str, Any], default: Any = None) -> Any:
+        key = (method, recorded_call_key(arguments))
+        queue = self.calls.get(key)
+        if not queue:
+            return default
+        call = queue.pop(0)
+        if not queue:
+            self.calls.pop(key, None)
+        if call.error is not None:
+            return default
+        return call.result
+
     def assert_consumed(self) -> None:
         if self.missing or any(self.calls.values()):
             raise ReplayMismatch("recorded input calls did not match replay")
@@ -66,6 +78,16 @@ class ReplayMarket:
 
     async def derivatives_snapshot(self, instrument: Any) -> Any:
         return self.tape.take("derivatives_snapshot", {"instrument": instrument})
+
+    async def smart_money_positioning(self, instrument: Any) -> Any:
+        return self.tape.take_optional("smart_money_positioning", {"instrument": instrument}, None)
+
+    async def spot_candles(self, instrument: Any, interval: str, limit: int) -> Any:
+        return self.tape.take_optional(
+            "spot_candles",
+            {"instrument": instrument, "interval": interval, "limit": limit},
+            (),
+        )
 
     async def get_context(self) -> Any:
         return self.tape.take("macro", {})

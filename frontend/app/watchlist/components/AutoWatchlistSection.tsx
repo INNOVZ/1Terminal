@@ -12,7 +12,7 @@ import {
   BarChart3,
   Pin,
 } from "lucide-react";
-import { formatCandidatePrice } from "../../components/CandidateSidebar";
+import { formatCandidatePrice, type LeadershipFlowMetrics } from "../../components/CandidateSidebar";
 import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsights";
 import {
   filterActiveWatchEpisodes,
@@ -99,6 +99,7 @@ export interface AutoWatchEpisode {
     return_pct: number;
     same_candle_stop_and_target?: boolean;
   } | null;
+  leadership_flow?: LeadershipFlowMetrics | null;
 }
 
 interface CohortStats {
@@ -853,6 +854,35 @@ export default function AutoWatchlistSection({
                       </div>
                       <div style={{ fontSize: "10.5px", color: C.muted, marginTop: "4px" }}>
                         {ep.setup_label} · Score <strong style={{ color: C.white }}>{ep.score.toFixed(1)}</strong>
+                        {ep.leadership_flow && (
+                          <>
+                            {" · "}
+                            <strong
+                              style={{
+                                color:
+                                  ep.leadership_flow.score >= 75
+                                    ? C.green
+                                    : ep.leadership_flow.score >= 60
+                                      ? "#38bdf8"
+                                      : C.amber,
+                              }}
+                            >
+                              FLOW {ep.leadership_flow.score.toFixed(0)}
+                            </strong>
+                            {" "}
+                            <span>
+                              (RS6 {ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}
+                              {ep.leadership_flow.rs6_pp.toFixed(1)}pp · VA1 {ep.leadership_flow.va1.toFixed(1)}× · VA6 {ep.leadership_flow.va6.toFixed(1)}×
+                              {ep.leadership_flow.whale_divergence_ratio != null
+                                ? ` · Whale ${ep.leadership_flow.whale_divergence_ratio.toFixed(2)}×`
+                                : ""}
+                              {ep.leadership_flow.spot_lead_pp != null
+                                ? ` · Spot ${ep.leadership_flow.spot_lead_pp >= 0 ? "+" : ""}${ep.leadership_flow.spot_lead_pp.toFixed(0)}pp`
+                                : ""}
+                              )
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 

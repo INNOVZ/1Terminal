@@ -1,0 +1,332 @@
+"""Market-Leadership + Smart-Money Flow scoring for Radar & Watchlist finalists.
+
+Pure, zero-I/O, strictly closed-bar domain scorer combining the four empirical
+leader-separation signals:
+1. 6h BTC-relative strength (`RS6`, percentage points vs BTC)
+2. 1h & 6h turnover surge (`VA1` vs prior 23h avg, `VA6` vs prior 18h avg) with climax taper
+3. Spot-vs-Perp CVD absorption (perp taker net flow + optional Binance Spot 1H CVD lead)
+4. Binance Top-Trader Position vs Global Retail Account L/S ratio divergence + 6h delta
+
+Direction-aware (`LONG` vs `SHORT`) and fail-open: when optional Spot or positioning
+series are unavailable (perp-only symbols or offline archive replay), component weights
+renormalize cleanly onto the same 0–100 scale without degrading telemetry.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from algotrader.domain.models import Candle, Direction
+
+WEIGHT_RS6 = 0.35
+WEIGHT_TURNOVER = 0.25
+WEIGHT_CVD = 0.20
+WEIGHT_POSITIONING = 0.20
+
+
+@dataclass(frozen=True, slots=True)
+class SmartMoneyPositioning:
+    """Latest and 6h-ago Binance public top-trader vs global retail L/S ratios."""
+
+    top_trader_ls_ratio: float
+    global_ls_ratio: float
+    top_trader_prev_6h_ratio: float | None = None
+    global_prev_6h_ratio: float | None = None
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, val))
+
+
+def _closed_bars(candles: Sequence[Candle], reference_at: datetime) -> list[Candle]:
+    return sorted(
+        (c for c in candles if c.closed and c.closed_at <= reference_at),
+        key=lambda c: c.opened_at,
+    )
+
+
+def _score_rs6(directional_rs6_pp: float) -> float:
+    """Map directional 6h BTC-relative strength (pp) -> 0..100.
+
+    -6pp -> 5, 0pp -> 45, +3pp -> 72, +6pp -> 88, +10pp+ -> 100.
+    """
+    if directional_rs6_pp <= 0.0:
+        return _clamp(45.0 + directional_rs6_pp * 6.5, 5.0, 45.0)
+    if directional_rs6_pp <= 3.0:
+        return _clamp(45.0 + directional_rs6_pp * 9.0, 45.0, 72.0)
+    if directional_rs6_pp <= 8.0:
+        return _clamp(72.0 + (directional_rs6_pp - 3.0) * 4.8, 72.0, 96.0)
+    return _clamp(96.0 + (directional_rs6_pp - 8.0) * 1.5, 96.0, 100.0)
+
+
+def _score_turnover(va1: float, va6: float) -> float:
+    """Map 1h & 6h turnover surge (VA1, VA6) -> 0..100 with extreme climax taper."""
+    # VA1 component (0..100): 0.5x -> 25, 1.0x -> 45, 2.0x -> 72, 3.0x -> 88, 5.0x+ -> 96
+    if va1 <= 1.0:
+        s1 = _clamp(45.0 - (1.0 - va1) * 40.0, 10.0, 45.0)
+    elif va1 <= 3.0:
+        s1 = _clamp(45.0 + (va1 - 1.0) * 21.5, 45.0, 88.0)
+    elif va1 <= 8.0:
+        s1 = _clamp(88.0 + (va1 - 3.0) * 2.0, 88.0, 98.0)
+    else:
+        # Very extreme single-bar blowoff spike tapers gently
+        s1 = _clamp(98.0 - (va1 - 8.0) * 1.5, 82.0, 98.0)
+
+    # VA6 component (0..100): sweet spot 1.5x..5.0x; extreme >6.5x climax tapers back
+    if va6 <= 1.0:
+        s6 = _clamp(45.0 - (1.0 - va6) * 40.0, 10.0, 45.0)
+    elif va6 <= 3.5:
+        s6 = _clamp(45.0 + (va6 - 1.0) * 20.0, 45.0, 95.0)
+    elif va6 <= 6.0:
+        s6 = _clamp(95.0 - (va6 - 3.5) * 2.0, 90.0, 95.0)
+    else:
+        s6 = _clamp(90.0 - (va6 - 6.0) * 6.0, 60.0, 90.0)
+
+    return round(0.55 * s1 + 0.45 * s6, 2)
+
+
+def _net_taker_cvd_ratio(bars: Sequence[Candle]) -> tuple[float | None, float]:
+    """Return signed net taker buy ratio in [-1, +1] and total quote volume across bars."""
+    total_qv = 0.0
+    total_buy_qv = 0.0
+    has_taker = False
+    for bar in bars:
+        qv = float(bar.quote_volume)
+        if not math.isfinite(qv) or qv <= 0.0:
+            continue
+        total_qv += qv
+        tb = float(bar.taker_buy_quote_volume)
+        if math.isfinite(tb) and tb > 0.0:
+            has_taker = True
+            total_buy_qv += min(tb, qv)
+    if total_qv <= 0.0 or not has_taker:
+        return None, total_qv
+    ratio = (2.0 * total_buy_qv - total_qv) / total_qv
+    return max(-1.0, min(1.0, ratio)), total_qv
+
+
+def _score_cvd(
+    perp_dir_cvd_pct: float | None,
+    spot_dir_cvd_pct: float | None,
+    spot_volume_share_pct: float | None,
+) -> float | None:
+    """Map directional Perp CVD & Spot-vs-Perp lead (%) -> 0..100."""
+    if perp_dir_cvd_pct is None and spot_dir_cvd_pct is None:
+        return None
+    base_cvd = perp_dir_cvd_pct if perp_dir_cvd_pct is not None else (spot_dir_cvd_pct or 0.0)
+    # 0% -> 50, +15% -> 77, +30% -> 95, -15% -> 23
+    perp_score = _clamp(50.0 + base_cvd * 1.75, 5.0, 98.0)
+    if spot_dir_cvd_pct is None:
+        return round(perp_score, 2)
+
+    spot_score = _clamp(50.0 + spot_dir_cvd_pct * 1.85, 5.0, 98.0)
+    spot_lead_pp = spot_dir_cvd_pct - (perp_dir_cvd_pct if perp_dir_cvd_pct is not None else 0.0)
+    # Reward spot leading perp when spot flow is directionally aligned
+    lead_bonus = 0.0
+    if spot_dir_cvd_pct > 0.0 and spot_lead_pp > 0.0:
+        lead_bonus = min(10.0, spot_lead_pp * 0.45)
+    elif spot_dir_cvd_pct < -5.0 and spot_lead_pp < -5.0:
+        # Spot actively distributing against perp long (or accumulating against perp short)
+        lead_bonus = max(-12.0, spot_lead_pp * 0.45)
+
+    # Weight Spot more when Spot carries real liquidity (>= 10% of combined volume)
+    spot_weight = 0.55 if (spot_volume_share_pct is not None and spot_volume_share_pct >= 10.0) else 0.35
+    blended = (1.0 - spot_weight) * perp_score + spot_weight * spot_score + lead_bonus
+    return round(_clamp(blended, 5.0, 100.0), 2)
+
+
+def _score_positioning(
+    positioning: SmartMoneyPositioning,
+    *,
+    is_short: bool,
+) -> tuple[float, float, float | None]:
+    """Score Binance Top-Trader vs Global Retail L/S ratio divergence -> (score, div_ratio, delta_6h_pct)."""
+    top_r = max(0.05, float(positioning.top_trader_ls_ratio))
+    glob_r = max(0.05, float(positioning.global_ls_ratio))
+    div_ratio = top_r / glob_r
+    # Positive log_div means whales are more LONG than retail crowd.
+    log_div = math.log(div_ratio)
+    dir_log_div = -log_div if is_short else log_div
+
+    delta_6h_pct: float | None = None
+    dir_delta_bonus = 0.0
+    if positioning.top_trader_prev_6h_ratio is not None and positioning.top_trader_prev_6h_ratio > 0.05:
+        prev_r = float(positioning.top_trader_prev_6h_ratio)
+        delta_6h_pct = (top_r - prev_r) / prev_r * 100.0
+        dir_delta = -delta_6h_pct if is_short else delta_6h_pct
+        dir_delta_bonus = max(-18.0, min(20.0, dir_delta * 1.1))
+
+    # dir_log_div: 0 -> 50, +0.35 (~1.42x) -> 76, +0.60 (~1.82x) -> 95, -0.35 -> 24
+    base_score = 50.0 + dir_log_div * 75.0 + dir_delta_bonus
+    return round(_clamp(base_score, 5.0, 100.0), 2), round(div_ratio, 3), (
+        round(delta_6h_pct, 2) if delta_6h_pct is not None else None
+    )
+
+
+def leadership_tier(score: float) -> str:
+    if score >= 75.0:
+        return "LEADER"
+    if score >= 60.0:
+        return "STRONG"
+    if score >= 45.0:
+        return "NEUTRAL"
+    return "LAGGARD"
+
+
+def compute_leadership_flow(
+    *,
+    direction: Direction,
+    perp_candles_1h: Sequence[Candle],
+    btc_candles_1h: Sequence[Candle],
+    reference_at: datetime,
+    spot_candles_1h: Sequence[Candle] | None = None,
+    positioning: SmartMoneyPositioning | None = None,
+) -> dict[str, Any] | None:
+    """Compute strictly closed-bar Market-Leadership + Smart-Money Flow summary dict.
+
+    Returns ``None`` only when fewer than 7 closed 1H perp bars exist.
+    """
+    closed_perp = _closed_bars(perp_candles_1h, reference_at)
+    if len(closed_perp) < 7:
+        return None
+    closed_btc = _closed_bars(btc_candles_1h, reference_at)
+    is_short = direction is Direction.SHORT
+
+    c_now = float(closed_perp[-1].close)
+    c_6h = float(closed_perp[-7].close)
+    if not (math.isfinite(c_now) and math.isfinite(c_6h) and c_6h > 0.0):
+        return None
+    abs_6h_pct = (c_now - c_6h) / c_6h * 100.0
+
+    btc_6h_pct = 0.0
+    if len(closed_btc) >= 7:
+        b_now = float(closed_btc[-1].close)
+        b_6h = float(closed_btc[-7].close)
+        if math.isfinite(b_now) and math.isfinite(b_6h) and b_6h > 0.0:
+            btc_6h_pct = (b_now - b_6h) / b_6h * 100.0
+    rs6_pp = abs_6h_pct - btc_6h_pct
+    dir_rs6_pp = -rs6_pp if is_short else rs6_pp
+    rs6_score = round(_score_rs6(dir_rs6_pp), 2)
+
+    # 1h & 6h turnover surge (VA1 vs prior 23h avg, VA6 vs prior 18h avg)
+    recent24 = closed_perp[-24:]
+    va1 = 1.0
+    if len(recent24) >= 8:
+        last_1h_qv = float(recent24[-1].quote_volume)
+        prev_bars = recent24[:-1]
+        avg_prev_1h = sum(float(b.quote_volume) for b in prev_bars) / len(prev_bars)
+        if math.isfinite(last_1h_qv) and math.isfinite(avg_prev_1h) and avg_prev_1h > 0.0:
+            va1 = max(0.1, min(15.0, last_1h_qv / avg_prev_1h))
+    va6 = 1.0
+    if len(recent24) >= 12:
+        last6_avg = sum(float(b.quote_volume) for b in recent24[-6:]) / 6.0
+        prior_bars = recent24[:-6]
+        prior_avg = sum(float(b.quote_volume) for b in prior_bars) / len(prior_bars)
+        if math.isfinite(last6_avg) and math.isfinite(prior_avg) and prior_avg > 0.0:
+            va6 = max(0.1, min(10.0, last6_avg / prior_avg))
+    turnover_score = _score_turnover(va1, va6)
+
+    # 6h Perp & optional Spot CVD absorption
+    sources = ["ohlcv_1h"]
+    perp_cvd_raw, perp_6h_qv = _net_taker_cvd_ratio(closed_perp[-6:])
+    perp_dir_cvd_pct = (
+        ((-perp_cvd_raw if is_short else perp_cvd_raw) * 100.0)
+        if perp_cvd_raw is not None
+        else None
+    )
+
+    spot_dir_cvd_pct: float | None = None
+    spot_lead_pp: float | None = None
+    spot_volume_share_pct: float | None = None
+    if spot_candles_1h:
+        closed_spot = _closed_bars(spot_candles_1h, reference_at)
+        if len(closed_spot) >= 6:
+            spot_cvd_raw, spot_6h_qv = _net_taker_cvd_ratio(closed_spot[-6:])
+            if spot_cvd_raw is not None:
+                sources.append("spot_1h")
+                spot_dir_cvd_pct = (-spot_cvd_raw if is_short else spot_cvd_raw) * 100.0
+                if perp_dir_cvd_pct is not None:
+                    spot_lead_pp = spot_dir_cvd_pct - perp_dir_cvd_pct
+                if spot_6h_qv > 0.0 and (spot_6h_qv + perp_6h_qv) > 0.0:
+                    spot_volume_share_pct = spot_6h_qv / (spot_6h_qv + perp_6h_qv) * 100.0
+
+    cvd_score = _score_cvd(perp_dir_cvd_pct, spot_dir_cvd_pct, spot_volume_share_pct)
+
+    # Optional Binance Top-Trader vs Global Retail positioning divergence
+    pos_score: float | None = None
+    whale_div_ratio: float | None = None
+    top_delta_6h_pct: float | None = None
+    if positioning is not None:
+        pos_score, whale_div_ratio, top_delta_6h_pct = _score_positioning(
+            positioning, is_short=is_short
+        )
+        sources.append("binance_ls_ratios")
+
+    # Renormalize weights cleanly across available components
+    weighted_terms: list[tuple[float, float]] = [
+        (WEIGHT_RS6, rs6_score),
+        (WEIGHT_TURNOVER, turnover_score),
+    ]
+    if cvd_score is not None:
+        weighted_terms.append((WEIGHT_CVD, cvd_score))
+    if pos_score is not None:
+        weighted_terms.append((WEIGHT_POSITIONING, pos_score))
+
+    total_weight = sum(w for w, _ in weighted_terms)
+    composite = round(
+        _clamp(sum(w * s for w, s in weighted_terms) / total_weight if total_weight > 0 else 50.0),
+        1,
+    )
+
+    components: dict[str, float | None] = {
+        "rs6": rs6_score,
+        "turnover": turnover_score,
+        "cvd": cvd_score,
+        "positioning": pos_score,
+    }
+    return {
+        "score": composite,
+        "tier": leadership_tier(composite),
+        "direction": direction.value,
+        "rs6_pp": round(rs6_pp, 2),
+        "abs_6h_pct": round(abs_6h_pct, 2),
+        "va1": round(va1, 2),
+        "va6": round(va6, 2),
+        "perp_cvd_6h_pct": round(perp_dir_cvd_pct, 1) if perp_dir_cvd_pct is not None else None,
+        "spot_cvd_6h_pct": round(spot_dir_cvd_pct, 1) if spot_dir_cvd_pct is not None else None,
+        "spot_lead_pp": round(spot_lead_pp, 1) if spot_lead_pp is not None else None,
+        "spot_volume_share_pct": (
+            round(spot_volume_share_pct, 1) if spot_volume_share_pct is not None else None
+        ),
+        "top_trader_ls_ratio": (
+            round(float(positioning.top_trader_ls_ratio), 3) if positioning is not None else None
+        ),
+        "global_ls_ratio": (
+            round(float(positioning.global_ls_ratio), 3) if positioning is not None else None
+        ),
+        "whale_divergence_ratio": whale_div_ratio,
+        "top_trader_delta_6h_pct": top_delta_6h_pct,
+        "components": components,
+        "sources": sources,
+    }
+
+
+def extract_leadership_flow_score(payload: Mapping[str, Any] | None) -> float | None:
+    """Safely extract numeric leadership_flow score from an opportunity/episode dict."""
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("score")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = float(raw.strip())
+            return parsed if math.isfinite(parsed) else None
+        except ValueError:
+            return None
+    return None
+

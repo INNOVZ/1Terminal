@@ -313,6 +313,7 @@ class AutoWatchlistService:
 
         followthrough = None
         origin_lane: str | None = None
+        leadership_flow: dict[str, Any] | None = None
         if isinstance(meas, dict) and meas.get("version") == MEASUREMENT_SCHEMA_VERSION:
             has_obs = bool(meas.get("has_observations", False))
             cov_complete = bool(meas.get("coverage_complete", False))
@@ -330,6 +331,9 @@ class AutoWatchlistService:
                 followthrough = raw_followthrough
             raw_post_t1 = meas.get("post_t1_continuation")
             post_t1_cont = dict(raw_post_t1) if isinstance(raw_post_t1, dict) else None
+            raw_lf = meas.get("leadership_flow")
+            if isinstance(raw_lf, dict):
+                leadership_flow = dict(raw_lf)
         else:
             # Legacy row without verified measurement metadata
             has_obs = False
@@ -424,6 +428,7 @@ class AutoWatchlistService:
             post_t1_continuation=post_t1_cont,
             invalidation_followthrough=followthrough,
             origin_lane=origin_lane,
+            leadership_flow=leadership_flow,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -718,7 +723,12 @@ class AutoWatchlistService:
                 (coil_ep.episode_id,),
             ).fetchone()
             if row is not None:
-                return self._row_to_episode(row)
+                existing = self._row_to_episode(row)
+                if coil_ep.leadership_flow is not None and coil_ep.leadership_flow != existing.leadership_flow:
+                    refreshed = replace(existing, leadership_flow=coil_ep.leadership_flow)
+                    self._upsert_episode_locked(conn, refreshed)
+                    return refreshed
+                return existing
             existing_live = conn.execute(
                 """
                 SELECT * FROM radar_auto_watchlist
@@ -728,7 +738,12 @@ class AutoWatchlistService:
                 (coil_ep.symbol, coil_ep.direction),
             ).fetchone()
             if existing_live is not None:
-                return self._row_to_episode(existing_live)
+                existing = self._row_to_episode(existing_live)
+                if coil_ep.leadership_flow is not None and coil_ep.leadership_flow != existing.leadership_flow:
+                    refreshed = replace(existing, leadership_flow=coil_ep.leadership_flow)
+                    self._upsert_episode_locked(conn, refreshed)
+                    return refreshed
+                return existing
             self._upsert_episode_locked(conn, coil_ep)
             return coil_ep
 
@@ -824,6 +839,7 @@ class AutoWatchlistService:
                         last_checked_at=ref_now,
                         radar_episode_id=ep.episode_id,
                         radar_activation=activation_plan,
+                        leadership_flow=ep.leadership_flow or live_ep.leadership_flow,
                     )
                     self._upsert_episode_locked(conn, graduated)
                     return graduated
@@ -1122,6 +1138,12 @@ class AutoWatchlistService:
                         if isinstance(raw_cl, Sequence) and not isinstance(raw_cl, (str, bytes))
                         else ep.checklist
                     )
+                    raw_live_lf = live_opp.get("leadership_flow")
+                    next_lf = (
+                        dict(raw_live_lf)
+                        if isinstance(raw_live_lf, Mapping)
+                        else ep.leadership_flow
+                    )
                     updated = replace(
                         ep,
                         status=AutoWatchStatus.ON_RADAR,
@@ -1133,6 +1155,7 @@ class AutoWatchlistService:
                         soft_gate_summary=None,
                         checklist=cl or ep.checklist,
                         last_checked_at=ref_now,
+                        leadership_flow=next_lf,
                     )
                     if updated != ep:
                         self._upsert_episode_locked(conn, updated)
@@ -1769,17 +1792,36 @@ class AutoWatchlistService:
                 )
             watchlist_dicts.append(card)
 
-        def _watchlist_card_sort_key(item: dict[str, Any]) -> tuple[int, int, float, float, str]:
+        from algotrader.domain.leadership_flow import extract_leadership_flow_score
+
+        def _watchlist_card_sort_key(
+            item: dict[str, Any],
+        ) -> tuple[int, int, int, float, float, float, str]:
             readiness = item["watchlist_readiness"]
             stage_rank = 0 if readiness.get("watch_stage") in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
             att = str(readiness.get("attention") or "AWAITING_FRESH_BOOK")
             att_rank = ATTENTION_RANK.get(att, 9)
+            lf_score = extract_leadership_flow_score(item.get("leadership_flow"))
+            has_lf = 0 if lf_score is not None else 1
+            neg_lf = -lf_score if lf_score is not None else 0.0
             use_ask_dist = att in ("NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK")
             distance = readiness.get("ask_dist_to_trigger_pct") if use_ask_dist else item.get("dist_to_trigger_pct")
             magnitude = abs(float(distance)) if isinstance(distance, (float, int)) else float("inf")
-            return stage_rank, att_rank, magnitude, -float(item.get("score") or 0), item["symbol"]
+            return stage_rank, att_rank, has_lf, neg_lf, magnitude, -float(item.get("score") or 0), item["symbol"]
 
         watchlist_dicts.sort(key=_watchlist_card_sort_key)
+        on_radar_dicts = [
+            e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
+            for e in on_radar
+        ]
+        on_radar_dicts.sort(
+            key=lambda item: (
+                0 if extract_leadership_flow_score(item.get("leadership_flow")) is not None else 1,
+                -(extract_leadership_flow_score(item.get("leadership_flow")) or 0.0),
+                -float(item.get("score") or 0.0),
+                str(item.get("symbol") or ""),
+            )
+        )
         armed_g2_count = sum(
             1
             for item in watchlist_dicts
@@ -1809,10 +1851,7 @@ class AutoWatchlistService:
             "generated_at": ref_now.isoformat(),
             "watchlist": watchlist_dicts,
             "active": watchlist_dicts,
-            "on_radar": [
-                e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
-                for e in on_radar
-            ],
+            "on_radar": on_radar_dicts,
             "resolved": [
                 e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
                 for e in resolved

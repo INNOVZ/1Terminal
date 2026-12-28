@@ -1,0 +1,615 @@
+"""Tests for Market-Leadership + Smart-Money Flow ranking across domain, adapters, Watchlist, Telegram, and replay."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from algotrader.adapters.binance.client import PUBLIC_PATHS
+from algotrader.adapters.binance.futures import BinanceUsdmAdapter
+from algotrader.application.auto_watchlist_service import AutoWatchlistService
+from algotrader.application.scan_recording import CallTape, RecordingMarketData
+from algotrader.application.scan_replay import ReplayMarket, ReplayTape
+from algotrader.application.telegram_alerts import build_status_digest_message
+from algotrader.domain.leadership_flow import (
+    SmartMoneyPositioning,
+    compute_leadership_flow,
+    extract_leadership_flow_score,
+)
+from algotrader.domain.models import (
+    AssetClass,
+    Candle,
+    Direction,
+    Instrument,
+    InstrumentId,
+    MarketKind,
+    Venue,
+)
+
+
+def _inst(symbol: str = "SOLUSDT", base: str = "SOL") -> Instrument:
+    return Instrument(
+        id=InstrumentId(venue=Venue.BINANCE_USDM, symbol=symbol),
+        asset_class=AssetClass.CRYPTO,
+        market_kind=MarketKind.FUTURES,
+        base_asset=base,
+        quote_asset="USDT",
+        price_tick=Decimal("0.01"),
+        quantity_step=Decimal("0.1"),
+        min_quantity=Decimal("0.1"),
+        min_notional=Decimal("5"),
+        trading=True,
+    )
+
+
+def _make_1h_series(
+    *,
+    inst: Instrument,
+    ref_at: datetime,
+    bars: int = 24,
+    start_price: float = 100.0,
+    last6_pct: float = 0.0,
+    base_qv: float = 1_000_000.0,
+    last6_qv_mult: float = 1.0,
+    last1_qv_mult: float = 1.0,
+    buy_share: float = 0.50,
+    include_unclosed_future_bar: bool = False,
+) -> list[Candle]:
+    """Generate strictly closed 1H bars ending at `ref_at`, with configurable 6h return & turnover."""
+    candles: list[Candle] = []
+    # Bars 0..bars-7 stay flat at start_price; bars bars-6..bars-1 step smoothly to start_price*(1+last6_pct/100)
+    end_price = start_price * (1.0 + last6_pct / 100.0)
+    for idx in range(bars):
+        closed_at = ref_at - timedelta(hours=(bars - 1 - idx))
+        opened_at = closed_at - timedelta(hours=1)
+        if idx <= bars - 7:
+            close_p = start_price
+        else:
+            step = (idx - (bars - 7)) / 6.0
+            close_p = start_price + (end_price - start_price) * step
+        qv = base_qv
+        if idx >= bars - 6:
+            qv = base_qv * last6_qv_mult
+        if idx == bars - 1:
+            qv = base_qv * last1_qv_mult
+        vol = qv / max(close_p, 1e-6)
+        tb_qv = qv * buy_share
+        candles.append(
+            Candle(
+                opened_at=opened_at,
+                closed_at=closed_at,
+                open=Decimal(f"{close_p:.4f}"),
+                high=Decimal(f"{close_p * 1.005:.4f}"),
+                low=Decimal(f"{close_p * 0.995:.4f}"),
+                close=Decimal(f"{close_p:.4f}"),
+                volume=Decimal(f"{vol:.4f}"),
+                quote_volume=Decimal(f"{qv:.2f}"),
+                taker_buy_volume=Decimal(f"{(tb_qv / max(close_p, 1e-6)):.4f}"),
+                taker_buy_quote_volume=Decimal(f"{tb_qv:.2f}"),
+                closed=True,
+            )
+        )
+    if include_unclosed_future_bar:
+        # Must be ignored by strict closed-bar zero-lookahead guard
+        candles.append(
+            Candle(
+                opened_at=ref_at,
+                closed_at=ref_at + timedelta(hours=1),
+                open=Decimal(f"{end_price:.4f}"),
+                high=Decimal(f"{end_price * 1.50:.4f}"),
+                low=Decimal(f"{end_price:.4f}"),
+                close=Decimal(f"{end_price * 1.50:.4f}"),
+                volume=Decimal("999999"),
+                quote_volume=Decimal("99999999"),
+                taker_buy_volume=Decimal("999999"),
+                taker_buy_quote_volume=Decimal("99999999"),
+                closed=False,
+            )
+        )
+    return candles
+
+
+def _five_of_five_checklist() -> list[dict[str, Any]]:
+    return [
+        {"title": "Trend Baseline", "passed": True, "status": "passed", "detail": "ok"},
+        {"title": "Anti-Chasing Validated", "passed": True, "status": "passed", "detail": "ok"},
+        {"title": "Value Acceptance", "passed": True, "status": "passed", "detail": "ok"},
+        {"title": "Volatility Compression", "passed": True, "status": "passed", "detail": "ok"},
+        {"title": "Smart Money Absorption", "passed": True, "status": "passed", "detail": "ok"},
+    ]
+
+
+def _watchlist_candidate(
+    symbol: str,
+    *,
+    score: float,
+    published_at: datetime,
+    leadership_flow: dict[str, Any] | None = None,
+    price: float = 100.0,
+    trigger: float = 102.0,
+) -> dict[str, Any]:
+    cand: dict[str, Any] = {
+        "symbol": symbol,
+        "direction": "long",
+        "setup_label": "VCP_COMPRESSION_LONG",
+        "execution_mode": "CEILING_BREAKOUT",
+        "score": str(score),
+        "tick_size": "0.01",
+        "current_price": str(price),
+        "suggested_entry": str(price),
+        "breakout_trigger": str(trigger),
+        "suggested_stop": str(price * 0.94),
+        "suggested_targets": [str(trigger * 1.12), str(trigger * 1.22)],
+        "checklist": _five_of_five_checklist(),
+        "evaluated_at": published_at.isoformat(),
+        "kinetic_reason": "retest_wait_routed_to_watchlist(va6=1.80)",
+    }
+    if leadership_flow is not None:
+        cand["leadership_flow"] = leadership_flow
+    return cand
+
+
+def test_leadership_flow_long_leader_vs_laggard_and_zero_lookahead() -> None:
+    ref_at = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    btc = _inst("BTCUSDT", "BTC")
+    leader = _inst("LEADUSDT", "LEAD")
+    laggard = _inst("LAGUSDT", "LAG")
+
+    btc_bars = _make_1h_series(inst=btc, ref_at=ref_at, last6_pct=0.5)
+    leader_perp = _make_1h_series(
+        inst=leader,
+        ref_at=ref_at,
+        last6_pct=8.5,
+        last6_qv_mult=2.8,
+        last1_qv_mult=3.6,
+        buy_share=0.62,
+    )
+    leader_spot = _make_1h_series(
+        inst=leader,
+        ref_at=ref_at,
+        last6_pct=8.5,
+        base_qv=500_000.0,
+        last6_qv_mult=3.0,
+        last1_qv_mult=4.0,
+        buy_share=0.68,
+    )
+    leader_pos = SmartMoneyPositioning(
+        top_trader_ls_ratio=1.90,
+        global_ls_ratio=1.15,
+        top_trader_prev_6h_ratio=1.60,
+        global_prev_6h_ratio=1.20,
+    )
+    laggard_perp = _make_1h_series(
+        inst=laggard,
+        ref_at=ref_at,
+        last6_pct=-2.5,
+        last6_qv_mult=0.75,
+        last1_qv_mult=0.65,
+        buy_share=0.44,
+        include_unclosed_future_bar=True,
+    )
+    laggard_pos = SmartMoneyPositioning(
+        top_trader_ls_ratio=0.95,
+        global_ls_ratio=1.40,
+        top_trader_prev_6h_ratio=1.05,
+        global_prev_6h_ratio=1.35,
+    )
+
+    lf_leader = compute_leadership_flow(
+        direction=Direction.LONG,
+        perp_candles_1h=leader_perp,
+        btc_candles_1h=btc_bars,
+        reference_at=ref_at,
+        spot_candles_1h=leader_spot,
+        positioning=leader_pos,
+    )
+    lf_laggard = compute_leadership_flow(
+        direction=Direction.LONG,
+        perp_candles_1h=laggard_perp,
+        btc_candles_1h=btc_bars,
+        reference_at=ref_at,
+        positioning=laggard_pos,
+    )
+
+    assert lf_leader is not None and lf_laggard is not None
+    assert lf_leader["tier"] == "LEADER"
+    assert lf_leader["score"] >= 80.0
+    assert lf_leader["rs6_pp"] == pytest.approx(8.0, abs=0.1)
+    assert lf_leader["spot_lead_pp"] is not None and lf_leader["spot_lead_pp"] > 0
+    assert lf_leader["whale_divergence_ratio"] is not None and lf_leader["whale_divergence_ratio"] > 1.5
+    assert set(lf_leader["sources"]) == {"ohlcv_1h", "spot_1h", "binance_ls_ratios"}
+
+    # Unclosed future bar (+50% spike) must NOT pollute laggard RS6 or score
+    assert lf_laggard["rs6_pp"] == pytest.approx(-3.0, abs=0.1)
+    assert lf_laggard["score"] < 40.0
+    assert lf_leader["score"] > lf_laggard["score"] + 40.0
+
+
+def test_leadership_flow_short_direction_and_climax_taper_and_renormalization() -> None:
+    ref_at = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    btc = _inst("BTCUSDT", "BTC")
+    short_inst = _inst("DUMPUSDT", "DUMP")
+
+    btc_bars = _make_1h_series(inst=btc, ref_at=ref_at, last6_pct=1.0)
+    dump_perp = _make_1h_series(
+        inst=short_inst,
+        ref_at=ref_at,
+        last6_pct=-6.0,
+        last6_qv_mult=2.5,
+        last1_qv_mult=3.0,
+        buy_share=0.38,  # net selling
+    )
+    whale_short_pos = SmartMoneyPositioning(
+        top_trader_ls_ratio=0.75,
+        global_ls_ratio=1.45,
+        top_trader_prev_6h_ratio=0.95,
+        global_prev_6h_ratio=1.30,
+    )
+
+    lf_short = compute_leadership_flow(
+        direction=Direction.SHORT,
+        perp_candles_1h=dump_perp,
+        btc_candles_1h=btc_bars,
+        reference_at=ref_at,
+        positioning=whale_short_pos,
+    )
+    lf_short_ohlcv_only = compute_leadership_flow(
+        direction=Direction.SHORT,
+        perp_candles_1h=dump_perp,
+        btc_candles_1h=btc_bars,
+        reference_at=ref_at,
+        spot_candles_1h=None,
+        positioning=None,
+    )
+    assert lf_short is not None and lf_short_ohlcv_only is not None
+    assert lf_short["tier"] == "LEADER"
+    assert lf_short["score"] >= 80.0
+    # Weight renormalization keeps OHLCV-only score on the same 0..100 scale
+    assert lf_short_ohlcv_only["score"] >= 75.0
+    assert lf_short_ohlcv_only["sources"] == ["ohlcv_1h"]
+
+    # Extreme VA6 climax (>6x) tapers turnover score relative to sweet spot (3x)
+    sweet = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=3.0, last1_qv_mult=3.0)
+    climax = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=9.5, last1_qv_mult=3.0)
+    lf_sweet = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=sweet, btc_candles_1h=btc_bars, reference_at=ref_at)
+    lf_climax = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=climax, btc_candles_1h=btc_bars, reference_at=ref_at)
+    assert lf_sweet is not None and lf_climax is not None
+    assert lf_sweet["components"]["turnover"] > lf_climax["components"]["turnover"]
+
+
+@pytest.mark.asyncio
+async def test_binance_adapter_smart_money_positioning_and_fail_open() -> None:
+    assert "/futures/data/topLongShortPositionRatio" in PUBLIC_PATHS
+    assert "/futures/data/globalLongShortAccountRatio" in PUBLIC_PATHS
+
+    class _FakeClient:
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+
+        async def request(self, method: str, path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            if self.fail:
+                raise TimeoutError("simulated timeout")
+            if path == "/futures/data/topLongShortPositionRatio":
+                return [
+                    {"symbol": "SOLUSDT", "longShortRatio": "1.5000", "timestamp": 1000},
+                    {"symbol": "SOLUSDT", "longShortRatio": "1.8000", "timestamp": 2000},
+                ]
+            if path == "/futures/data/globalLongShortAccountRatio":
+                return [
+                    {"symbol": "SOLUSDT", "longShortRatio": "1.2000", "timestamp": 1000},
+                    {"symbol": "SOLUSDT", "longShortRatio": "1.1000", "timestamp": 2000},
+                ]
+            return []
+
+    adapter = BinanceUsdmAdapter(_FakeClient(fail=False))  # type: ignore[arg-type]
+    pos = await adapter.smart_money_positioning(_inst("SOLUSDT", "SOL"))
+    assert pos is not None
+    assert pos["top_trader_ls_ratio"] == pytest.approx(1.8)
+    assert pos["global_ls_ratio"] == pytest.approx(1.1)
+    assert pos["top_trader_prev_6h_ratio"] == pytest.approx(1.5)
+    assert pos["global_prev_6h_ratio"] == pytest.approx(1.2)
+
+    failing = BinanceUsdmAdapter(_FakeClient(fail=True))  # type: ignore[arg-type]
+    assert await failing.smart_money_positioning(_inst("SOLUSDT", "SOL")) is None
+
+
+def test_auto_watchlist_persists_and_ranks_by_leadership_flow(tmp_path: Path) -> None:
+    db_path = tmp_path / "watch.sqlite"
+    svc = AutoWatchlistService(db_path=str(db_path))
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+
+    high_static_laggard = _watchlist_candidate(
+        "LAGUSDT",
+        score=94.0,
+        published_at=now,
+        price=101.0,
+        trigger=102.0,
+        leadership_flow={"score": 46.5, "tier": "NEUTRAL", "rs6_pp": -1.2, "va1": 0.9, "va6": 1.0},
+    )
+    strong_leader = _watchlist_candidate(
+        "LEADUSDT",
+        score=68.0,
+        published_at=now,
+        price=100.0,
+        trigger=103.0,
+        leadership_flow={"score": 87.4, "tier": "LEADER", "rs6_pp": 7.8, "va1": 3.4, "va6": 2.6, "whale_divergence_ratio": 1.55},
+    )
+
+    ep_lag = svc.enroll_pre_ignition_coil(high_static_laggard, published_at=now)
+    ep_lead = svc.enroll_pre_ignition_coil(strong_leader, published_at=now)
+    assert ep_lag is not None and ep_lead is not None
+
+    # Reload from SQLite via a fresh service instance to verify measurement_json persistence
+    svc2 = AutoWatchlistService(db_path=str(db_path))
+    payload = svc2.build_response(now=now)
+    wl = payload["watchlist"]
+    assert [row["symbol"] for row in wl] == ["LEADUSDT", "LAGUSDT"]
+    assert extract_leadership_flow_score(wl[0].get("leadership_flow")) == pytest.approx(87.4)
+
+    # Re-seeing an existing coil updates its leadership_flow in-place
+    updated_lag = dict(high_static_laggard)
+    updated_lag["leadership_flow"] = {"score": 92.0, "tier": "LEADER", "rs6_pp": 9.1, "va1": 4.2, "va6": 3.1}
+    svc2.enroll_pre_ignition_coil(updated_lag, published_at=now + timedelta(minutes=15))
+    payload_after = svc2.build_response(now=now + timedelta(minutes=15))
+    assert [row["symbol"] for row in payload_after["watchlist"]] == ["LAGUSDT", "LEADUSDT"]
+
+
+def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    radar = [
+        {
+            "symbol": "STATICUSDT",
+            "direction": "long",
+            "score": "92.0",
+            "suggested_entry": "1.00",
+            "suggested_targets": ["1.12"],
+            "leadership_flow": {"score": 52.0, "tier": "NEUTRAL"},
+        },
+        {
+            "symbol": "FLOWUSDT",
+            "direction": "long",
+            "score": "71.0",
+            "suggested_entry": "2.00",
+            "suggested_targets": ["2.24"],
+            "leadership_flow": {"score": 88.0, "tier": "LEADER"},
+        },
+    ]
+    watchlist = [
+        {
+            "episode_id": "w1",
+            "symbol": "SLOWUSDT",
+            "direction": "long",
+            "score": 91.0,
+            "target_1": 1.15,
+            "current_return_pct": 0.5,
+            "leadership_flow": {"score": 49.0, "tier": "NEUTRAL"},
+        },
+        {
+            "episode_id": "w2",
+            "symbol": "FASTUSDT",
+            "direction": "long",
+            "score": 66.0,
+            "target_1": 2.30,
+            "current_return_pct": 1.8,
+            "leadership_flow": {"score": 86.0, "tier": "LEADER"},
+        },
+    ]
+    msg = build_status_digest_message(
+        radar_opportunities=radar,
+        watchlist_rows=watchlist,
+        interval_hours=4,
+        app_base_url="https://alfaterminal.online",
+        now=now,
+    )
+    assert msg.html_text.index("FLOW") < msg.html_text.index("STATIC")
+    assert "F88" in msg.html_text
+    assert msg.html_text.index("FAST") < msg.html_text.index("SLOW")
+
+
+@pytest.mark.asyncio
+async def test_recording_and_replay_tape_optional_leadership_calls() -> None:
+    inst = _inst("SOLUSDT", "SOL")
+    ref_at = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    spot_bars = _make_1h_series(inst=inst, ref_at=ref_at, bars=8, last6_pct=4.0)
+
+    class _StubMarket:
+        venue = Venue.BINANCE_USDM
+
+        async def instruments(self) -> Sequence[Instrument]:
+            return (inst,)
+
+        async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Any]:
+            return ()
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            return spot_bars
+
+    class _StubDeriv:
+        async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | None]:
+            return {
+                "top_trader_ls_ratio": 1.75,
+                "global_ls_ratio": 1.10,
+                "top_trader_prev_6h_ratio": 1.50,
+                "global_prev_6h_ratio": 1.15,
+            }
+
+    class _FailingSpot:
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            raise RuntimeError("perp-only symbol without spot pair")
+
+    tape = CallTape()
+    rec = RecordingMarketData(
+        _StubMarket(),  # type: ignore[arg-type]
+        _StubDeriv(),  # type: ignore[arg-type]
+        tape,
+        spot_market=_FailingSpot(),  # type: ignore[arg-type]
+    )
+    pos = await rec.smart_money_positioning(inst)
+    spot = await rec.spot_candles(inst, "1h", 8)
+    assert tape.recording_error is None
+    assert pos is not None and pos["top_trader_ls_ratio"] == 1.75
+    assert spot == ()
+
+    # Replay consumes both recorded optional calls cleanly
+    replay_tape = ReplayTape(tuple(tape.calls))
+    rm = ReplayMarket(replay_tape)
+    assert await rm.smart_money_positioning(inst) == pos
+    assert await rm.spot_candles(inst, "1h", 8) == ()
+    replay_tape.assert_consumed()
+
+    # Legacy tape without those calls still returns safe defaults without failing
+    legacy_tape = ReplayTape(())
+    legacy_rm = ReplayMarket(legacy_tape)
+    assert await legacy_rm.smart_money_positioning(inst) is None
+    assert await legacy_rm.spot_candles(inst, "1h", 8) == ()
+    legacy_tape.assert_consumed()
+
+
+@pytest.mark.asyncio
+async def test_screener_ranks_finalists_by_leadership_flow_over_static_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from algotrader.application.crypto_screener import CryptoOpportunityScreener
+    from algotrader.config import Settings
+    from algotrader.domain.crypto_screener_models import (
+        ChecklistVerification,
+        CryptoMarketRegime,
+        CryptoOpportunity,
+        CryptoScreenerScoreBreakdown,
+        ScreenerMode,
+        SetupLabel,
+    )
+    from algotrader.domain.models import Quote
+    from tests.test_top_gainer_short_watch import _macro
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    btc = _inst("BTCUSDT", "BTC")
+    leader_radar = _inst("LEADUSDT", "LEAD")
+    laggard_radar = _inst("LAGUSDT", "LAG")
+    leader_coil = _inst("COILLEADUSDT", "COILLEAD")
+    laggard_coil = _inst("COILLAGUSDT", "COILLAG")
+
+    btc_1h = _make_1h_series(inst=btc, ref_at=now, last6_pct=0.0)
+    lead_1h = _make_1h_series(inst=leader_radar, ref_at=now, last6_pct=9.0, last6_qv_mult=3.0, last1_qv_mult=4.0, buy_share=0.65)
+    lag_1h = _make_1h_series(inst=laggard_radar, ref_at=now, last6_pct=-2.0, last6_qv_mult=0.7, last1_qv_mult=0.7, buy_share=0.45)
+
+    def _quote(inst: Instrument) -> Quote:
+        return Quote(
+            instrument_id=inst.id,
+            bid=Decimal("99.95"),
+            ask=Decimal("100.05"),
+            last=Decimal("100.00"),
+            quote_volume_24h=Decimal("50000000"),
+            observed_at=now,
+        )
+
+    def _opp(inst: Instrument, *, score: Decimal, lane: str) -> CryptoOpportunity:
+        return CryptoOpportunity(
+            instrument=inst,
+            direction=Direction.LONG,
+            regime=CryptoMarketRegime.STRONG_TREND_UP,
+            setup_label=SetupLabel.VCP_COMPRESSION_LONG,
+            score=score,
+            score_breakdown=CryptoScreenerScoreBreakdown(
+                trend_score=Decimal("80"),
+                momentum_score=Decimal("80"),
+                derivatives_score=Decimal("80"),
+                alpha_score=Decimal("80"),
+                volume_score=Decimal("80"),
+                structure_score=Decimal("80"),
+                macro_multiplier=Decimal("1.0"),
+                final_composite_score=score,
+            ),
+            current_price=Decimal("100.00"),
+            atr14=Decimal("2.00"),
+            suggested_entry=Decimal("100.00"),
+            breakout_trigger=Decimal("102.00"),
+            suggested_stop=Decimal("94.00"),
+            suggested_targets=(Decimal("114.00"), Decimal("124.00")),
+            risk_reward_ratio=Decimal("2.3"),
+            btc_beta=Decimal("1.0"),
+            residual_return_24h=Decimal("0.02"),
+            funding_rate=Decimal("0.0001"),
+            oi_change_1h=Decimal("0.01"),
+            taker_ratio=Decimal("1.10"),
+            rationale=("test",),
+            macro_narrative="test",
+            checklist=(
+                ("Trend Baseline", True, "ok"),
+                ("Anti-Chasing Validated", True, "ok"),
+                ("Value Acceptance", True, "ok"),
+                ("Volatility Compression", True, "ok"),
+                ("Smart Money Absorption", True, "ok"),
+            ),
+            checklist_verification=ChecklistVerification(
+                value_acceptance=True,
+                volatility_structure=True,
+                momentum_alignment=True,
+                volume_microstructure=True,
+                derivatives_positioning=True,
+            ),
+            evaluated_at=now,
+            conviction=score,
+            publication_lane=lane,
+        )
+
+    instruments = [btc, leader_radar, laggard_radar, leader_coil, laggard_coil]
+    market, macro = AsyncMock(), AsyncMock()
+    market.instruments.return_value = instruments
+    market.quotes.return_value = [_quote(i) for i in instruments]
+    market.candles.return_value = btc_1h
+    market.spot_candles = AsyncMock(return_value=())
+    macro.get_context.return_value = _macro(now)
+
+    screener = CryptoOpportunityScreener(
+        Settings(_env_file=None, kinetic_ignition_v33_enabled=True),
+        macro_provider=macro,
+        evaluated_at=now,
+    )
+
+    candles_map = {
+        "LEADUSDT": lead_1h,
+        "LAGUSDT": lag_1h,
+        "COILLEADUSDT": lead_1h,
+        "COILLAGUSDT": lag_1h,
+    }
+    opps_map = {
+        "LEADUSDT": _opp(leader_radar, score=Decimal("70.0"), lane="ON_RADAR"),
+        "LAGUSDT": _opp(laggard_radar, score=Decimal("94.0"), lane="ON_RADAR"),
+        "COILLEADUSDT": _opp(leader_coil, score=Decimal("68.0"), lane="WATCHLIST_COIL"),
+        "COILLAGUSDT": _opp(laggard_coil, score=Decimal("95.0"), lane="WATCHLIST_COIL"),
+    }
+
+    async def _fake_eval(**kwargs: Any) -> list[CryptoOpportunity]:
+        inst = kwargs["inst"]
+        sym = inst.id.symbol
+        if sym in candles_map and kwargs.get("candle_cache") is not None:
+            kwargs["candle_cache"][sym] = (candles_map[sym], (), ())
+        opp = opps_map.get(sym)
+        return [replace(opp)] if opp is not None else []
+
+    monkeypatch.setattr(screener, "_evaluate_single", _fake_eval)
+
+    result = await screener.screen(
+        market,
+        max_symbols=10,
+        min_score=Decimal("0"),
+        mode=ScreenerMode.ALL,
+        enforce_quality=False,
+    )
+    ordered_syms = [o.instrument.id.symbol for o in result]
+    # ON_RADAR stays ahead of WATCHLIST_COIL, and within BOTH lanes the higher leadership_flow leader
+    # (lower static score 70 / 68) beats the higher static-score laggard (94 / 95).
+    assert ordered_syms == ["LEADUSDT", "LAGUSDT", "COILLEADUSDT", "COILLAGUSDT"]
+    assert result[0].leadership_flow is not None
+    assert result[1].leadership_flow is not None
+    assert result[0].leadership_flow["score"] > result[1].leadership_flow["score"] + 30.0
+
