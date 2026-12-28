@@ -179,8 +179,9 @@ async def test_scheduled_scout_retries_only_a_busy_lock_in_its_original_candle(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_v3_enabled", [False, True])
 async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_fail_closed(
-    tmp_path: Path,
+    tmp_path: Path, base_v3_enabled: bool,
 ) -> None:
     now = datetime(2026, 11, 24, 12, 16, 10, tzinfo=UTC)
     btc = _inst("BTCUSDT")
@@ -279,6 +280,7 @@ async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_f
         settings=Settings(
             _env_file=None, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
             scout_h1_evidence_capture_enabled=True,
+            st2_v3_shadow_enabled=base_v3_enabled,
         ),
         market=mkt,
         derivatives=mkt,

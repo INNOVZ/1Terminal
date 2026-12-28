@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     early_recovery_enabled: bool = False
     kinetic_ignition_v33_enabled: bool = False
     t10_direct_admission_enabled: bool = False
+    st2_v3_shadow_enabled: bool = False
     kinetic_local_base_enabled: bool = False
     kinetic_scout_15m_enabled: bool = False
     scout_h1_evidence_capture_enabled: bool = False

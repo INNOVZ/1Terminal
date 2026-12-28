@@ -12,6 +12,9 @@ from algotrader.domain.models import Candle, Quote
 D = Decimal
 HOUR = timedelta(hours=1)
 ST2_PROBE_CAP = 10
+BASE_RETURN_24H_CAP = D("0.085")
+BASE_RS6_FLOOR = D("2")
+BASE_COMPRESSION_CAP = D("0.22")
 BW055_UPTREND_MAX_BANDWIDTH = D("0.55")
 BW055_UPTREND_MIN_VOLUME = D("5000000")
 
@@ -101,6 +104,9 @@ def evaluate_st2_ohlcv_prequal(
     btc: list[Candle],
     *,
     check_turnover: bool = True,
+    return_24h_cap: Decimal = BASE_RETURN_24H_CAP,
+    rs6_floor: Decimal = BASE_RS6_FLOOR,
+    compression_cap: Decimal = BASE_COMPRESSION_CAP,
     allow_macro_uptrend_bw_cap: Decimal | None = None,
     quote_volume_24h: Decimal | None = None,
 ) -> tuple[tuple[Decimal, Decimal, Decimal] | None, str]:
@@ -114,7 +120,7 @@ def evaluate_st2_ohlcv_prequal(
     if not hourly or not four_hour or [c.opened_at for c in hourly[-10:]] != [c.opened_at for c in btc[-10:]]:
         return None, "closed_history_missing_or_unaligned"
     ret24 = hourly[-1].close / hourly[-25].close - 1
-    if not D("-0.02") <= ret24 <= D("0.085") or hourly[-1].close / hourly[-169].close - 1 <= D("-0.15"):
+    if not D("-0.02") <= ret24 <= return_24h_cap or hourly[-1].close / hourly[-169].close - 1 <= D("-0.15"):
         return None, "outside_return_band"
 
     def relative(back: int) -> Decimal:
@@ -125,7 +131,7 @@ def evaluate_st2_ohlcv_prequal(
 
     rs = [relative(back) for back in range(4)]
     if any(
-        value < 2 or hourly[-1 - back].close < ema([c.close for c in hourly[-60 - back :][:60]], 20)[-1]
+        value < rs6_floor or hourly[-1 - back].close < ema([c.close for c in hourly[-60 - back :][:60]], 20)[-1]
         for back, value in enumerate(rs)
     ):
         return None, "rs6_or_ema20_not_persistent"
@@ -139,7 +145,7 @@ def evaluate_st2_ohlcv_prequal(
     upper, _, lower, bandwidth = bollinger_bands(c4_closes_full[-60:], 20)
     keltner_upper, _, keltner_lower = keltner_channels(four_hour[-60:], 20)
     base_compressed = bool(
-        (bandwidth and bandwidth[-1] <= D("0.22"))
+        (bandwidth and bandwidth[-1] <= compression_cap)
         or (upper and keltner_upper and upper[-1] <= keltner_upper[-1] and lower[-1] >= keltner_lower[-1])
     )
     reason = "ohlcv_eligible"

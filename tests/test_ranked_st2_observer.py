@@ -682,3 +682,216 @@ def test_bw055_burns_slot_symmetrically_with_baseline_when_pool_in_cooldown() ->
     later_same_slot = obs.observe(_record(AT + timedelta(hours=9), "BBBUSDT"))
     assert later_same_slot["alerts"] == {}
     assert later_same_slot["challenger_alerts"] == {}
+
+
+def test_base_v3_receipts_control_isolation_and_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from algotrader.application.ranked_st2_observer import BASE_V3_ARMS
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+    from algotrader.config import Settings
+
+    def deny_network(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Base-v3 attempted a network call")
+
+    monkeypatch.setattr(socket, "socket", deny_network)
+    monkeypatch.delenv("ATLAS_ST2_V3_SHADOW_ENABLED", raising=False)
+    assert not Settings(_env_file=None).st2_v3_shadow_enabled
+    monkeypatch.setenv("ATLAS_ST2_V3_SHADOW_ENABLED", "true")
+    assert Settings(_env_file=None).st2_v3_shadow_enabled
+    archive = LocalScanArchive(tmp_path / "scans")
+    rec = _record(AT)
+    rec = replace(rec, decisions=(*rec.decisions, {
+        "stage": "liquidity", "symbol": "QUIETUSDT", "reason": "below_floor",
+    }))
+    archive.write_scan(rec)
+    old = RankedST2ShadowService(tmp_path / "old.db")
+    new = RankedST2ShadowService(tmp_path / "v3.db", base_v3_enabled=True)
+    old_saved = old.observe_archived_scan(archive.root, rec.scan_id, recorded_at=AT + timedelta(minutes=1))
+    new_saved = new.observe_archived_scan(archive.root, rec.scan_id, recorded_at=AT + timedelta(minutes=1))
+    assert old_saved is not None and new_saved is not None
+    assert old_saved["base_v3"] is None
+    assert old_saved["alerts"] == new_saved["alerts"]
+    assert old_saved["challenger_alerts"] == new_saved["challenger_alerts"]
+    assert set(new_saved["base_v3"]["alerts"]) == set(BASE_V3_ARMS)
+    assert new_saved["base_v3"]["available_count"] == 1
+    assert new_saved["market_breadth"] == {"positive_24h": 1, "measured": 1}
+    receipt = new.read_receipt(rec.scan_id)
+    assert receipt is not None
+    assert receipt["receipt_coverage"]["symbol_coverage"]["QUIETUSDT"]["liquidity"] == "below_floor"
+    at = AT + timedelta(hours=2)
+    assert old.build_momentum_feed(now=at) == new.build_momentum_feed(now=at)
+
+    restored = RankedST2ShadowService(tmp_path / "v3.db", base_v3_enabled=True)
+    assert restored.observe_record(rec) is None
+    assert restored.observe_record(_record(AT + timedelta(hours=1)))["base_v3"]["status"] == "slot_consumed"
+    assert restored.observe_record(_record(AT + timedelta(hours=8)))["base_v3"]["status"] == "cooldown"
+    assert restored.observe_record(_record(AT + timedelta(hours=48)))["base_v3"]["status"] == "paired"
+
+
+def test_research_grader_keeps_market_cross_and_path_barriers_separate(tmp_path: Path) -> None:
+    from algotrader.application.ranked_st2_observer import BASE_V3_ARMS
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    service = RankedST2ShadowService(tmp_path / "phase1.db", base_v3_enabled=True)
+    first = _record(AT)
+    service.observe_record(first, recorded_at=AT + timedelta(minutes=1))
+    later = _record(AT + timedelta(hours=2))
+    bars = _candles(AT + timedelta(hours=2), 1, 2)
+    bars = [
+        replace(bars[0], open=D(105), low=D(104), high=D(106), close=D(105)),
+        replace(bars[1], open=D(105), low=D(99), high=D(140), close=D(130)),
+    ]
+    quote = replace(later.inputs[0].result[0], price_change_pct_24h=D(32))
+    later = replace(later, inputs=(
+        replace(later.inputs[0], result=[quote]),
+        replace(later.inputs[1], result=bars),
+        *later.inputs[2:],
+    ))
+    service.observe_record(later, recorded_at=later.completed_at)
+    summary = service.build_summary(now=later.completed_at)["research_paths"]
+    for arm in BASE_V3_ARMS:
+        assert summary["by_arm"][arm]["market_plus30"] == {"observed_after_signal": 1}
+        assert summary["by_arm"][arm]["plus30_before_stop"] == {"unknown_barrier_order": 1}
+        assert summary["by_arm"][arm]["exits"]["fixed_15r"]["statuses"] == {"stop_first": 1}
+        assert summary["by_arm"][arm]["exits"]["split_trail12"]["statuses"] == {"stop_first": 1}
+    assert summary["base_v3_paired_exits"]["fixed_15r"]["50bps"] == {
+        "measured_pairs": 1, "ranked_minus_rotation_r": 0.0,
+    }
+    receipt = service.read_receipt(later.scan_id)
+    assert receipt is not None
+    assert receipt["market_plus30"]["AAAUSDT"]["return_24h_pct"] == "32"
+
+
+def test_base_v3_extended_band_does_not_change_v2() -> None:
+    record = _record(AT)
+    hourly = record.inputs[1]
+    bars = list(hourly.result)
+    bars[-1] = replace(bars[-1], high=D("109.5"), close=D("109"))
+    record = replace(record, inputs=(
+        record.inputs[0], replace(hourly, result=bars), *record.inputs[2:],
+    ))
+    report = RankedST2Observer(base_v3_enabled=True).observe(record)
+    assert report["symbol_decisions"] == {"AAAUSDT": "outside_return_band"}
+    assert report["alerts"] == {}
+    assert report["base_v3"]["status"] == "paired"
+    assert report["base_v3"]["symbol_overrides"] == {"AAAUSDT": "eligible"}
+
+
+def test_st2_runner_and_plus30_can_continue_after_fixed_target() -> None:
+    from algotrader.domain.st2_outcomes import grade_st2_path
+
+    bars = _candles(AT + timedelta(hours=3), 1, 3)
+    bars = [
+        replace(bars[0], open=D(100), low=D(99), high=D(112), close=D(111)),
+        replace(bars[1], open=D(111), low=D(108), high=D(132), close=D(131)),
+        replace(bars[2], open=D(127), low=D(110), high=D(128), close=D(111)),
+    ]
+    args = {"entered_at": AT, "as_of": AT + timedelta(hours=3), "entry": D(100), "stop": D(92)}
+    fixed = grade_st2_path(bars, kind="fixed_15r", **args)
+    trail = grade_st2_path(bars, kind="split_trail12", **args)
+    plus30 = grade_st2_path(bars, kind="plus30", **args)
+    assert fixed.status == "target_first" and fixed.net_r_50bps == D("1.4375")
+    assert plus30.status == "target_first" and plus30.observed_at == bars[1].closed_at
+    assert trail.status == "stop_first" and trail.net_r_50bps == D("1.6975")
+
+    assert grade_st2_path(bars[1:], kind="plus30", **args).status == "pending"
+    assert grade_st2_path(bars[1:], kind="plus30", **{
+        **args, "as_of": AT + timedelta(hours=30),
+    }).status == "unknown_missing_coverage"
+    assert grade_st2_path(bars, kind="fixed_15r", **{
+        **args, "entered_at": AT + timedelta(minutes=2),
+    }).status == "unknown_boundary_touch"
+
+
+def test_base_v3_relaxes_persistence_only_in_rising_btc() -> None:
+    record = _record(AT)
+    btc_call = record.inputs[3]
+    btc = [
+        replace(bar, open=price, close=price, high=price + 1, low=price - 1)
+        for i, bar in enumerate(btc_call.result)
+        for price in [D(100) + D("0.3") * i]
+    ]
+    rising = replace(record, inputs=(*record.inputs[:3], replace(btc_call, result=btc), record.inputs[4]))
+    report = RankedST2Observer(base_v3_enabled=True).observe(rising)
+    assert D(report["btc_ret_6h_pct"]) >= 1
+    assert report["symbol_decisions"] == {"AAAUSDT": "rs6_or_ema20_not_persistent"}
+    assert report["base_v3"]["status"] == "paired"
+
+
+@pytest.mark.asyncio
+async def test_real_archive_worker_runs_after_core_publication_and_unlocks_scout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from algotrader.api import portal
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    rec = _record(AT)
+    archive = LocalScanArchive(tmp_path / "scans")
+    archive.write_scan(rec)
+    service = RankedST2ShadowService(tmp_path / "state.sqlite3", base_v3_enabled=True)
+    st2_done = asyncio.Event()
+    entered_worker = asyncio.Event()
+    release_worker = asyncio.Event()
+    runtime = SimpleNamespace(settings=SimpleNamespace(research_archive_dir=archive.root))
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(portal, "_scan_execution_lock", asyncio.Lock())
+    monkeypatch.setattr(portal, "_st2_shadow_task_lock", asyncio.Lock())
+    monkeypatch.setattr(portal, "_get_st2_shadow_service", lambda _: service)
+    published = {"opportunities": list(rec.opportunities)}
+
+    async def publish(*_args, shadow_out, **_kwargs):
+        assert portal._scan_execution_lock.locked()
+        shadow_out.update(st2_scan_id=rec.scan_id, st2_runtime=runtime)
+        return published
+
+    original = service.observe_archived_scan
+
+    def observe(*args, **kwargs):
+        assert not portal._scan_execution_lock.locked()
+        loop.call_soon_threadsafe(entered_worker.set)
+        asyncio.run_coroutine_threadsafe(release_worker.wait(), loop).result(timeout=2)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(st2_done.set)
+
+    monkeypatch.setattr(service, "observe_archived_scan", observe)
+    monkeypatch.setattr(portal, "_do_crypto_screen_locked", publish)
+    assert await portal._do_crypto_screen() == published
+    await asyncio.wait_for(entered_worker.wait(), timeout=2)
+
+    # Scout can acquire the same scan lock while the real archive worker is active.
+    async with portal._scan_execution_lock:
+        assert not st2_done.is_set()
+    release_worker.set()
+    await asyncio.wait_for(st2_done.wait(), timeout=2)
+    receipt = service.read_receipt(rec.scan_id)
+    assert receipt is not None
+    assert receipt["base_v3"]["status"] == "paired"
+
+
+def test_st2_receipt_requires_operator_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from algotrader.api import portal
+    from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
+
+    service = RankedST2ShadowService(tmp_path / "receipt.db")
+    rec = _record(AT)
+    service.observe_record(rec)
+    monkeypatch.setattr(portal, "_st2_shadow_service", service)
+    token = "st2-receipt-local-fixture-token-with-valid-length"
+    monkeypatch.setenv("ATLAS_OPERATOR_TOKEN", token)
+    app = FastAPI()
+    app.include_router(portal.portal_router)
+    with TestClient(app) as client:
+        url = f"/api/screener/st2-shadow/receipt/{rec.scan_id}"
+        assert client.get(url).status_code == 401
+        headers = {"Authorization": f"Bearer {token}"}
+        receipt = client.get(url, headers=headers)
+        assert receipt.status_code == 200
+        assert receipt.json()["receipt_coverage"]["symbol_coverage"]["AAAUSDT"]["v2"] == "eligible"
+        assert client.get(f"/api/screener/st2-shadow/receipt/{uuid4()}", headers=headers).status_code == 404

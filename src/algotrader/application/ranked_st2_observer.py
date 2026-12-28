@@ -21,6 +21,9 @@ from algotrader.domain.models import (
 )
 from algotrader.domain.scan_observations import ScanRecord
 from algotrader.domain.st2_prequal import (
+    BASE_COMPRESSION_CAP,
+    BASE_RETURN_24H_CAP,
+    BASE_RS6_FLOOR,
     BW055_UPTREND_MAX_BANDWIDTH,
     EXCLUDED_INDEX_SYMBOLS,
     HOUR,
@@ -41,6 +44,8 @@ D = Decimal
 POLICY_VERSION = "ranked-st2-observer-v2"
 ARMS = ("rotation", "rs6")
 CHALLENGER_ARM = "rs6_bw055"
+BASE_V3_POLICY = "ranked-st2-base-v3"
+BASE_V3_ARMS = ("base_v3_ranked", "base_v3_rotation")
 ALL_ARMS = ("rotation", "rs6", "rs6_bw055")
 STOP_ATR_MULT = D("2.5")
 STOP_MIN_PCT = D("0.04")
@@ -82,12 +87,17 @@ def _leader(
     core_lane: str | None,
     *,
     allow_macro_uptrend_bw_cap: Decimal | None = None,
+    base_v3: bool = False,
+    rising_btc: bool = False,
 ) -> tuple[Leader | None, str]:
     prequal, prequal_reason = evaluate_st2_ohlcv_prequal(
         hourly,
         four_hour,
         btc,
         check_turnover=False,
+        return_24h_cap=D("0.095") if base_v3 else BASE_RETURN_24H_CAP,
+        rs6_floor=D("1") if base_v3 and rising_btc else BASE_RS6_FLOOR,
+        compression_cap=D("0.25") if base_v3 else BASE_COMPRESSION_CAP,
         allow_macro_uptrend_bw_cap=allow_macro_uptrend_bw_cap,
         quote_volume_24h=quote.quote_volume_24h,
     )
@@ -157,7 +167,10 @@ class RankedST2Observer:
     """Sequential batch state. Each UTC 8h slot shares one selection instant across baseline arms,
     plus an isolated shadow challenger arm (`rs6_bw055`) over fresh archived asks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_v3_enabled: bool = False) -> None:
+        self.base_v3_enabled = base_v3_enabled
+        self._used_slot_v3: int | None = None
+        self._seen_v3: dict[str, dict[str, datetime]] = {arm: {} for arm in BASE_V3_ARMS}
         self._last_decision: datetime | None = None
         self._used_slot: int | None = None
         self._used_slot_bw055: int | None = None
@@ -229,6 +242,9 @@ class RankedST2Observer:
         btc_ret_1h, is_btc_cascade = _btc_cascade_context(btc)
         report["btc_cascade_active"] = is_btc_cascade
         report["btc_ret_1h_pct"] = str((btc_ret_1h * D("100")).quantize(D("0.01")))
+        btc_ret_6h = btc[-1].close / btc[-7].close - 1
+        rising_btc = btc_ret_6h >= D("0.01")
+        report["btc_ret_6h_pct"] = str(btc_ret_6h * 100)
         top10 = observed_top10_symbols(list(quotes.values()), excluded_symbols=non_crypto_symbols)
         core = {str(o["symbol"]): str(o.get("publication_lane", "ON_RADAR")) for o in record.opportunities
                 if o.get("direction") == "long" and o.get("symbol")}
@@ -236,6 +252,8 @@ class RankedST2Observer:
         decisions: dict[str, str] = {}
         pool: list[Leader] = []
         wide_pool: list[Leader] = []
+        v3_pool: list[Leader] = []
+        v3_decisions: dict[str, str] = {}
         for sym in sorted(selected - EXCLUDED_INDEX_SYMBOLS):
             if sym in non_crypto_symbols or _is_non_crypto_pegged(sym):
                 decisions[sym] = "non_crypto_pegged_asset"
@@ -270,6 +288,33 @@ class RankedST2Observer:
                 )
                 if wide_leader is not None:
                     wide_pool.append(wide_leader)
+            if self.base_v3_enabled:
+                # The Base-v3 OHLCV changes only relax these gates. A v2 pass
+                # already has the same bracket and derivatives verification.
+                if leader is not None:
+                    v3_pool.append(leader)
+                elif reason in {"outside_return_band", "compression_missing"} or (
+                    rising_btc and reason == "rs6_or_ema20_not_persistent"
+                ):
+                    v3_leader, v3_reason = _leader(
+                        sym, h1_win, h4_win, btc, q, derivatives.get(sym), decision, core.get(sym),
+                        base_v3=True, rising_btc=rising_btc,
+                    )
+                    v3_decisions[sym] = v3_reason
+                    if v3_leader is not None:
+                        v3_pool.append(v3_leader)
+        base_v3_report: dict[str, object] = {}
+        if self.base_v3_enabled:
+            base_v3_report = {
+                "policy": BASE_V3_POLICY,
+                "eligible_count": len(v3_pool),
+                "symbol_overrides": {
+                    sym: reason for sym, reason in v3_decisions.items() if decisions[sym] != reason
+                },
+                "status": "btc_cascade" if is_btc_cascade else "no_eligible_candidates",
+                "alerts": {},
+            }
+            report["base_v3"] = base_v3_report
         reasons.update(decisions.values())
         report.update(
             status="observed",
@@ -313,4 +358,43 @@ class RankedST2Observer:
                 self._seen_bw055[wide_pick.symbol] = decision
                 challenger_alerts[CHALLENGER_ARM] = _format_alert(wide_pick, pool_size=len(wide_available))
 
+        if self.base_v3_enabled and v3_pool:
+            base_v3_report.update(self._select_base_v3(v3_pool, decision, slot, rising_btc))
+
         return {**report, "alerts": alerts, "challenger_alerts": challenger_alerts}
+
+    def _select_base_v3(
+        self, pool: list[Leader], decision: datetime, slot: int, rising_btc: bool,
+    ) -> dict[str, object]:
+        if slot == self._used_slot_v3:
+            return {"status": "slot_consumed"}
+        # Both rankers receive the same candidates after cooldown. A symbol
+        # picked by either control is excluded from both pools for 48 hours.
+        for arm in BASE_V3_ARMS:
+            seen = {
+                symbol: at for symbol, at in self._seen_v3[arm].items()
+                if decision - at < timedelta(hours=48)
+            }
+            self._seen_v3[arm] = seen
+        unavailable = self._seen_v3[BASE_V3_ARMS[0]].keys() | self._seen_v3[BASE_V3_ARMS[1]].keys()
+        available = [row for row in pool if row.symbol not in unavailable]
+        if not available:
+            return {"status": "cooldown", "available_count": 0}
+        ranked, rotation = BASE_V3_ARMS
+        picks = {
+            ranked: min(available, key=lambda row: (
+                -(row.return_6h + 2 * (1 + row.turnover_acceleration).ln() if rising_btc else row.rs6),
+                row.symbol,
+            )),
+            rotation: min(available, key=lambda row: hashlib.sha256(
+                f"{slot}:{row.symbol}".encode(),
+            ).hexdigest()),
+        }
+        self._used_slot_v3 = slot
+        for arm, pick in picks.items():
+            self._seen_v3[arm][pick.symbol] = decision
+        return {
+            "status": "paired",
+            "available_count": len(available),
+            "alerts": {arm: _format_alert(pick, pool_size=len(available)) for arm, pick in picks.items()},
+        }

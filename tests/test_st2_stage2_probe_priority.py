@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
+
 from algotrader.application.crypto_screener import CryptoOpportunityScreener
 from algotrader.application.ranked_st2_observer import RankedST2Observer
 from algotrader.config import Settings
@@ -172,7 +174,10 @@ def _quote(inst: Any, *, vol: Decimal = DEFAULT_VOL, chg24: Decimal = DEFAULT_CH
     )
 
 
-async def test_st2_ohlcv_leader_admitted_to_stage2_and_picked_by_observer_without_core_weakening() -> None:
+@pytest.mark.parametrize("base_v3_enabled", [False, True])
+async def test_st2_ohlcv_leader_admitted_to_stage2_and_picked_by_observer_without_core_weakening(
+    base_v3_enabled: bool,
+) -> None:
     """An ST2 OHLCV leader with no Core Stage-1 setup and no funding anomaly gets Stage-2 derivatives
     inside the existing budget, emits zero false Core Radar cards, and is picked by RankedST2Observer."""
     btc_inst = make_instrument(symbol="BTCUSDT", venue=Venue.BINANCE_USDM, market_kind=MarketKind.FUTURES)
@@ -211,6 +216,7 @@ async def test_st2_ohlcv_leader_admitted_to_stage2_and_picked_by_observer_withou
         stage2_capacity_rollover_enabled=False,  # probe_limit = 30, forced contention with 40 noise probes
         kinetic_ignition_v33_enabled=False,
         early_recovery_enabled=True,
+        st2_v3_shadow_enabled=base_v3_enabled,
     )
     journal = ScanDecisionJournal()
     screener = _NoCoreSetupScreener(

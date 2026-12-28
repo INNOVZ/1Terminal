@@ -191,7 +191,9 @@ def _get_st2_shadow_service(runtime: Runtime | None = None) -> RankedST2ShadowSe
     if _st2_shadow_service is None:
         raw_db_path = getattr(settings, "state_db_path", None)
         db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
-        _st2_shadow_service = RankedST2ShadowService(db_path)
+        _st2_shadow_service = RankedST2ShadowService(
+            db_path, base_v3_enabled=getattr(settings, "st2_v3_shadow_enabled", False) is True,
+        )
     return _st2_shadow_service
 
 
@@ -2503,6 +2505,18 @@ async def get_st2_shadow(
         days=bounded_days,
         limit=bounded_limit,
     )
+
+
+@portal_router.get("/screener/st2-shadow/receipt/{scan_id}")
+async def get_st2_shadow_receipt(
+    scan_id: UUID, authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_operator_auth(authorization)
+    service = _get_st2_shadow_service()
+    receipt = await asyncio.to_thread(service.read_receipt, str(scan_id))
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="ST2 receipt not found")
+    return receipt
 
 
 @portal_router.get("/screener/st2-momentum")

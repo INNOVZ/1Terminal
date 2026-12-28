@@ -27,14 +27,17 @@ from typing import Any
 from algotrader.application.ranked_st2_observer import (
     ALL_ARMS,
     ARMS,
+    BASE_V3_ARMS,
+    BASE_V3_POLICY,
     CHALLENGER_ARM,
     HORIZON_HOURS,
     POLICY_VERSION,
     RankedST2Observer,
     _is_non_crypto_pegged,
 )
-from algotrader.domain.models import Candle, Instrument, Quote, Venue
+from algotrader.domain.models import AssetClass, Candle, Instrument, Quote, Venue
 from algotrader.domain.scan_observations import ScanRecord
+from algotrader.domain.st2_outcomes import PathKind, grade_st2_path
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 
 ST2_SHADOW_SCHEMA_VERSION = "atlas-st2-shadow-v1"
@@ -117,6 +120,7 @@ def _quote_book_snapshot(quote: Quote | None) -> dict[str, Any] | None:
             str(quote.price_change_pct_24h) if quote.price_change_pct_24h is not None else None
         ),
         "observed_at": quote.observed_at.astimezone(UTC).isoformat(),
+        "book_observed_at": (quote.book_observed_at or quote.observed_at).astimezone(UTC).isoformat(),
     }
 
 
@@ -179,7 +183,8 @@ def _compute_ret_pct(entry_price: float, price: float) -> float:
 class RankedST2ShadowService:
     """Thread-safe, restart-durable SQLite service for archive-only ST2 v2 paired observation."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, base_v3_enabled: bool = False) -> None:
+        self._base_v3_enabled = base_v3_enabled
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = Lock()
@@ -283,6 +288,35 @@ class RankedST2ShadowService:
                 ON atlas_st2_episodes (arm, decision_at DESC)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS atlas_st2_research_paths (
+                    policy_version TEXT NOT NULL,
+                    arm TEXT NOT NULL,
+                    slot INTEGER NOT NULL,
+                    scan_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    decision_at TEXT NOT NULL,
+                    entry TEXT NOT NULL,
+                    stop TEXT NOT NULL,
+                    pending INTEGER NOT NULL DEFAULT 1,
+                    evidence_json TEXT NOT NULL,
+                    PRIMARY KEY (policy_version, arm, slot)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_st2_research_paths_pending "
+                "ON atlas_st2_research_paths (pending, decision_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS atlas_st2_receipt_coverage (
+                    scan_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
             self._backfill_episodes_from_observations(conn)
             conn.commit()
 
@@ -383,7 +417,7 @@ class RankedST2ShadowService:
     def _update_active_episodes_from_record(
         self,
         conn: sqlite3.Connection,
-        record: ScanRecord,
+        archived_1h: dict[str, list[Candle]],
         board_quotes: dict[str, Quote],
         decision_dt: datetime,
         now_utc: datetime,
@@ -400,7 +434,6 @@ class RankedST2ShadowService:
         ).fetchall()
         if not active_rows:
             return
-        archived_1h = _extract_archived_closed_1h_candles(record)
         now_iso = now_utc.isoformat()
 
         for row in active_rows:
@@ -545,7 +578,7 @@ class RankedST2ShadowService:
             )
 
     def _restore_observer(self, conn: sqlite3.Connection) -> RankedST2Observer:
-        observer = RankedST2Observer()
+        observer = RankedST2Observer(base_v3_enabled=self._base_v3_enabled)
         row = conn.execute(
             """
             SELECT last_decision_at, used_slot, seen_json
@@ -574,6 +607,11 @@ class RankedST2ShadowService:
         }
         raw_bw_slot = raw_seen.get("_bw055_used_slot")
         observer._used_slot_bw055 = int(raw_bw_slot) if raw_bw_slot is not None else None
+        observer._used_slot_v3 = raw_seen.get("_base_v3_used_slot")
+        observer._seen_v3 = {
+            arm: {sym: datetime.fromisoformat(at) for sym, at in (raw_seen.get(arm) or {}).items()}
+            for arm in BASE_V3_ARMS
+        }
         return observer
 
     def observe_record(
@@ -640,7 +678,13 @@ class RankedST2ShadowService:
             if bw055_sym:
                 quote_book_by_arm[CHALLENGER_ARM] = _quote_book_snapshot(archive_quotes_60s.get(bw055_sym))
 
-            # Store compact durable receipt (omit bulky per-symbol decision map to keep SQLite small).
+            base_v3 = report.get("base_v3")
+            v3_alerts = base_v3.get("alerts", {}) if isinstance(base_v3, dict) else {}
+            for arm, pick in v3_alerts.items():
+                quote_book_by_arm[arm] = _quote_book_snapshot(archive_quotes_60s.get(pick["symbol"]))
+            coverage = _decision_coverage(record, report, board_quotes)
+            archived_1h = _extract_archived_closed_1h_candles(record)
+            # Detailed symbol evidence stays in the per-scan receipt.
             payload: dict[str, Any] = {
                 "schema_version": ST2_SHADOW_SCHEMA_VERSION,
                 "policy": POLICY_VERSION,
@@ -653,6 +697,13 @@ class RankedST2ShadowService:
                 "performance_claims_permitted": False,
                 "btc_cascade_active": bool(report.get("btc_cascade_active", False)),
                 "btc_ret_1h_pct": report.get("btc_ret_1h_pct"),
+                "btc_ret_6h_pct": report.get("btc_ret_6h_pct"),
+                "market_breadth": coverage["market_breadth"],
+                "market_plus30": coverage["market_plus30"],
+                "base_v3": (
+                    {key: value for key, value in base_v3.items() if key != "symbol_overrides"}
+                    if isinstance(base_v3, dict) else None
+                ),
                 "selected_count": int(report.get("selected_count") or 0),  # type: ignore[call-overload]
                 "eligible_count": int(report.get("eligible_count") or 0),  # type: ignore[call-overload]
                 "bw055_eligible_count": int(report.get("bw055_eligible_count") or 0),  # type: ignore[call-overload]
@@ -677,6 +728,12 @@ class RankedST2ShadowService:
             }
             if observer._used_slot_bw055 is not None:
                 seen_serialized["_bw055_used_slot"] = observer._used_slot_bw055
+            seen_serialized.update({
+                arm: {sym: at.isoformat() for sym, at in seen.items()}
+                for arm, seen in observer._seen_v3.items()
+            })
+            if observer._used_slot_v3 is not None:
+                seen_serialized["_base_v3_used_slot"] = observer._used_slot_v3
             conn.execute(
                 """
                 INSERT INTO atlas_st2_shadow_state (
@@ -724,6 +781,14 @@ class RankedST2ShadowService:
                     now_utc.isoformat(),
                 ),
             )
+            conn.execute(
+                "INSERT INTO atlas_st2_receipt_coverage (scan_id, payload_json) VALUES (?, ?)",
+                (record.scan_id, json.dumps({
+                    "symbol_coverage": coverage["symbols"],
+                    "base_v3_symbol_overrides": base_v3.get("symbol_overrides", {})
+                    if isinstance(base_v3, dict) else {},
+                }, separators=(",", ":"), sort_keys=True)),
+            )
             for arm_name, arm_alert in (
                 ("rs6", rs6_alert),
                 ("rotation", rot_alert),
@@ -741,12 +806,18 @@ class RankedST2ShadowService:
                     )
             self._update_active_episodes_from_record(
                 conn,
-                record,
+                archived_1h,
                 board_quotes,
                 record.completed_at.astimezone(UTC),
                 now_utc,
             )
+            if record.status == "complete":
+                for arm, pick in {**alerts, **challenger_alerts, **v3_alerts}.items():
+                    if arm in (*ALL_ARMS, *BASE_V3_ARMS) and isinstance(pick, dict):
+                        _enroll_research_path(conn, payload, arm, pick)
+                _update_research_paths(conn, archived_1h, payload["market_plus30"], record.completed_at)
             cutoff = (now_utc - timedelta(days=ST2_SHADOW_RETENTION_DAYS)).isoformat()
+            conn.execute("DELETE FROM atlas_st2_research_paths WHERE decision_at < ?", (cutoff,))
             conn.execute(
                 "DELETE FROM atlas_st2_shadow_observations WHERE recorded_at < ?",
                 (cutoff,),
@@ -777,6 +848,10 @@ class RankedST2ShadowService:
                 """,
                 (ST2_EPISODE_MAX_ROWS,),
             )
+            conn.execute(
+                "DELETE FROM atlas_st2_receipt_coverage "
+                "WHERE scan_id NOT IN (SELECT scan_id FROM atlas_st2_shadow_observations)"
+            )
             conn.commit()
             return payload
 
@@ -791,6 +866,23 @@ class RankedST2ShadowService:
         archive = LocalScanArchive(Path(archive_dir))
         record = archive.read_scan(scan_id)
         return self.observe_record(record, recorded_at=recorded_at)
+
+    def read_receipt(self, scan_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT obs.payload_json, coverage.payload_json AS coverage_json
+                FROM atlas_st2_shadow_observations AS obs
+                LEFT JOIN atlas_st2_receipt_coverage AS coverage ON coverage.scan_id = obs.scan_id
+                WHERE obs.scan_id = ?
+                """,
+                (scan_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload: dict[str, Any] = json.loads(row["payload_json"])
+        payload["receipt_coverage"] = json.loads(row["coverage_json"]) if row["coverage_json"] else None
+        return payload
 
     def build_summary(
         self,
@@ -831,6 +923,11 @@ class RankedST2ShadowService:
                 (cutoff,),
             ).fetchall()
 
+            research_rows = conn.execute(
+                "SELECT * FROM atlas_st2_research_paths WHERE decision_at >= ? ORDER BY decision_at DESC, arm",
+                (cutoff,),
+            ).fetchall()
+
         status_counts: Counter[str] = Counter()
         board_hours: set[int] = set()
         paired_slots = 0
@@ -841,12 +938,18 @@ class RankedST2ShadowService:
         bw055_alerts = 0
         recent_alerts: list[dict[str, Any]] = []
         recent_observations: list[dict[str, Any]] = []
+        base_v3_pairs = base_v3_divergent = 0
 
         for row in rows:
             status = str(row["status"])
             status_counts[status] += 1
             payload = json.loads(str(row["payload_json"]))
             dec_iso = str(row["decision_at"])
+            v3 = payload.get("base_v3") or {}
+            if v3.get("status") == "paired":
+                base_v3_pairs += 1
+                picks = v3["alerts"]
+                base_v3_divergent += picks[BASE_V3_ARMS[0]]["symbol"] != picks[BASE_V3_ARMS[1]]["symbol"]
             if int(payload.get("board_5m_eligible_count") or 0) >= 100 and status.startswith("observed"):
                 dec_dt = datetime.fromisoformat(dec_iso).astimezone(UTC)
                 board_hours.add(int(dec_dt.timestamp()) // 3600)
@@ -891,6 +994,11 @@ class RankedST2ShadowService:
                         "eligible_count": int(row["eligible_count"]),
                         "bw055_eligible_count": int(payload.get("bw055_eligible_count") or 0),
                         "btc_cascade_active": bool(payload.get("btc_cascade_active", False)),
+                        "btc_ret_6h_pct": payload.get("btc_ret_6h_pct"),
+                        "market_breadth": payload.get("market_breadth"),
+                        "market_plus30": payload.get("market_plus30"),
+                        "base_v3_status": v3.get("status"),
+                        "base_v3_eligible_count": v3.get("eligible_count"),
                         "rs6_symbol": row["rs6_symbol"],
                         "rotation_symbol": row["rotation_symbol"],
                         "rs6_bw055_symbol": bw055_sym,
@@ -955,6 +1063,13 @@ class RankedST2ShadowService:
                 CHALLENGER_ARM: bw055_alerts,
             },
             "arm_performance": arm_performance,
+            "base_v3": {
+                "policy": BASE_V3_POLICY,
+                "enabled": self._base_v3_enabled,
+                "paired_slots": base_v3_pairs,
+                "divergent_slots": base_v3_divergent,
+            },
+            "research_paths": _summarize_research_paths(research_rows, limit),
             "state": {
                 "last_decision_at": str(state_row["last_decision_at"]) if state_row and state_row["last_decision_at"] else None,
                 "used_slot": int(state_row["used_slot"]) if state_row and state_row["used_slot"] is not None else None,
@@ -1150,3 +1265,181 @@ class RankedST2ShadowService:
             "active": active,
             "resolved": resolved,
         }
+
+
+def _decision_coverage(
+    record: ScanRecord, report: dict[str, object], quotes: dict[str, Quote],
+) -> dict[str, Any]:
+    """Record both rejected and unselected names, including quiet candidates."""
+    symbols: dict[str, dict[str, str]] = {}
+    for inst in record.cohort:
+        if inst.id.venue is Venue.BINANCE_USDM and inst.quote_asset == "USDT":
+            symbols[inst.id.symbol] = {}
+    for note in record.decisions:
+        stage, symbol, reason = note.get("stage"), note.get("symbol"), note.get("reason")
+        if symbol and reason and stage in {"universe", "liquidity", "selection", "stage2", "st2_probe_allocation"}:
+            symbols.setdefault(str(symbol), {})[str(stage)] = str(reason)
+    decisions = report.get("symbol_decisions")
+    if isinstance(decisions, dict):
+        for symbol, reason in decisions.items():
+            symbols.setdefault(symbol, {})["v2"] = reason
+    excluded = {inst.id.symbol for inst in record.cohort if not inst.trading or inst.asset_class is not AssetClass.CRYPTO}
+    movers = {
+        symbol: quote for symbol, quote in quotes.items()
+        if symbol not in excluded and not _is_non_crypto_pegged(symbol)
+        and quote.price_change_pct_24h is not None and quote.price_change_pct_24h.is_finite()
+    }
+    return {
+        "symbols": symbols,
+        "market_breadth": {
+            "positive_24h": sum((quote.price_change_pct_24h or 0) > 0 for quote in movers.values()),
+            "measured": len(movers),
+        },
+        "market_plus30": {
+            symbol: {
+                "ticker_at": (quote.ticker_observed_at or quote.observed_at).astimezone(UTC).isoformat(),
+                "return_24h_pct": str(quote.price_change_pct_24h),
+                "quote_volume_24h": str(quote.quote_volume_24h),
+            }
+            for symbol, quote in movers.items()
+            if (quote.price_change_pct_24h or 0) >= 30 and quote.quote_volume_24h >= CANONICAL_BOARD_MIN_VOLUME
+        },
+    }
+
+
+def _enroll_research_path(
+    conn: sqlite3.Connection, payload: dict[str, Any], arm: str, pick: dict[str, Any],
+) -> None:
+    symbol = pick["symbol"]
+    book = payload["quote_book_by_arm"].get(arm)
+    if book is None:
+        return
+    is_v3 = arm in BASE_V3_ARMS
+    # Freeze the archived ask and its timestamp as a modeled reference at decision time.
+    entry, stop = Decimal(pick["ask_at_observation"]), Decimal(pick["structural_stop"])
+    if entry != Decimal(book["ask"]) or not Decimal(0) < stop < entry:
+        return
+    ret_24h = book["price_change_pct_24h"]
+    qv_24h = Decimal(book["quote_volume_24h"])
+    evidence = {
+        "entry_source": "archived_ask_at_decision",
+        "book_at": book["book_observed_at"],
+        "btc_ret_6h_pct": payload["btc_ret_6h_pct"],
+        "market_breadth": payload["market_breadth"],
+        "market_plus30": {
+            "status": "already_qualified" if ret_24h is not None
+            and Decimal(ret_24h) >= 30 and qv_24h >= CANONICAL_BOARD_MIN_VOLUME else "pending",
+        },
+        "grades": {
+            kind: {"status": "pending"}
+            for kind in (("plus30", "fixed_15r", "split_trail12") if is_v3 else ("plus30",))
+        },
+    }
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO atlas_st2_research_paths
+            (policy_version, arm, slot, scan_id, symbol, decision_at, entry, stop, evidence_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            BASE_V3_POLICY if is_v3 else POLICY_VERSION,
+            arm, payload["slot"], payload["scan_id"], symbol, payload["decision_at"],
+            str(entry), str(stop), json.dumps(evidence, separators=(",", ":")),
+        ),
+    )
+
+
+def _update_research_paths(
+    conn: sqlite3.Connection, archived_1h: dict[str, list[Candle]],
+    market_plus30: dict[str, dict[str, str]], at: datetime,
+) -> None:
+    rows = conn.execute("SELECT * FROM atlas_st2_research_paths WHERE pending = 1").fetchall()
+    for row in rows:
+        decision = datetime.fromisoformat(row["decision_at"])
+        evidence = json.loads(row["evidence_json"])
+        market = evidence["market_plus30"]
+        if market["status"] == "pending":
+            event = market_plus30.get(row["symbol"])
+            if event is not None:
+                ticker_at = datetime.fromisoformat(event["ticker_at"])
+                if decision < ticker_at <= min(at, decision + timedelta(hours=24)):
+                    market.update(status="observed_after_signal", **event)
+            if market["status"] == "pending" and at >= decision + timedelta(hours=24):
+                market["status"] = "not_observed_in_archives"
+        grades = evidence["grades"]
+        for kind in ("plus30", "fixed_15r", "split_trail12"):
+            path: PathKind = kind
+            if kind not in grades or grades[kind]["status"] != "pending":
+                continue
+            grade = grade_st2_path(
+                archived_1h.get(row["symbol"], []), entered_at=decision, as_of=at,
+                entry=Decimal(row["entry"]), stop=Decimal(row["stop"]), kind=path,
+            )
+            grades[kind] = {
+                "status": grade.status,
+                "observed_at": grade.observed_at.isoformat() if grade.observed_at else None,
+                "net_r_24bps": float(grade.net_r_24bps) if grade.net_r_24bps is not None else None,
+                "net_r_50bps": float(grade.net_r_50bps) if grade.net_r_50bps is not None else None,
+            }
+        pending = market["status"] == "pending" or any(g["status"] == "pending" for g in grades.values())
+        serialized = json.dumps(evidence, separators=(",", ":"))
+        if serialized != row["evidence_json"]:
+            conn.execute(
+                """
+                UPDATE atlas_st2_research_paths SET pending = ?, evidence_json = ?
+                WHERE policy_version = ? AND arm = ? AND slot = ?
+                """,
+                (int(pending), serialized, row["policy_version"], row["arm"], row["slot"]),
+            )
+
+
+def _summarize_research_paths(rows: list[sqlite3.Row], limit: int) -> dict[str, Any]:
+    cohorts: dict[str, list[dict[str, Any]]] = {}
+    recent: list[dict[str, Any]] = []
+    v3_pairs: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        evidence = json.loads(row["evidence_json"])
+        cohorts.setdefault(row["arm"], []).append(evidence)
+        if row["arm"] in BASE_V3_ARMS:
+            v3_pairs.setdefault(row["slot"], {})[row["arm"]] = evidence["grades"]
+        if len(recent) < limit:
+            recent.append({
+                **{key: row[key] for key in ("policy_version", "arm", "slot", "scan_id", "symbol",
+                                            "decision_at", "entry", "stop")},
+                **evidence,
+            })
+    metrics = {}
+    for arm, episodes in cohorts.items():
+        exits = {}
+        for kind in ("fixed_15r", "split_trail12"):
+            grades = [ep["grades"][kind] for ep in episodes if kind in ep["grades"]]
+            if grades:
+                totals = {}
+                for cost in ("24bps", "50bps"):
+                    values = [g[f"net_r_{cost}"] for g in grades if g.get(f"net_r_{cost}") is not None]
+                    totals[cost] = {
+                        "measured": len(values),
+                        "net_r": round(sum(values), 4) if values else None,
+                        "ex_top1_net_r": round(sum(values) - max(values), 4) if len(values) > 1 else None,
+                    }
+                exits[kind] = {"statuses": dict(Counter(g["status"] for g in grades)), "costs": totals}
+        metrics[arm] = {
+            "signals": len(episodes),
+            "market_plus30": dict(Counter(ep["market_plus30"]["status"] for ep in episodes)),
+            "plus30_before_stop": dict(Counter(ep["grades"]["plus30"]["status"] for ep in episodes)),
+            "exits": exits,
+        }
+    paired_exits = {}
+    ranked, rotation = BASE_V3_ARMS
+    for kind in ("fixed_15r", "split_trail12"):
+        costs = {}
+        for cost in ("24bps", "50bps"):
+            field = f"net_r_{cost}"
+            observations = [
+                (pair[ranked][kind].get(field), pair[rotation][kind].get(field))
+                for pair in v3_pairs.values() if ranked in pair and rotation in pair
+            ]
+            deltas = [rank - control for rank, control in observations if rank is not None and control is not None]
+            costs[cost] = {"measured_pairs": len(deltas), "ranked_minus_rotation_r": round(sum(deltas), 4) if deltas else None}
+        paired_exits[kind] = costs
+    return {"by_arm": metrics, "base_v3_paired_exits": paired_exits, "recent": recent}
