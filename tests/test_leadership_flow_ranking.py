@@ -242,7 +242,7 @@ def test_leadership_flow_short_direction_and_climax_taper_and_renormalization() 
         last6_pct=-6.0,
         last6_qv_mult=2.5,
         last1_qv_mult=3.0,
-        buy_share=0.38,  # net selling
+        buy_share=0.47,  # healthy +6% directional net selling (within 0..+8% sweet spot)
     )
     whale_short_pos = SmartMoneyPositioning(
         top_trader_ls_ratio=0.75,
@@ -273,13 +273,44 @@ def test_leadership_flow_short_direction_and_climax_taper_and_renormalization() 
     assert lf_short_ohlcv_only["score"] >= 75.0
     assert lf_short_ohlcv_only["sources"] == ["ohlcv_1h"]
 
-    # Extreme VA6 climax (>6x) tapers turnover score relative to sweet spot (3x)
-    sweet = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=3.0, last1_qv_mult=3.0)
-    climax = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=9.5, last1_qv_mult=3.0)
+    # Extreme VA6 climax (>4.0x) penalizes turnover sharply relative to sweet spot (3.0x)
+    sweet = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=3.0, last1_qv_mult=3.0, buy_share=0.53)
+    climax_5x = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=5.2, last1_qv_mult=3.0, buy_share=0.53)
+    climax_9x = _make_1h_series(inst=short_inst, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=9.5, last1_qv_mult=3.0, buy_share=0.53)
     lf_sweet = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=sweet, btc_candles_1h=btc_bars, reference_at=ref_at)
-    lf_climax = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=climax, btc_candles_1h=btc_bars, reference_at=ref_at)
-    assert lf_sweet is not None and lf_climax is not None
-    assert lf_sweet["components"]["turnover"] > lf_climax["components"]["turnover"]
+    lf_climax_5x = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=climax_5x, btc_candles_1h=btc_bars, reference_at=ref_at)
+    lf_climax_9x = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=climax_9x, btc_candles_1h=btc_bars, reference_at=ref_at)
+    assert lf_sweet is not None and lf_climax_5x is not None and lf_climax_9x is not None
+    assert lf_sweet["components"]["turnover"] > lf_climax_5x["components"]["turnover"] + 10.0
+    assert lf_climax_5x["components"]["turnover"] > lf_climax_9x["components"]["turnover"] + 10.0
+
+
+def test_leadership_flow_penalizes_perp_only_fomo_unless_spot_leads() -> None:
+    ref_at = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    btc = _inst("BTCUSDT", "BTC")
+    tok = _inst("FOMOUSDT", "FOMO")
+    btc_bars = _make_1h_series(inst=btc, ref_at=ref_at, last6_pct=0.0)
+
+    # Healthy Perp CVD (+6%, buy_share=0.53) vs Perp-only FOMO (+24%, buy_share=0.62)
+    healthy_perp = _make_1h_series(inst=tok, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=2.5, last1_qv_mult=2.5, buy_share=0.53)
+    fomo_perp = _make_1h_series(inst=tok, ref_at=ref_at, last6_pct=4.0, last6_qv_mult=2.5, last1_qv_mult=2.5, buy_share=0.62)
+    spot_leading = _make_1h_series(inst=tok, ref_at=ref_at, last6_pct=4.0, base_qv=500_000.0, last6_qv_mult=2.5, last1_qv_mult=2.5, buy_share=0.66)
+    spot_lagging = _make_1h_series(inst=tok, ref_at=ref_at, last6_pct=4.0, base_qv=500_000.0, last6_qv_mult=2.5, last1_qv_mult=2.5, buy_share=0.51)
+
+    lf_healthy = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=healthy_perp, btc_candles_1h=btc_bars, reference_at=ref_at)
+    lf_fomo_no_spot = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at)
+    lf_fomo_spot_lag = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, spot_candles_1h=spot_lagging)
+    lf_fomo_spot_lead = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, spot_candles_1h=spot_leading)
+
+    assert lf_healthy is not None and lf_fomo_no_spot is not None and lf_fomo_spot_lag is not None and lf_fomo_spot_lead is not None
+    # Healthy +6% Perp CVD strictly beats +24% Perp-only FOMO
+    assert lf_healthy["components"]["cvd"] > lf_fomo_no_spot["components"]["cvd"] + 30.0
+    assert lf_healthy["score"] > lf_fomo_no_spot["score"] + 5.0
+    # When Spot lags behind +24% Perp FOMO, CVD remains heavily penalized
+    assert lf_fomo_spot_lag["components"]["cvd"] < 55.0
+    # When Spot genuinely leads (+32% > +24%), FOMO penalty is lifted and Spot leadership scores highest
+    assert lf_fomo_spot_lead["components"]["cvd"] >= 90.0
+    assert lf_fomo_spot_lead["score"] > lf_healthy["score"]
 
 
 @pytest.mark.asyncio

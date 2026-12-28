@@ -64,29 +64,31 @@ def _score_rs6(directional_rs6_pp: float) -> float:
 
 
 def _score_turnover(va1: float, va6: float) -> float:
-    """Map 1h & 6h turnover surge (VA1, VA6) -> 0..100 with extreme climax taper."""
-    # VA1 component (0..100): 0.5x -> 25, 1.0x -> 45, 2.0x -> 72, 3.0x -> 88, 5.0x+ -> 96
+    """Map 1h & 6h turnover surge (VA1, VA6) -> 0..100 with >4.0x VA6 climax penalty."""
+    # VA1 component (0..100): quiet coils preserved, sweet spot 1.5x..5.0x, blowoff >5.0x tapers
     if va1 <= 1.0:
-        s1 = _clamp(45.0 - (1.0 - va1) * 40.0, 10.0, 45.0)
+        s1 = _clamp(45.0 - (1.0 - va1) * 35.0, 15.0, 45.0)
     elif va1 <= 3.0:
-        s1 = _clamp(45.0 + (va1 - 1.0) * 21.5, 45.0, 88.0)
-    elif va1 <= 8.0:
-        s1 = _clamp(88.0 + (va1 - 3.0) * 2.0, 88.0, 98.0)
+        s1 = _clamp(45.0 + (va1 - 1.0) * 22.0, 45.0, 89.0)
+    elif va1 <= 5.0:
+        s1 = _clamp(89.0 + (va1 - 3.0) * 1.5, 89.0, 92.0)
     else:
-        # Very extreme single-bar blowoff spike tapers gently
-        s1 = _clamp(98.0 - (va1 - 8.0) * 1.5, 82.0, 98.0)
+        s1 = _clamp(92.0 - (va1 - 5.0) * 3.0, 62.0, 92.0)
 
-    # VA6 component (0..100): sweet spot 1.5x..5.0x; extreme >6.5x climax tapers back
+    # VA6 component (0..100): sweet spot 1.5x..4.0x; >4.0x climax penalized sharply
+    # (38d backtest: VA6 > 4.0x had 35%-54% stop rate vs 8.6%-18% below 4.0x)
     if va6 <= 1.0:
-        s6 = _clamp(45.0 - (1.0 - va6) * 40.0, 10.0, 45.0)
-    elif va6 <= 3.5:
-        s6 = _clamp(45.0 + (va6 - 1.0) * 20.0, 45.0, 95.0)
+        s6 = _clamp(45.0 - (1.0 - va6) * 35.0, 15.0, 45.0)
+    elif va6 <= 3.0:
+        s6 = _clamp(45.0 + (va6 - 1.0) * 24.0, 45.0, 93.0)
+    elif va6 <= 4.0:
+        s6 = _clamp(93.0 - (va6 - 3.0) * 5.0, 88.0, 93.0)
     elif va6 <= 6.0:
-        s6 = _clamp(95.0 - (va6 - 3.5) * 2.0, 90.0, 95.0)
+        s6 = _clamp(88.0 - (va6 - 4.0) * 19.0, 50.0, 88.0)
     else:
-        s6 = _clamp(90.0 - (va6 - 6.0) * 6.0, 60.0, 90.0)
+        s6 = _clamp(50.0 - (va6 - 6.0) * 8.0, 20.0, 50.0)
 
-    return round(0.55 * s1 + 0.45 * s6, 2)
+    return round(0.50 * s1 + 0.50 * s6, 2)
 
 
 def _net_taker_cvd_ratio(bars: Sequence[Candle]) -> tuple[float | None, float]:
@@ -114,24 +116,50 @@ def _score_cvd(
     spot_dir_cvd_pct: float | None,
     spot_volume_share_pct: float | None,
 ) -> float | None:
-    """Map directional Perp CVD & Spot-vs-Perp lead (%) -> 0..100."""
+    """Map directional Perp CVD & Spot-vs-Perp lead (%) -> 0..100.
+
+    Empirical calibration (38d backtest, n=696):
+    - Perp CVD 0%..+8% is the healthy absorption sweet spot (50.3% win, 39.0% T1 on trigger).
+    - Perp CVD > +8% without Spot leading is retail leverage FOMO (PF 0.53-0.63) and is penalized.
+    - When Spot CVD actively leads Perp CVD (spot_dir_cvd_pct >= perp_dir_cvd_pct > 0),
+      the FOMO penalty is lifted and Spot leadership is rewarded.
+    """
     if perp_dir_cvd_pct is None and spot_dir_cvd_pct is None:
         return None
-    base_cvd = perp_dir_cvd_pct if perp_dir_cvd_pct is not None else (spot_dir_cvd_pct or 0.0)
-    # 0% -> 50, +15% -> 77, +30% -> 95, -15% -> 23
-    perp_score = _clamp(50.0 + base_cvd * 1.75, 5.0, 98.0)
+    if perp_dir_cvd_pct is None:
+        return round(_clamp(50.0 + (spot_dir_cvd_pct or 0.0) * 1.85, 5.0, 98.0), 2)
+
+    spot_leads_perp = (
+        spot_dir_cvd_pct is not None
+        and spot_dir_cvd_pct > 0.0
+        and spot_dir_cvd_pct >= perp_dir_cvd_pct
+    )
+    if perp_dir_cvd_pct < 0.0:
+        perp_score = _clamp(50.0 + perp_dir_cvd_pct * 2.2, 10.0, 50.0)
+    elif perp_dir_cvd_pct <= 8.0:
+        # Healthy 0%..+8% absorption sweet spot: 0% -> 50, +4% -> 68, +8% -> 86
+        perp_score = _clamp(50.0 + perp_dir_cvd_pct * 4.5, 50.0, 86.0)
+    elif spot_leads_perp:
+        # Spot is leading the surge -> genuine demand, not perp-only FOMO
+        perp_score = _clamp(86.0 + (perp_dir_cvd_pct - 8.0) * 0.4, 86.0, 92.0)
+    else:
+        # Perp-only FOMO penalty above +8%: +12% -> 73.2, +16% -> 60.4, +22% -> 41.2, +26%+ -> 28
+        perp_score = _clamp(86.0 - (perp_dir_cvd_pct - 8.0) * 3.2, 28.0, 86.0)
+
     if spot_dir_cvd_pct is None:
         return round(perp_score, 2)
 
     spot_score = _clamp(50.0 + spot_dir_cvd_pct * 1.85, 5.0, 98.0)
-    spot_lead_pp = spot_dir_cvd_pct - (perp_dir_cvd_pct if perp_dir_cvd_pct is not None else 0.0)
-    # Reward spot leading perp when spot flow is directionally aligned
+    spot_lead_pp = spot_dir_cvd_pct - perp_dir_cvd_pct
     lead_bonus = 0.0
     if spot_dir_cvd_pct > 0.0 and spot_lead_pp > 0.0:
         lead_bonus = min(10.0, spot_lead_pp * 0.45)
     elif spot_dir_cvd_pct < -5.0 and spot_lead_pp < -5.0:
         # Spot actively distributing against perp long (or accumulating against perp short)
-        lead_bonus = max(-12.0, spot_lead_pp * 0.45)
+        lead_bonus = max(-14.0, spot_lead_pp * 0.50)
+    elif perp_dir_cvd_pct > 8.0 and spot_lead_pp < -4.0:
+        # Perp-overheated while Spot lags meaningfully behind
+        lead_bonus = max(-14.0, (spot_lead_pp + 4.0) * 0.60)
 
     # Weight Spot more when Spot carries real liquidity (>= 10% of combined volume)
     spot_weight = 0.55 if (spot_volume_share_pct is not None and spot_volume_share_pct >= 10.0) else 0.35
