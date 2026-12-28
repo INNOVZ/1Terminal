@@ -160,9 +160,14 @@ async def test_outbox_atomicity_preserves_added_then_removed_across_restart(
     delivered += await svc2.drain_due_outbox()
     assert delivered == 2
     assert len(sent_bodies) == 2
-    assert "+ 5/5 Live Radar · ETHUSDT LONG" in sent_bodies[0]["text"]
-    assert "https://alfaterminal.online/?symbol=ETHUSDT" in sent_bodies[0]["text"]
-    assert "- 5/5 Live Radar · ETHUSDT LONG removed" in sent_bodies[1]["text"]
+    assert "ETHUSDT · LONG" in sent_bodies[0]["text"]
+    assert "5/5 Live Radar" in sent_bodies[0]["text"]
+    assert "VCP Compression Long" in sent_bodies[0]["text"]
+    assert sent_bodies[0]["reply_markup"]["inline_keyboard"][0][0]["url"] == (
+        "https://alfaterminal.online/?symbol=ETHUSDT"
+    )
+    assert "ETHUSDT · LONG" in sent_bodies[1]["text"]
+    assert "Removed" in sent_bodies[1]["text"]
 
     sent_rows = store2.list_outbox(svc2.destination_key, status="sent")
     assert [r.telegram_message_id for r in sent_rows] == [101, 102]
@@ -236,11 +241,11 @@ async def test_watchlist_graduation_suppression_outcome_enrichment_burst_and_htm
 ) -> None:
     db = tmp_path / "telegram_wl.sqlite3"
     now = datetime(2026, 12, 10, 4, 0, tzinfo=UTC)
-    sent: list[str] = []
+    sent: list[dict[str, Any]] = []
 
     def _ok_transport(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        sent.append(body["text"])
+        sent.append(body)
         return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent)}})
 
     state_holder: dict[str, Any] = {
@@ -330,18 +335,21 @@ async def test_watchlist_graduation_suppression_outcome_enrichment_burst_and_htm
         delivered += await svc.process_once()
         now += timedelta(seconds=2)
     assert delivered == 3
-    # 1: Radar SOLUSDT added (escaped HTML)
-    assert "+ 5/5 Live Radar · SOLUSDT LONG" in sent[0]
-    assert "&lt;test&gt;&amp;1" in sent[0]
-    # 2: Watchlist ADAUSDT added (exact watchlistEpisode link + escaped HTML)
-    assert "+ 48h Auto-Watchlist · ADAUSDT LONG" in sent[1]
-    assert "?watchlistEpisode=ep-ada" in sent[1]
-    assert "&lt;tag&gt;&amp;co" in sent[1]
+    # 1: Radar SOLUSDT added (escaped HTML + inline chart button)
+    assert "SOLUSDT · LONG" in sent[0]["text"]
+    assert "5/5 Live Radar" in sent[0]["text"]
+    assert "&lt;test&gt;&amp;1" in sent[0]["text"]
+    assert sent[0]["reply_markup"]["inline_keyboard"][0][0]["url"].endswith("/?symbol=SOLUSDT")
+    # 2: Watchlist ADAUSDT added (exact watchlistEpisode button + escaped HTML)
+    assert "ADAUSDT · LONG" in sent[1]["text"]
+    assert "48h Watchlist" in sent[1]["text"]
+    assert "?watchlistEpisode=ep-ada" in sent[1]["reply_markup"]["inline_keyboard"][0][0]["url"]
+    assert "&lt;tag&gt;&amp;co" in sent[1]["text"]
     # 3: Watchlist LINKUSDT removed with TARGET REACHED (+8.45%); SOLUSDT removal SUPPRESSED!
-    assert "- 48h Auto-Watchlist · LINKUSDT LONG" in sent[2]
-    assert "TARGET REACHED" in sent[2]
-    assert "+8.45%" in sent[2]
-    assert not any("- 48h Auto-Watchlist · SOLUSDT" in txt for txt in sent)
+    assert "LINKUSDT · LONG" in sent[2]["text"]
+    assert "TARGET REACHED" in sent[2]["text"]
+    assert "+8.45%" in sent[2]["text"]
+    assert not any("SOLUSDT" in msg["text"] and "48h Watchlist" in msg["text"] for msg in sent)
 
     # Burst >3 Radar additions coalesce into 1 summary message
     now += timedelta(minutes=1)
@@ -351,18 +359,18 @@ async def test_watchlist_graduation_suppression_outcome_enrichment_burst_and_htm
     ]
     svc.notify_radar()
     assert await svc.process_once() == 1
-    assert "+4 Added to 5/5 Live Radar" in sent[-1]
-    assert "+1 more" in sent[-1]
+    assert "+4 Added · 5/5 Live Radar" in sent[-1]["text"]
+    assert "AAVEUSDT" in sent[-1]["text"] and "DOGEUSDT" in sent[-1]["text"]
 
 
 @pytest.mark.asyncio
 async def test_pbu_shadow_research_label_stage_keying_and_disabled_reset(tmp_path: Path) -> None:
     db = tmp_path / "telegram_pbu.sqlite3"
     now = datetime(2026, 12, 10, 4, 0, tzinfo=UTC)
-    sent: list[str] = []
+    sent: list[dict[str, Any]] = []
 
     def _ok_transport(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content.decode("utf-8"))["text"])
+        sent.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent)}})
 
     pbu_payload: dict[str, Any] = {
@@ -430,9 +438,10 @@ async def test_pbu_shadow_research_label_stage_keying_and_disabled_reset(tmp_pat
     ]
     svc.notify_pbu()
     assert await svc.process_once() == 1
-    assert "[Shadow Research]" in sent[-1]
-    assert "?pbuEpisode=pbu-ep-1" in sent[-1]
-    assert not any("PBU Staged" in msg for msg in sent)
+    assert "Shadow Research" in sent[-1]["text"]
+    assert "MEMEUSDT · SHORT" in sent[-1]["text"]
+    assert "?pbuEpisode=pbu-ep-1" in sent[-1]["reply_markup"]["inline_keyboard"][0][0]["url"]
+    assert not any("PBU Staged" in msg["text"] for msg in sent)
 
     # PBU disabled clears baselines silently -> re-enabling re-baselines silently with 0 alerts
     now += timedelta(minutes=5)
@@ -842,10 +851,10 @@ async def test_manual_scan_deferral_and_strict_fifo_nonblocking_backoff(tmp_path
     # Once 45s backoff expires, strict FIFO delivers "added" BEFORE "removed"!
     now += timedelta(seconds=42)
     assert await svc.drain_due_outbox() == 1
-    assert "+ 5/5 Live Radar · ETHUSDT LONG" in delivered_texts[0]
+    assert "ETHUSDT · LONG" in delivered_texts[0] and "Removed" not in delivered_texts[0]
     now += timedelta(seconds=2)
     assert await svc.drain_due_outbox() == 1
-    assert "- 5/5 Live Radar · ETHUSDT LONG removed" in delivered_texts[1]
+    assert "ETHUSDT · LONG" in delivered_texts[1] and "Removed" in delivered_texts[1]
 
 
 @pytest.mark.asyncio
@@ -979,24 +988,28 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert len(sent_payloads) == 1
     assert sent_payloads[0].get("disable_notification") is True
     digest_text = sent_payloads[0]["text"]
-    assert "ALFA TERMINAL · 4H Status Digest" in digest_text
+    digest_buttons = [
+        btn["url"]
+        for row in sent_payloads[0]["reply_markup"]["inline_keyboard"]
+        for btn in row
+    ]
+    assert "ALFA TERMINAL · 4H DIGEST" in digest_text
     assert "2026-12-10 08:01 UTC" in digest_text
-    assert "<blockquote>" in digest_text and "</blockquote>" in digest_text
-    assert "5/5 Live Radar (1)" in digest_text
-    assert "https://alfaterminal.online/?symbol=BTCUSDT" in digest_text
-    assert "48h Auto-Watchlist (1)" in digest_text
-    assert "https://alfaterminal.online/?watchlistEpisode=ep-1" in digest_text
-    assert "CTUSDT" in digest_text and "+3.40%" in digest_text
-    assert "SHORT (1)" in digest_text
+    assert "<pre>" in digest_text and "<blockquote>" not in digest_text
+    assert "5/5 LIVE RADAR (1)" in digest_text
+    assert "L BTC" in digest_text
+    assert "48H WATCHLIST (1)" in digest_text
+    assert "CT" in digest_text and "+3.40%" in digest_text
+    assert "SHORT" in digest_text
     # By default (telegram_include_pbu_active=True, telegram_include_st2=True), both appear in digest
-    assert "ST2 Momentum [Beta] (1)" in digest_text
-    assert "https://alfaterminal.online/?st2Episode=ranked-st2-observer-v2%3Ars6%3A62445%3AARXUSDT" in digest_text
-    assert "ARXUSDT" in digest_text and "+2.15%" in digest_text
-    assert "PBU Shorts [Shadow Research] (1)" in digest_text
-    assert "https://alfaterminal.online/?pbuEpisode=pbu-1" in digest_text
-    assert "MEMEUSDT" in digest_text and "+0.65R" in digest_text
-    assert "https://alfaterminal.online/watchlist?tab=st2" in digest_text
-    assert "https://alfaterminal.online/watchlist?tab=shadow" in digest_text
+    assert "ST2 MOMENTUM · BETA (1)" in digest_text
+    assert "L ARX" in digest_text and "+2.15%" in digest_text
+    assert "PBU SHORTS · SHADOW (1)" in digest_text
+    assert "S MEME" in digest_text and "+0.65R" in digest_text
+    assert "https://alfaterminal.online/" in digest_buttons
+    assert "https://alfaterminal.online/watchlist" in digest_buttons
+    assert "https://alfaterminal.online/watchlist?tab=st2" in digest_buttons
+    assert "https://alfaterminal.online/watchlist?tab=shadow" in digest_buttons
 
     # 08:16 UTC (same 4H bucket, e.g. 15m Scout or restart): ZERO duplicate digest!
     now = datetime(2026, 12, 10, 8, 16, tzinfo=UTC)
@@ -1020,7 +1033,7 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert await svc_restarted.process_once() == 1
     assert len(sent_payloads) == 2
     assert "disable_notification" not in sent_payloads[1]
-    assert "+ 5/5 Live Radar · ETHUSDT LONG" in sent_payloads[1]["text"]
+    assert "ETHUSDT · LONG" in sent_payloads[1]["text"] and "5/5 Live Radar" in sent_payloads[1]["text"]
 
     # Next 4H boundary at 12:01 UTC fires the next silent 4H digest!
     now = datetime(2026, 12, 10, 12, 1, tzinfo=UTC)
@@ -1028,7 +1041,7 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert await svc_restarted.process_once() == 1
     assert len(sent_payloads) == 3
     assert sent_payloads[2].get("disable_notification") is True
-    assert "ALFA TERMINAL · 4H Status Digest" in sent_payloads[2]["text"]
+    assert "ALFA TERMINAL · 4H DIGEST" in sent_payloads[2]["text"]
     assert "2026-12-10 12:01 UTC" in sent_payloads[2]["text"]
 
 
@@ -1041,10 +1054,10 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
 
     db = tmp_path / "telegram_triggers.sqlite3"
     now = datetime(2026, 12, 10, 7, 16, tzinfo=UTC)
-    sent: list[str] = []
+    sent: list[dict[str, Any]] = []
 
     def _ok_transport(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content.decode("utf-8"))["text"])
+        sent.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 500 + len(sent)}})
 
     store = TelegramAlertStore(db)
@@ -1149,20 +1162,20 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
     assert await svc.drain_due_outbox() == 1
     assert len(sent) == 2
     assert any(
-        "BREAKOUT TRIGGERED · RENDERUSDT LONG" in m
-        and "1.132" in m
-        and "1.135" in m
-        and "?watchlistEpisode=ep-render" in m
+        "RENDERUSDT · LONG BREAKOUT" in m["text"]
+        and "1.132" in m["text"]
+        and "1.135" in m["text"]
+        and "?watchlistEpisode=ep-render" in m["reply_markup"]["inline_keyboard"][0][0]["url"]
         for m in sent
     )
     assert any(
-        "BREAKDOWN TRIGGERED · CTUSDT SHORT" in m
-        and "0.1352" in m
-        and "0.1345" in m
-        and "?watchlistEpisode=ep-ct" in m
+        "CTUSDT · SHORT BREAKDOWN" in m["text"]
+        and "0.1352" in m["text"]
+        and "0.1345" in m["text"]
+        and "?watchlistEpisode=ep-ct" in m["reply_markup"]["inline_keyboard"][0][0]["url"]
         for m in sent
     )
-    assert not any("LEGACYUSDT" in m for m in sent)
+    assert not any("LEGACYUSDT" in m["text"] for m in sent)
 
     # 2. Subsequent 15m ticks with unchanged breakout_touched=True emit ZERO duplicate alerts.
     now += timedelta(minutes=15)
@@ -1170,7 +1183,7 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
     assert await svc.process_once() == 0
     assert len(sent) == 2
 
-    # 3. 4H Status Digest marks triggered rows with 🚀 / 🔻 and coiling rows with •.
+    # 3. 4H Status Digest marks triggered rows with `*` and coiling rows cleanly without `*`.
     digest = build_status_digest_message(
         radar_opportunities=[],
         watchlist_rows=[
@@ -1189,9 +1202,10 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
         app_base_url="https://alfaterminal.online",
         now=now,
     )
-    assert "🚀 <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-render\">RENDERUSDT</a></b>" in digest.html_text
-    assert "🔻 <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-ct\">CTUSDT</a></b>" in digest.html_text
-    assert "• <b><a href=\"https://alfaterminal.online/?watchlistEpisode=ep-coil\">HYPEUSDT</a></b>" in digest.html_text
+    assert "RENDER *" in digest.html_text
+    assert "CT *" in digest.html_text
+    assert "HYPE  " in digest.html_text and "HYPE *" not in digest.html_text
+    assert "* trigger crossed" in digest.html_text
 
     # 4. 15m tick helper skips when full scan holds _scan_execution_lock, and signals Telegram when free.
     refresh_calls = 0
@@ -1236,10 +1250,10 @@ async def test_st2_momentum_alerts_outcomes_opt_out_and_archive_hook(
 
     db = tmp_path / "telegram_st2.sqlite3"
     now = datetime(2026, 12, 28, 0, 2, tzinfo=UTC)
-    sent: list[str] = []
+    sent: list[dict[str, Any]] = []
 
     def _ok_transport(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content.decode("utf-8"))["text"])
+        sent.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 700 + len(sent)}})
 
     st2_payload: dict[str, Any] = {
@@ -1284,9 +1298,13 @@ async def test_st2_momentum_alerts_outcomes_opt_out_and_archive_hook(
     ]
     svc.notify_st2()
     assert await svc.process_once() == 1
-    assert "+ ST2 Momentum [Beta] · ARXUSDT LONG" in sent[-1]
-    assert "+9.09pp" in sent[-1]
-    assert "?st2Episode=ranked-st2-observer-v2%3Ars6%3A62445%3AARXUSDT" in sent[-1]
+    assert "ARXUSDT · LONG" in sent[-1]["text"]
+    assert "ST2 Momentum" in sent[-1]["text"]
+    assert "+9.09pp" in sent[-1]["text"]
+    assert (
+        "?st2Episode=ranked-st2-observer-v2%3Ars6%3A62445%3AARXUSDT"
+        in sent[-1]["reply_markup"]["inline_keyboard"][0][0]["url"]
+    )
 
     # 3. Episode resolves via TARGET_REACHED -> outcome alert with % and R
     now += timedelta(hours=4)
@@ -1303,9 +1321,9 @@ async def test_st2_momentum_alerts_outcomes_opt_out_and_archive_hook(
     ]
     svc.notify_st2()
     assert await svc.process_once() == 1
-    assert "- ST2 Momentum [Beta] · ARXUSDT LONG" in sent[-1]
-    assert "TARGET REACHED" in sent[-1]
-    assert "+7.56%" in sent[-1] and "+1.46R" in sent[-1]
+    assert "ARXUSDT · LONG" in sent[-1]["text"]
+    assert "TARGET REACHED" in sent[-1]["text"]
+    assert "+7.56%" in sent[-1]["text"] and "+1.46R" in sent[-1]["text"]
 
     # 4. Explicit opt-out (telegram_include_st2=False) suppresses ST2 alerts cleanly
     opt_out_svc = TelegramAlertService(

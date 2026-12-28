@@ -21,6 +21,7 @@ class PendingTelegramMessage:
     dedupe_key: str
     html_text: str
     silent: bool = False
+    reply_markup: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,7 @@ class OutboxMessage:
     created_at: datetime
     sent_at: datetime | None
     silent: bool = False
+    reply_markup: dict[str, Any] | None = None
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -117,7 +119,8 @@ class TelegramAlertStore:
                         last_error_code TEXT,
                         created_at TEXT NOT NULL,
                         sent_at TEXT,
-                        silent INTEGER NOT NULL DEFAULT 0
+                        silent INTEGER NOT NULL DEFAULT 0,
+                        reply_markup_json TEXT
                     )
                     """
                 )
@@ -128,6 +131,10 @@ class TelegramAlertStore:
                 if "silent" not in cols:
                     conn.execute(
                         "ALTER TABLE telegram_alert_outbox ADD COLUMN silent INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "reply_markup_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE telegram_alert_outbox ADD COLUMN reply_markup_json TEXT"
                     )
                 conn.execute(
                     """
@@ -218,9 +225,10 @@ class TelegramAlertStore:
                             attempts,
                             next_attempt_at,
                             created_at,
-                            silent
+                            silent,
+                            reply_markup_json
                         )
-                        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                         """,
                         (
                             destination_key,
@@ -231,6 +239,9 @@ class TelegramAlertStore:
                             now_iso,
                             now_iso,
                             1 if msg.silent else 0,
+                            json.dumps(msg.reply_markup, separators=(",", ":"))
+                            if msg.reply_markup is not None
+                            else None,
                         ),
                     )
                 conn.commit()
@@ -295,9 +306,10 @@ class TelegramAlertStore:
                         attempts,
                         next_attempt_at,
                         created_at,
-                        silent
+                        silent,
+                        reply_markup_json
                     )
-                    VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     """,
                     (
                         destination_key,
@@ -308,6 +320,9 @@ class TelegramAlertStore:
                         now_iso,
                         now_iso,
                         1 if msg.silent else 0,
+                        json.dumps(msg.reply_markup, separators=(",", ":"))
+                        if msg.reply_markup is not None
+                        else None,
                     ),
                 )
                 conn.commit()
@@ -570,6 +585,13 @@ class TelegramAlertStore:
         msg_id = int(row["telegram_message_id"]) if row["telegram_message_id"] is not None else None
         err = str(row["last_error_code"]) if row["last_error_code"] is not None else None
         silent_val = bool(row["silent"]) if row["silent"] is not None else False
+        raw_markup = row["reply_markup_json"]
+        reply_markup: dict[str, Any] | None = None
+        if isinstance(raw_markup, str) and raw_markup:
+            with suppress(json.JSONDecodeError):
+                parsed = json.loads(raw_markup)
+                if isinstance(parsed, dict):
+                    reply_markup = parsed
         return OutboxMessage(
             id=int(row["id"]),
             destination_key=str(row["destination_key"]),
@@ -585,4 +607,5 @@ class TelegramAlertStore:
             created_at=created,
             sent_at=sent_at,
             silent=silent_val,
+            reply_markup=reply_markup,
         )

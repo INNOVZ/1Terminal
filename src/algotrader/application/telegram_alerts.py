@@ -365,12 +365,20 @@ def _direction_badge(direction: str | None) -> str:
     return "🔴" if str(direction or "").strip().lower() == "short" else "🟢"
 
 
+_SETUP_ACRONYMS = frozenset({"VCP", "UTAD", "POC", "VAH", "VAL", "EMA", "RSI", "OI", "PBU", "ST2", "HTF", "MTF"})
+
+
 def _fmt_setup_label(raw: Any, default: str) -> str:
     text = str(raw or "").strip()
     if not text:
         return default
     if re.fullmatch(r"[A-Z0-9_]+", text):
-        return text.replace("_", " ").title()
+        words = [
+            w if w in _SETUP_ACRONYMS else w.capitalize()
+            for w in text.split("_")
+            if w
+        ]
+        return " ".join(words)
     return text
 
 
@@ -385,15 +393,68 @@ def _outcome_icon(status: str) -> str:
     return "⚪"
 
 
-def _bracket_line(entry: str | None, stop: str | None, target: str | None) -> str | None:
-    parts: list[str] = []
+def _short_ticker(symbol: str, max_len: int = 10) -> str:
+    clean = str(symbol or "").strip().upper()
+    for suffix in ("USDT", "USDC"):
+        if len(clean) > len(suffix) and clean.endswith(suffix):
+            clean = clean[: -len(suffix)]
+            break
+    return clean[:max_len]
+
+
+def _kv_table(rows: Sequence[tuple[str, str]]) -> str | None:
+    filtered = [(k, v) for k, v in rows if v]
+    if not filtered:
+        return None
+    width = max(len(k) for k, _ in filtered)
+    body = "\n".join(
+        f"{html.escape(k.ljust(width))}  {html.escape(v)}" for k, v in filtered
+    )
+    return f"<pre>{body}</pre>"
+
+
+def _inline_buttons(
+    rows: Sequence[Sequence[tuple[str, str]]],
+) -> dict[str, Any] | None:
+    keyboard: list[list[dict[str, str]]] = []
+    for row in rows:
+        btns: list[dict[str, str]] = []
+        for label, url in row:
+            if not url.startswith("https://"):
+                return None
+            btns.append({"text": label, "url": url})
+        if btns:
+            keyboard.append(btns)
+    return {"inline_keyboard": keyboard} if keyboard else None
+
+
+def _attach_fallback_link(
+    lines: list[str],
+    label: str,
+    href: str,
+    reply_markup: dict[str, Any] | None,
+) -> None:
+    if reply_markup is None:
+        lines.extend(["", f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'])
+
+
+def _bracket_rows(
+    entry: str | None,
+    stop: str | None,
+    target: str | None,
+    *,
+    trigger: str | None = None,
+) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
     if entry:
-        parts.append(f"<b>Entry</b> <code>{html.escape(entry)}</code>")
+        rows.append(("Entry", entry))
+    if trigger:
+        rows.append(("Trigger", trigger))
     if stop:
-        parts.append(f"<b>Stop</b> <code>{html.escape(stop)}</code>")
+        rows.append(("Stop", stop))
     if target:
-        parts.append(f"<b>T1</b> <code>{html.escape(target)}</code>")
-    return "  ·  ".join(parts) if parts else None
+        rows.append(("T1", target))
+    return rows
 
 
 def build_radar_messages(
@@ -414,49 +475,47 @@ def build_radar_messages(
             for item in added:
                 sym = str(item["symbol"])
                 dir_raw = str(item.get("direction") or "LONG").upper()
-                direction = html.escape(dir_raw)
                 badge = _direction_badge(dir_raw)
                 setup = html.escape(_fmt_setup_label(item.get("setup_label"), "5/5 Verified Setup"))
                 score = item.get("score")
-                card_lines = [
-                    f"<b>Setup:</b> {setup}"
-                    + (f"  ·  <b>Score</b> <code>{html.escape(str(score))}</code>" if score else ""),
-                ]
-                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
-                if bracket:
-                    card_lines.append(bracket)
-                href = f"{base}/?symbol={quote(sym, safe='')}"
                 lines = [
-                    f"{badge} <b>+ 5/5 Live Radar · {html.escape(sym)} {direction}</b>",
-                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
-                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} in Alfa Terminal</a>',
+                    f"{badge} <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>5/5 Live Radar</b>"
+                    + (f"  ·  Score {html.escape(str(score))}" if score else ""),
+                    f"<i>{setup}</i>",
                 ]
+                table = _kv_table(_bracket_rows(item.get("entry"), item.get("stop"), item.get("t1")))
+                if table:
+                    lines.extend(["", table])
+                href = f"{base}/?symbol={quote(sym, safe='')}"
+                markup = _inline_buttons([[(f"Open {sym} Chart ↗", href)]])
+                _attach_fallback_link(lines, f"Open {sym} Chart", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="radar",
                         event_type="added",
                         dedupe_key=f"radar:added:{sym}:{ts_key}",
                         html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in added]
             href = f"{base}/"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"🎯 <b>+{len(added)} Added to 5/5 Live Radar</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Live Radar ↗", href)]])
+            lines = [
+                f"🟢 <b>+{len(added)} Added · 5/5 Live Radar</b>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Live Radar", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="radar",
                     event_type="added",
                     dedupe_key=f"radar:added:summary:{len(added)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -464,43 +523,41 @@ def build_radar_messages(
         if len(removed) <= BURST_INDIVIDUAL_LIMIT:
             for item in removed:
                 sym = str(item["symbol"])
-                direction = html.escape(str(item.get("direction") or "LONG").upper())
+                dir_raw = str(item.get("direction") or "LONG").upper()
                 href = f"{base}/?symbol={quote(sym, safe='')}"
-                text = _truncate_html(
-                    "\n".join(
-                        [
-                            f"⚪ <b>- 5/5 Live Radar · {html.escape(sym)} {direction} removed</b>",
-                            "<blockquote>No longer passes all 5/5 live Radar gates.</blockquote>",
-                            f'🔗 <a href="{html.escape(href, quote=True)}">Inspect {html.escape(sym)} chart</a>',
-                        ]
-                    )
-                )
+                markup = _inline_buttons([[(f"Inspect {sym} Chart ↗", href)]])
+                lines = [
+                    f"⚪ <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>5/5 Live Radar</b>  ·  Removed",
+                    "<i>No longer passes all 5/5 live gates.</i>",
+                ]
+                _attach_fallback_link(lines, f"Inspect {sym} Chart", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="radar",
                         event_type="removed",
                         dedupe_key=f"radar:removed:{sym}:{ts_key}",
-                        html_text=text,
+                        html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in removed]
             href = f"{base}/"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"⚪ <b>-{len(removed)} Removed from 5/5 Live Radar</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Live Radar</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Live Radar ↗", href)]])
+            lines = [
+                f"⚪ <b>-{len(removed)} Removed · 5/5 Live Radar</b>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Live Radar", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="radar",
                     event_type="removed",
                     dedupe_key=f"radar:removed:summary:{len(removed)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -550,54 +607,59 @@ def build_watchlist_messages(
             for item in added:
                 sym = str(item["symbol"])
                 dir_raw = str(item.get("direction") or "LONG").upper()
-                direction = html.escape(dir_raw)
                 badge = _direction_badge(dir_raw)
                 ep_id = str(item.get("episode_id") or "")
                 setup = html.escape(_fmt_setup_label(item.get("setup_label"), "48h Auto-Watchlist"))
                 score = item.get("score")
-                card_lines = [
-                    f"<b>Setup:</b> {setup}"
-                    + (f"  ·  <b>Score</b> <code>{html.escape(str(score))}</code>" if score else ""),
+                lines = [
+                    f"{badge} <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>48h Watchlist</b>"
+                    + (f"  ·  Score {html.escape(str(score))}" if score else ""),
+                    f"<i>{setup}</i>",
                 ]
-                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
-                if bracket:
-                    card_lines.append(bracket)
+                table = _kv_table(
+                    _bracket_rows(
+                        item.get("entry"),
+                        item.get("stop"),
+                        item.get("t1"),
+                        trigger=item.get("trigger"),
+                    )
+                )
+                if table:
+                    lines.extend(["", table])
                 href = (
                     f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
                     if ep_id
                     else f"{base}/watchlist"
                 )
-                lines = [
-                    f"📋 {badge} <b>+ 48h Auto-Watchlist · {html.escape(sym)} {direction}</b>",
-                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
-                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} episode</a>',
-                ]
+                markup = _inline_buttons([[(f"Open {sym} Episode ↗", href)]])
+                _attach_fallback_link(lines, f"Open {sym} Episode", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="watchlist",
                         event_type="added",
-                        dedupe_key=f"watchlist:added:{sym}:{direction}:{ts_key}",
+                        dedupe_key=f"watchlist:added:{sym}:{dir_raw}:{ts_key}",
                         html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in added]
             href = f"{base}/watchlist"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"📋 <b>+{len(added)} Added to 48h Auto-Watchlist</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Auto-Watchlist ↗", href)]])
+            lines = [
+                f"🟢 <b>+{len(added)} Added · 48h Watchlist</b>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Auto-Watchlist", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="watchlist",
                     event_type="added",
                     dedupe_key=f"watchlist:added:summary:{len(added)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -609,64 +671,61 @@ def build_watchlist_messages(
                 is_short = dir_raw == "SHORT"
                 ep_id = str(item.get("episode_id") or "")
                 icon = "🔻" if is_short else "🚀"
-                headline = "BREAKDOWN TRIGGERED" if is_short else "BREAKOUT TRIGGERED"
-                trig_card_lines: list[str] = []
-                trig_parts: list[str] = []
+                headline = "SHORT BREAKDOWN" if is_short else "LONG BREAKOUT"
+                rows: list[tuple[str, str]] = []
                 if item.get("trigger"):
-                    trig_parts.append(f"<b>Trigger</b> <code>{html.escape(str(item['trigger']))}</code>")
+                    rows.append(("Trigger", str(item["trigger"])))
                 if item.get("last_price"):
-                    live_str = f"<b>Live</b> <code>{html.escape(str(item['last_price']))}</code>"
+                    live_val = str(item["last_price"])
                     if item.get("ret"):
-                        live_str += f" (<b>{html.escape(str(item['ret']))}</b>)"
-                    trig_parts.append(live_str)
-                if trig_parts:
-                    trig_card_lines.append("  ·  ".join(trig_parts))
-                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
-                if bracket:
-                    trig_card_lines.append(bracket)
-                if not trig_card_lines:
-                    trig_card_lines.append("Watchlist trigger level crossed.")
+                        live_val = f"{live_val}  ({item['ret']})"
+                    rows.append(("Live", live_val))
+                rows.extend(_bracket_rows(item.get("entry"), item.get("stop"), item.get("t1")))
+                lines = [
+                    f"{icon} <b>{html.escape(sym)} · {headline}</b>",
+                    "<b>48h Watchlist</b>  ·  Trigger Crossed",
+                ]
+                table = _kv_table(rows)
+                if table:
+                    lines.extend(["", table])
                 href = (
                     f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
                     if ep_id
                     else f"{base}/watchlist"
                 )
+                markup = _inline_buttons([[(f"Open {sym} Episode ↗", href)]])
+                _attach_fallback_link(lines, f"Open {sym} Episode", href, markup)
                 dedupe = (
                     f"watchlist:breakout:{ep_id}"
                     if ep_id
                     else f"watchlist:breakout:{sym}:{dir_raw}:{ts_key}"
                 )
-                lines = [
-                    f"{icon} <b>{headline} · {html.escape(sym)} {html.escape(dir_raw)}</b>",
-                    f"<blockquote>{chr(10).join(trig_card_lines)}</blockquote>",
-                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} episode</a>',
-                ]
                 messages.append(
                     PendingTelegramMessage(
                         feed="watchlist",
                         event_type="breakout_triggered",
                         dedupe_key=dedupe,
                         html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in triggered]
             href = f"{base}/watchlist"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"🚀 <b>{len(triggered)} Watchlist Triggers Crossed</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Auto-Watchlist</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Auto-Watchlist ↗", href)]])
+            lines = [
+                f"🚀 <b>{len(triggered)} Triggers Crossed · 48h Watchlist</b>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Auto-Watchlist", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="watchlist",
                     event_type="breakout_triggered",
                     dedupe_key=f"watchlist:breakout:summary:{len(triggered)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -674,56 +733,58 @@ def build_watchlist_messages(
         if len(removed) <= BURST_INDIVIDUAL_LIMIT:
             for item in removed:
                 sym = str(item["symbol"])
-                direction = str(item.get("direction") or "LONG").upper()
+                dir_raw = str(item.get("direction") or "LONG").upper()
                 ep_id = str(item.get("episode_id") or "")
-                pair_key = f"{sym}:{direction.lower()}"
+                pair_key = f"{sym}:{dir_raw.lower()}"
                 resolved = resolved_by_episode_id.get(ep_id) or resolved_by_pair.get(pair_key)
                 icon = "⚪"
-                outcome_note = "Removed from 48h Auto-Watchlist."
+                rows = []
                 if resolved is not None:
                     status = str(resolved.get("status") or "").replace("_", " ").strip()
                     ret = _fmt_pct(resolved.get("resolved_return_pct"))
                     icon = _outcome_icon(status)
-                    if status and ret:
-                        outcome_note = f"<b>Outcome:</b> {html.escape(status)} (<b>{html.escape(ret)}</b>)"
-                    elif status:
-                        outcome_note = f"<b>Outcome:</b> {html.escape(status)}"
+                    if status:
+                        rows.append(("Outcome", status))
+                    if ret:
+                        rows.append(("Return", ret))
                 href = f"{base}/watchlist"
-                text = _truncate_html(
-                    "\n".join(
-                        [
-                            f"{icon} <b>- 48h Auto-Watchlist · {html.escape(sym)} {html.escape(direction)}</b>",
-                            f"<blockquote>{outcome_note}</blockquote>",
-                            f'🔗 <a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
-                        ]
-                    )
-                )
+                markup = _inline_buttons([[("View Auto-Watchlist ↗", href)]])
+                lines = [
+                    f"{icon} <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>48h Watchlist</b>  ·  Resolved" if rows else "<b>48h Watchlist</b>  ·  Removed",
+                ]
+                table = _kv_table(rows)
+                if table:
+                    lines.extend(["", table])
+                else:
+                    lines.append("<i>Removed from active 48h Watchlist.</i>")
+                _attach_fallback_link(lines, "View Auto-Watchlist", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="watchlist",
                         event_type="removed",
-                        dedupe_key=f"watchlist:removed:{sym}:{direction}:{ts_key}",
-                        html_text=text,
+                        dedupe_key=f"watchlist:removed:{sym}:{dir_raw}:{ts_key}",
+                        html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in removed]
             href = f"{base}/watchlist"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"⚪ <b>-{len(removed)} Removed from 48h Auto-Watchlist</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">View Auto-Watchlist</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("View Auto-Watchlist ↗", href)]])
+            lines = [
+                f"⚪ <b>-{len(removed)} Resolved · 48h Watchlist</b>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "View Auto-Watchlist", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="watchlist",
                     event_type="removed",
                     dedupe_key=f"watchlist:removed:summary:{len(removed)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -750,46 +811,46 @@ def build_pbu_active_messages(
                 sym = str(item["symbol"])
                 ep_id = str(item["episode_id"])
                 track = html.escape(_fmt_setup_label(item.get("track"), "PBU Short").replace("_", " "))
-                tier = str(item.get("tier") or "").replace("_", " ").strip().upper()
-                card_lines = [
-                    f"<b>Track:</b> {track}"
-                    + (f"  ·  <code>{html.escape(tier)}</code>" if tier else ""),
-                ]
-                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("target"))
-                if bracket:
-                    card_lines.append(bracket)
-                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
+                tier = str(item.get("tier") or "").replace("_", " ").strip().title()
                 lines = [
-                    f"🕵️ 🔴 <b>+ PBU Short [Shadow Research] · {html.escape(sym)}</b>",
-                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
-                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} PBU episode</a>',
+                    f"🔴 <b>{html.escape(sym)} · SHORT</b>",
+                    "<b>PBU Shadow Short</b>"
+                    + (f"  ·  {html.escape(tier)}" if tier else ""),
+                    f"<i>{track} · Shadow Research</i>",
                 ]
+                table = _kv_table(_bracket_rows(item.get("entry"), item.get("stop"), item.get("target")))
+                if table:
+                    lines.extend(["", table])
+                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
+                markup = _inline_buttons([[(f"Open {sym} Episode ↗", href)]])
+                _attach_fallback_link(lines, f"Open {sym} Episode", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="pbu_active",
                         event_type="added",
                         dedupe_key=f"pbu_active:added:{ep_id}:{ts_key}",
                         html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in added]
             href = f"{base}/watchlist?tab=shadow"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"🕵️ <b>+{len(added)} PBU Shorts Enrolled [Shadow Research]</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Shadow Shorts ↗", href)]])
+            lines = [
+                f"🔴 <b>+{len(added)} Enrolled · PBU Shadow Shorts</b>",
+                "<i>Shadow Research</i>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Shadow Shorts", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="pbu_active",
                     event_type="added",
                     dedupe_key=f"pbu_active:added:summary:{len(added)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -800,53 +861,55 @@ def build_pbu_active_messages(
                 ep_id = str(item["episode_id"])
                 resolved = resolved_by_id.get(ep_id)
                 icon = "⚪"
-                detail = "Shadow short episode resolved."
+                rows: list[tuple[str, str]] = []
                 if resolved is not None:
-                    state = str(resolved.get("state") or "").replace("_", " ").strip()
+                    state = str(resolved.get("state") or "").replace("_", " ").strip().upper()
                     r_val = _fmt_r(resolved.get("realized_r"))
                     ret_val = _fmt_pct(resolved.get("resolved_return_pct"))
                     icon = _outcome_icon(state)
-                    metrics = " · ".join(p for p in (ret_val, r_val) if p)
-                    if state and metrics:
-                        detail = f"<b>Outcome:</b> {html.escape(state)} (<b>{html.escape(metrics)}</b>)"
-                    elif state:
-                        detail = f"<b>Outcome:</b> {html.escape(state)}"
+                    if state:
+                        rows.append(("Outcome", state))
+                    metrics = "  ·  ".join(p for p in (ret_val, r_val) if p)
+                    if metrics:
+                        rows.append(("Result", metrics))
                 href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
-                text = _truncate_html(
-                    "\n".join(
-                        [
-                            f"{icon} <b>- PBU Short [Shadow Research] · {html.escape(sym)}</b>",
-                            f"<blockquote>{detail}</blockquote>",
-                            f'🔗 <a href="{html.escape(href, quote=True)}">Review {html.escape(sym)} PBU episode</a>',
-                        ]
-                    )
-                )
+                markup = _inline_buttons([[(f"Review {sym} Episode ↗", href)]])
+                lines = [
+                    f"{icon} <b>{html.escape(sym)} · SHORT</b>",
+                    "<b>PBU Shadow Short</b>  ·  Resolved",
+                    "<i>Shadow Research</i>",
+                ]
+                table = _kv_table(rows)
+                if table:
+                    lines.extend(["", table])
+                _attach_fallback_link(lines, f"Review {sym} Episode", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="pbu_active",
                         event_type="removed",
                         dedupe_key=f"pbu_active:removed:{ep_id}:{ts_key}",
-                        html_text=text,
+                        html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in removed]
             href = f"{base}/watchlist?tab=shadow"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"⚪ <b>-{len(removed)} PBU Shorts Resolved [Shadow Research]</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open Shadow Shorts ↗", href)]])
+            lines = [
+                f"⚪ <b>-{len(removed)} Resolved · PBU Shadow Shorts</b>",
+                "<i>Shadow Research</i>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open Shadow Shorts", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="pbu_active",
                     event_type="removed",
                     dedupe_key=f"pbu_active:removed:summary:{len(removed)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -872,52 +935,53 @@ def build_st2_messages(
             for item in added:
                 sym = str(item["symbol"])
                 ep_id = str(item["episode_id"])
-                direction = html.escape(str(item.get("direction") or "LONG").upper())
-                meta_parts: list[str] = []
+                dir_raw = str(item.get("direction") or "LONG").upper()
+                rows: list[tuple[str, str]] = []
                 if item.get("rs6_pp"):
-                    meta_parts.append(f"<b>RS6</b> <code>{html.escape(str(item['rs6_pp']))}</code>")
-                if item.get("ret_6h"):
-                    meta_parts.append(f"<b>6h</b> <code>{html.escape(str(item['ret_6h']))}</code>")
-                st2_card: list[str] = []
-                if meta_parts:
-                    st2_card.append("  ·  ".join(meta_parts))
-                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("target"))
-                if bracket:
-                    st2_card.append(bracket)
-                if not st2_card:
-                    st2_card.append("ST2 Relative-Strength Momentum pick.")
+                    rs_val = str(item["rs6_pp"])
+                    if item.get("ret_6h"):
+                        rs_val = f"{rs_val}  (6h {item['ret_6h']})"
+                    rows.append(("RS6", rs_val))
+                elif item.get("ret_6h"):
+                    rows.append(("6h Move", str(item["ret_6h"])))
+                rows.extend(_bracket_rows(item.get("entry"), item.get("stop"), item.get("target")))
                 href = f"{base}/?st2Episode={quote(ep_id, safe='')}"
+                markup = _inline_buttons([[(f"Open {sym} Episode ↗", href)]])
                 lines = [
-                    f"⚡ 🟢 <b>+ ST2 Momentum [Beta] · {html.escape(sym)} {direction}</b>",
-                    f"<blockquote>{chr(10).join(st2_card)}</blockquote>",
-                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} ST2 episode</a>',
+                    f"⚡ <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>ST2 Momentum</b>  ·  <i>Beta</i>",
                 ]
+                table = _kv_table(rows)
+                if table:
+                    lines.extend(["", table])
+                _attach_fallback_link(lines, f"Open {sym} Episode", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="st2",
                         event_type="added",
                         dedupe_key=f"st2:added:{ep_id}:{ts_key}",
                         html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in added]
             href = f"{base}/watchlist?tab=st2"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"⚡ <b>+{len(added)} Added to ST2 Momentum [Beta]</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open ST2 Momentum</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open ST2 Momentum ↗", href)]])
+            lines = [
+                f"⚡ <b>+{len(added)} Added · ST2 Momentum</b>",
+                "<i>Beta</i>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open ST2 Momentum", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="st2",
                     event_type="added",
                     dedupe_key=f"st2:added:summary:{len(added)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -926,56 +990,57 @@ def build_st2_messages(
             for item in removed:
                 sym = str(item["symbol"])
                 ep_id = str(item["episode_id"])
-                direction = html.escape(str(item.get("direction") or "LONG").upper())
+                dir_raw = str(item.get("direction") or "LONG").upper()
                 resolved = resolved_by_id.get(ep_id)
                 icon = "⚪"
-                detail = "ST2 Momentum episode resolved."
+                rows = []
                 if resolved is not None:
-                    status = str(resolved.get("status") or "").replace("_", " ").strip()
+                    status = str(resolved.get("status") or "").replace("_", " ").strip().upper()
                     ret_val = _fmt_pct(resolved.get("resolved_return_pct"))
                     r_val = _fmt_r(resolved.get("realized_net_r"))
                     icon = _outcome_icon(status)
-                    metrics = " · ".join(p for p in (ret_val, r_val) if p)
-                    if status and metrics:
-                        detail = f"<b>Outcome:</b> {html.escape(status)} (<b>{html.escape(metrics)}</b>)"
-                    elif status:
-                        detail = f"<b>Outcome:</b> {html.escape(status)}"
+                    if status:
+                        rows.append(("Outcome", status))
+                    metrics = "  ·  ".join(p for p in (ret_val, r_val) if p)
+                    if metrics:
+                        rows.append(("Result", metrics))
                 href = f"{base}/?st2Episode={quote(ep_id, safe='')}"
-                text = _truncate_html(
-                    "\n".join(
-                        [
-                            f"{icon} <b>- ST2 Momentum [Beta] · {html.escape(sym)} {direction}</b>",
-                            f"<blockquote>{detail}</blockquote>",
-                            f'🔗 <a href="{html.escape(href, quote=True)}">Review {html.escape(sym)} ST2 episode</a>',
-                        ]
-                    )
-                )
+                markup = _inline_buttons([[(f"Review {sym} Episode ↗", href)]])
+                lines = [
+                    f"{icon} <b>{html.escape(sym)} · {html.escape(dir_raw)}</b>",
+                    "<b>ST2 Momentum</b>  ·  Resolved",
+                ]
+                table = _kv_table(rows)
+                if table:
+                    lines.extend(["", table])
+                _attach_fallback_link(lines, f"Review {sym} Episode", href, markup)
                 messages.append(
                     PendingTelegramMessage(
                         feed="st2",
                         event_type="removed",
                         dedupe_key=f"st2:removed:{ep_id}:{ts_key}",
-                        html_text=text,
+                        html_text=_truncate_html("\n".join(lines)),
+                        reply_markup=markup,
                     )
                 )
         else:
             syms = [str(item["symbol"]) for item in removed]
             href = f"{base}/watchlist?tab=st2"
-            text = _truncate_html(
-                "\n".join(
-                    [
-                        f"⚪ <b>-{len(removed)} ST2 Momentum Episodes Resolved [Beta]</b>",
-                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
-                        f'🔗 <a href="{html.escape(href, quote=True)}">Open ST2 Momentum</a>',
-                    ]
-                )
-            )
+            markup = _inline_buttons([[("Open ST2 Momentum ↗", href)]])
+            lines = [
+                f"⚪ <b>-{len(removed)} Resolved · ST2 Momentum</b>",
+                "<i>Beta</i>",
+                "",
+                f"<pre>{html.escape(_symbol_preview(syms, max_shown=6))}</pre>",
+            ]
+            _attach_fallback_link(lines, "Open ST2 Momentum", href, markup)
             messages.append(
                 PendingTelegramMessage(
                     feed="st2",
                     event_type="removed",
                     dedupe_key=f"st2:removed:summary:{len(removed)}:{ts_key}",
-                    html_text=text,
+                    html_text=_truncate_html("\n".join(lines)),
+                    reply_markup=markup,
                 )
             )
 
@@ -1202,31 +1267,25 @@ def build_status_digest_message(
     st2_rows_norm.sort(key=lambda r: str(r["symbol"]))
 
     lines: list[str] = [
-        f"📊 <b>ALFA TERMINAL · {interval_hours}H Status Digest</b>",
+        f"<b>ALFA TERMINAL · {interval_hours}H DIGEST</b>",
         f"<i>{html.escape(stamp)}</i>",
         "",
-        f"🎯 <b>5/5 Live Radar ({len(radar_map)})</b>",
+        f"<b>5/5 LIVE RADAR ({len(radar_map)})</b>",
     ]
     if not radar_map:
-        lines.append("<i>None currently qualified.</i>")
+        lines.append("<i>None qualified.</i>")
     else:
-        radar_card: list[str] = []
+        radar_rows: list[str] = []
         shown_radar = list(radar_map.values())[:8]
         for item in shown_radar:
-            sym = str(item["symbol"])
-            dir_raw = str(item.get("direction") or "LONG").upper()
-            badge = _direction_badge(dir_raw)
-            href = f"{base}/?symbol={quote(sym, safe='')}"
-            head = [f'{badge} <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b> <code>{html.escape(dir_raw)}</code>']
-            if item.get("score"):
-                head.append(f"Score <b>{html.escape(str(item['score']))}</b>")
-            radar_card.append("  ·  ".join(head))
-            bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("t1"))
-            if bracket:
-                radar_card.append(f"    {bracket}")
+            side = "S" if str(item.get("direction") or "").upper() == "SHORT" else "L"
+            tkr = _short_ticker(str(item["symbol"]), max_len=11)
+            score_txt = str(item.get("score") or "--").rjust(4)
+            t1_txt = f"T1 {item['t1']}" if item.get("t1") else (f"E {item['entry']}" if item.get("entry") else "")
+            radar_rows.append(f"{side} {tkr:<11} {score_txt}  {t1_txt}".rstrip())
         if len(radar_map) > len(shown_radar):
-            radar_card.append(f"<i>+{len(radar_map) - len(shown_radar)} more on Radar</i>")
-        lines.append(f"<blockquote>{chr(10).join(radar_card)}</blockquote>")
+            radar_rows.append(f"+{len(radar_map) - len(shown_radar)} more")
+        lines.append(f"<pre>{html.escape(chr(10).join(radar_rows))}</pre>")
 
     long_wl = [r for r in wl_rows_norm if r["direction"] != "SHORT"]
     short_wl = [r for r in wl_rows_norm if r["direction"] == "SHORT"]
@@ -1238,136 +1297,98 @@ def build_status_digest_message(
         if short_wl:
             split_parts.append(f"{len(short_wl)}S")
         if split_parts:
-            split_note = f"  <i>({' · '.join(split_parts)})</i>"
+            split_note = f"  <i>{' · '.join(split_parts)}</i>"
 
-    lines.extend(["", f"📋 <b>48h Auto-Watchlist ({len(wl_rows_norm)})</b>{split_note}"])
+    lines.extend(["", f"<b>48H WATCHLIST ({len(wl_rows_norm)})</b>{split_note}"])
     if not wl_rows_norm:
-        lines.append("<i>None currently active.</i>")
+        lines.append("<i>None active.</i>")
     else:
-        def _fmt_wl_row(item: Mapping[str, Any]) -> str:
-            sym = str(item["symbol"])
-            ep_id = str(item.get("episode_id") or "")
-            href = (
-                f"{base}/?watchlistEpisode={quote(ep_id, safe='')}"
-                if ep_id
-                else f"{base}/watchlist"
-            )
-            bullet = (
-                ("🔻" if item.get("direction") == "SHORT" else "🚀")
-                if item.get("breakout_touched")
-                else "•"
-            )
-            parts = [f'{bullet} <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
-            ret_str = item.get("ret_str")
-            if ret_str:
-                ret_num = item.get("ret_num")
-                if isinstance(ret_num, float) and ret_num > 0:
-                    parts.append(f"<b>{html.escape(str(ret_str))}</b>")
-                else:
-                    parts.append(html.escape(str(ret_str)))
-            if item.get("t1"):
-                parts.append(f"T1 <code>{html.escape(str(item['t1']))}</code>")
-            elif item.get("score_str"):
-                parts.append(f"Score <code>{html.escape(str(item['score_str']))}</code>")
-            return "  ·  ".join(parts)
+        wl_table: list[str] = []
+        has_triggered = False
 
-        wl_card: list[str] = []
-        extra_reserve = (360 if include_st2 else 0) + (420 if include_pbu else 0)
-        char_budget = MAX_TELEGRAM_TEXT_LEN - len("\n".join(lines)) - 380 - extra_reserve
+        def _fmt_wl_line(row: Mapping[str, Any]) -> str:
+            nonlocal has_triggered
+            tkr = _short_ticker(str(row["symbol"]), max_len=9)
+            if row.get("breakout_touched"):
+                has_triggered = True
+                label = f"{tkr} *"
+            else:
+                label = tkr
+            ret_txt = str(row.get("ret_str") or "--").rjust(7)
+            t1_txt = f"T1 {row['t1']}" if row.get("t1") else (f"Sc {row['score_str']}" if row.get("score_str") else "")
+            return f"{label:<11} {ret_txt}  {t1_txt}".rstrip()
+
         shown_count = 0
-
-        def _append_group(title: str, rows: list[dict[str, Any]]) -> None:
-            nonlocal char_budget, shown_count
-            if not rows or char_budget < 80:
-                return
-            if wl_card:
-                wl_card.append("")
-                char_budget -= 1
-            wl_card.append(title)
-            char_budget -= len(title) + 1
-            for row in rows:
-                if shown_count >= 20:
+        if long_wl:
+            wl_table.append("LONG")
+            for row in long_wl:
+                if shown_count >= 18:
                     break
-                line = _fmt_wl_row(row)
-                if len(line) + 1 > char_budget:
-                    break
-                wl_card.append(line)
-                char_budget -= len(line) + 1
+                wl_table.append(_fmt_wl_line(row))
                 shown_count += 1
-
-        _append_group(f"🟢 <b>LONG ({len(long_wl)})</b>", long_wl)
-        _append_group(f"🔴 <b>SHORT ({len(short_wl)})</b>", short_wl)
+        if short_wl and shown_count < 18:
+            if wl_table:
+                wl_table.append("")
+            wl_table.append("SHORT")
+            for row in short_wl:
+                if shown_count >= 18:
+                    break
+                wl_table.append(_fmt_wl_line(row))
+                shown_count += 1
         if len(wl_rows_norm) > shown_count:
-            wl_card.append(f"<i>+{len(wl_rows_norm) - shown_count} more on Auto-Watchlist</i>")
-        lines.append(f"<blockquote>{chr(10).join(wl_card)}</blockquote>")
+            wl_table.append(f"+{len(wl_rows_norm) - shown_count} more")
+        lines.append(f"<pre>{html.escape(chr(10).join(wl_table))}</pre>")
+        if has_triggered:
+            lines.append("<i>* trigger crossed</i>")
 
-    footer_links = [
-        f'<a href="{html.escape(base + "/", quote=True)}">Open Radar</a>',
-        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Auto-Watchlist</a>',
+    btn_row_1: list[tuple[str, str]] = [
+        ("Radar ↗", f"{base}/"),
+        ("Watchlist ↗", f"{base}/watchlist"),
     ]
+    btn_row_2: list[tuple[str, str]] = []
     if include_st2:
-        lines.extend(["", f"⚡ <b>ST2 Momentum [Beta] ({len(st2_rows_norm)})</b>"])
+        lines.extend(["", f"<b>ST2 MOMENTUM · BETA ({len(st2_rows_norm)})</b>"])
         if not st2_rows_norm:
-            lines.append("<i>None currently active.</i>")
+            lines.append("<i>None active.</i>")
         else:
-            st2_card: list[str] = []
+            st2_table: list[str] = []
             shown_st2 = st2_rows_norm[:6]
             for item in shown_st2:
-                sym = str(item["symbol"])
-                ep_id = str(item.get("episode_id") or "")
-                href = f"{base}/?st2Episode={quote(ep_id, safe='')}" if ep_id else f"{base}/watchlist?tab=st2"
-                parts = [f'🟢 <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
-                ret_str = item.get("ret_str")
-                if ret_str:
-                    ret_num = item.get("ret_num")
-                    if isinstance(ret_num, float) and ret_num > 0:
-                        parts.append(f"<b>{html.escape(str(ret_str))}</b>")
-                    else:
-                        parts.append(html.escape(str(ret_str)))
-                if item.get("target"):
-                    parts.append(f"T1 <code>{html.escape(str(item['target']))}</code>")
-                elif item.get("entry"):
-                    parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
-                st2_card.append("  ·  ".join(parts))
+                tkr = _short_ticker(str(item["symbol"]), max_len=9)
+                ret_txt = str(item.get("ret_str") or "--").rjust(7)
+                t1_txt = f"T1 {item['target']}" if item.get("target") else (f"E {item['entry']}" if item.get("entry") else "")
+                st2_table.append(f"L {tkr:<9} {ret_txt}  {t1_txt}".rstrip())
             if len(st2_rows_norm) > len(shown_st2):
-                st2_card.append(f"<i>+{len(st2_rows_norm) - len(shown_st2)} more active ST2</i>")
-            lines.append(f"<blockquote>{chr(10).join(st2_card)}</blockquote>")
-        footer_links.append(
-            f'<a href="{html.escape(base + "/watchlist?tab=st2", quote=True)}">ST2 Momentum</a>'
-        )
+                st2_table.append(f"+{len(st2_rows_norm) - len(shown_st2)} more")
+            lines.append(f"<pre>{html.escape(chr(10).join(st2_table))}</pre>")
+        btn_row_2.append(("ST2 Momentum ↗", f"{base}/watchlist?tab=st2"))
+
     if include_pbu:
-        lines.extend(["", f"🕵️ <b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
+        lines.extend(["", f"<b>PBU SHORTS · SHADOW ({len(pbu_rows_norm)})</b>"])
         if not pbu_rows_norm:
-            lines.append("<i>None currently watching.</i>")
+            lines.append("<i>None watching.</i>")
         else:
-            pbu_card: list[str] = []
+            pbu_table: list[str] = []
             shown_pbu = pbu_rows_norm[:8]
             for item in shown_pbu:
-                sym = str(item["symbol"])
-                ep_id = str(item.get("episode_id") or "")
-                href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}" if ep_id else f"{base}/watchlist?tab=shadow"
-                parts = [f'🔴 <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
-                if item.get("r_str"):
-                    parts.append(html.escape(str(item["r_str"])))
-                elif item.get("ret_str"):
-                    ret_num = item.get("ret_num")
-                    if isinstance(ret_num, float) and ret_num > 0:
-                        parts.append(f"<b>{html.escape(str(item['ret_str']))}</b>")
-                    else:
-                        parts.append(html.escape(str(item["ret_str"])))
-                if item.get("target"):
-                    parts.append(f"T1 <code>{html.escape(str(item['target']))}</code>")
-                elif item.get("entry"):
-                    parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
-                pbu_card.append("  ·  ".join(parts))
+                tkr = _short_ticker(str(item["symbol"]), max_len=9)
+                perf_txt = str(item.get("r_str") or item.get("ret_str") or "--").rjust(7)
+                t1_txt = f"T1 {item['target']}" if item.get("target") else (f"E {item['entry']}" if item.get("entry") else "")
+                pbu_table.append(f"S {tkr:<9} {perf_txt}  {t1_txt}".rstrip())
             if len(pbu_rows_norm) > len(shown_pbu):
-                pbu_card.append(f"<i>+{len(pbu_rows_norm) - len(shown_pbu)} more active PBU</i>")
-            lines.append(f"<blockquote>{chr(10).join(pbu_card)}</blockquote>")
-        footer_links.append(
-            f'<a href="{html.escape(base + "/watchlist?tab=shadow", quote=True)}">Shadow Shorts</a>'
-        )
+                pbu_table.append(f"+{len(pbu_rows_norm) - len(shown_pbu)} more")
+            lines.append(f"<pre>{html.escape(chr(10).join(pbu_table))}</pre>")
+        btn_row_2.append(("Shadow Shorts ↗", f"{base}/watchlist?tab=shadow"))
 
-    lines.extend(["", "🔗 " + "  ·  ".join(footer_links)])
+    btn_rows = [btn_row_1] + ([btn_row_2] if btn_row_2 else [])
+    markup = _inline_buttons(btn_rows)
+    if markup is None:
+        all_links = [
+            f'<a href="{html.escape(u, quote=True)}">{html.escape(lbl.replace(" ↗", ""))}</a>'
+            for row in btn_rows
+            for lbl, u in row
+        ]
+        lines.extend(["", "  ·  ".join(all_links)])
 
     return PendingTelegramMessage(
         feed="status_digest",
@@ -1375,6 +1396,7 @@ def build_status_digest_message(
         dedupe_key=f"status_digest:{bucket_id}",
         html_text=_truncate_html("\n".join(lines)),
         silent=silent,
+        reply_markup=markup,
     )
 
 
@@ -1914,7 +1936,9 @@ class TelegramAlertService:
                 break
 
             result = await self._send_one_message(
-                msg.html_text, disable_notification=msg.silent
+                msg.html_text,
+                disable_notification=msg.silent,
+                reply_markup=msg.reply_markup,
             )
             if result.ok:
                 await asyncio.to_thread(
@@ -1972,16 +1996,15 @@ class TelegramAlertService:
             return TelegramTestResult(ok=False, configured=True, error_code="rate_limited")
 
         base = self._settings.telegram_app_base_url.rstrip("/")
-        text = _truncate_html(
-            "\n".join(
-                [
-                    "<b>Atlas Telegram Alerts Active</b>",
-                    "Test alert from Alfa Terminal backend.",
-                    f'<a href="{html.escape(base + "/", quote=True)}">Open Alfa Terminal</a>',
-                ]
-            )
-        )
-        result = await self._send_one_message(text)
+        href = f"{base}/"
+        markup = _inline_buttons([[("Open Alfa Terminal ↗", href)]])
+        lines = [
+            "<b>ALFA TERMINAL · Alerts Active</b>",
+            "<i>Connection test from Atlas backend.</i>",
+        ]
+        _attach_fallback_link(lines, "Open Alfa Terminal", href, markup)
+        text = _truncate_html("\n".join(lines))
+        result = await self._send_one_message(text, reply_markup=markup)
         if result.ok:
             self._last_test_sent_at = self._now()
             return TelegramTestResult(
@@ -2020,7 +2043,11 @@ class TelegramAlertService:
             include_pbu=self._settings.telegram_include_pbu_active,
             include_st2=self._settings.telegram_include_st2,
         )
-        result = await self._send_one_message(msg.html_text, disable_notification=msg.silent)
+        result = await self._send_one_message(
+            msg.html_text,
+            disable_notification=msg.silent,
+            reply_markup=msg.reply_markup,
+        )
         if result.ok:
             return TelegramTestResult(
                 ok=True,
@@ -2040,6 +2067,7 @@ class TelegramAlertService:
         html_text: str,
         *,
         disable_notification: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> TelegramSendResult:
         token = self._settings.telegram_bot_token.get_secret_value().strip()
         chat_id = self._settings.telegram_chat_id.strip()
@@ -2073,6 +2101,8 @@ class TelegramAlertService:
             }
             if disable_notification:
                 body["disable_notification"] = True
+            if reply_markup is not None:
+                body["reply_markup"] = reply_markup
             if self._settings.telegram_message_thread_id is not None:
                 body["message_thread_id"] = self._settings.telegram_message_thread_id
 
