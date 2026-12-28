@@ -1,6 +1,10 @@
 "use client";
 
-import { isArmedOrRadarWatchEpisode } from "../lib/autoWatchLedger";
+import {
+  formatWatchlistGateBadge,
+  isArmedOrRadarWatchEpisode,
+  isTransientUnknownTelemetryEpisode,
+} from "../lib/autoWatchLedger";
 import {
   pbuBreakdownLevel,
   rankPbuWatchlistCards,
@@ -1707,8 +1711,11 @@ function CandidateSidebar({
 
   const renderWatchlistEpisodeCard = (ep: SidebarWatchlistEpisode) => {
     const isShort = ep.direction?.toLowerCase() === "short";
-    const isMonitoringOnly = ep.watchlist_readiness?.watch_stage === "MONITORING_ONLY";
-    const isPreIgnition = !isMonitoringOnly && (ep.radar_status_label === "PRE-IGNITION COIL" || ep.gates_passed === ep.gates_total);
+    const isUnknownTelemetry = isTransientUnknownTelemetryEpisode(ep);
+    const isMonitoringOnly =
+      isUnknownTelemetry || ep.watchlist_readiness?.watch_stage === "MONITORING_ONLY";
+    const isPreIgnition =
+      !isMonitoringOnly && (ep.radar_status_label === "PRE-IGNITION COIL" || ep.gates_passed === ep.gates_total);
     const isSelected = !selectedPbuId && !selectedPbuStageSymbol && !selectedSt2Id && ep.symbol.toUpperCase() === activeSymbol.toUpperCase();
     const livePx = livePrices?.[ep.symbol] ?? ep.last_price;
     const liveRet =
@@ -1774,7 +1781,7 @@ function CandidateSidebar({
                 border: `1px solid ${isPreIgnition ? "rgba(16, 185, 129, 0.35)" : "rgba(250, 204, 21, 0.35)"}`,
               }}
             >
-              <ShieldCheck size={10} /> {ep.gates_passed}/{ep.gates_total}
+              <ShieldCheck size={10} /> {formatWatchlistGateBadge(ep)}
             </span>
             {!isMonitoringOnly && ep.watchlist_readiness?.attention && (() => {
               const att = ep.watchlist_readiness.attention;

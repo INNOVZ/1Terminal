@@ -648,7 +648,10 @@ function RadarPageContent() {
       radar_status_label:
         ep.radar_status_label === "PRE-IGNITION COIL"
           ? "PRE-IGNITION COIL · WATCHLIST"
-          : `${ep.gates_passed}/${ep.gates_total} WATCHLIST · 48H`,
+          : ep.eviction_reason === "transient_unknown_telemetry_grace"
+            || ep.radar_status_label === "DATA GRACE WATCH"
+            ? "DATA GRACE · WATCHLIST"
+            : `${ep.gates_passed}/${ep.gates_total} WATCHLIST · 48H`,
       first_seen_at: ep.published_at,
       evaluated_at: ep.published_at,
       radar_signal: {
@@ -664,10 +667,16 @@ function RadarPageContent() {
               `Staged in ALFA v3.7.1 Pre-Ignition Watchlist (${ep.soft_gate_summary || "5/5 structural base coiled; awaiting kinetic trigger"}).`,
               "Automatically graduates onto 5/5 Actionable Radar once 15m/1h velocity and buyer absorption ignite.",
             ]
-          : [
-              `Promoted to 48h Potential Watchlist after leaving live 5/5 Radar (${ep.soft_gate_summary || ep.eviction_reason || "soft flow dip"}).`,
-              "All 4 structural gates remained intact; removed automatically upon Target 1, Stop Breach, 48h expiry, or 5/5 Radar re-entry.",
-            ],
+          : ep.eviction_reason === "transient_unknown_telemetry_grace"
+            || ep.radar_status_label === "DATA GRACE WATCH"
+            ? [
+                `Held privately in Data Grace Watch (${ep.soft_gate_summary || "fresh telemetry unavailable on last cycle"}).`,
+                "Gates are unverified (?/5) rather than failed; automatically re-verifies or evicts on the next hourly scan.",
+              ]
+            : [
+                `Promoted to 48h Potential Watchlist after leaving live 5/5 Radar (${ep.soft_gate_summary || ep.eviction_reason || "soft flow dip"}).`,
+                "All 4 structural gates remained intact; removed automatically upon Target 1, Stop Breach, 48h expiry, or 5/5 Radar re-entry.",
+              ],
       candles: [],
     };
 

@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import {
   filterActiveWatchEpisodes,
   filterResolvedEpisodes,
+  formatWatchlistGateBadge,
   isArmedOrRadarWatchEpisode,
+  isTransientUnknownTelemetryEpisode,
   isUntriggeredWatchlistCancellation,
   resolveOutcomeDisplay,
   resolveRadarLineage,
@@ -192,6 +194,46 @@ test("Phase 0 active Watchlist filter preserves thin-but-armed G2 coils and isol
   assert.deepEqual(
     filterActiveWatchEpisodes(activeFixtures, "ALL").map((e) => e.symbol),
     ["KAIAUSDT", "HYPEUSDT", "ENAUSDT", "KERNELUSDT", "TAOUSDT", "LEGACYUSDT"],
+  );
+});
+
+test("excludes transient unknown-telemetry grace episodes from Armed Watchlist and renders ?/5 instead of 0/5", () => {
+  const nightGrace = {
+    symbol: "NIGHTUSDT",
+    radar_presence: "EVICTED_FROM_RADAR",
+    eviction_reason: "transient_unknown_telemetry_grace",
+    radar_status_label: "DATA GRACE WATCH",
+    gates_passed: 0,
+    gates_total: 5,
+    checklist: Array.from({ length: 5 }, () => ({ status: "unknown", passed: false })),
+    watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", low_post_trigger_payoff: false },
+  };
+  const promArmed = {
+    symbol: "PROMUSDT",
+    radar_presence: "EVICTED_FROM_RADAR",
+    eviction_reason: "awaiting_kinetic_ignition",
+    radar_status_label: "PRE-IGNITION COIL",
+    gates_passed: 5,
+    gates_total: 5,
+    checklist: Array.from({ length: 5 }, () => ({ status: "passed", passed: true })),
+    watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", low_post_trigger_payoff: false },
+  };
+
+  assert.equal(isTransientUnknownTelemetryEpisode(nightGrace), true);
+  assert.equal(isArmedOrRadarWatchEpisode(nightGrace), false);
+  assert.equal(formatWatchlistGateBadge(nightGrace), "?/5");
+
+  assert.equal(isTransientUnknownTelemetryEpisode(promArmed), false);
+  assert.equal(isArmedOrRadarWatchEpisode(promArmed), true);
+  assert.equal(formatWatchlistGateBadge(promArmed), "5/5");
+
+  assert.deepEqual(
+    filterActiveWatchEpisodes([nightGrace, promArmed], "ARMED").map((e) => e.symbol),
+    ["PROMUSDT"],
+  );
+  assert.deepEqual(
+    filterActiveWatchEpisodes([nightGrace, promArmed], "MONITORING").map((e) => e.symbol),
+    ["NIGHTUSDT"],
   );
 });
 

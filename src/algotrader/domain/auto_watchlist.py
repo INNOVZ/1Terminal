@@ -359,7 +359,21 @@ class AutoWatchEpisode:
         blocker: str
         label: str
         stage: str = "MONITORING_ONLY"
-        if not is_long:
+        has_unknown_telemetry = (
+            self.eviction_reason == "transient_unknown_telemetry_grace"
+            or self.radar_status_label == "DATA GRACE WATCH"
+            or (
+                bool(self.checklist)
+                and all(
+                    isinstance(item, Mapping) and item.get("status") == "unknown"
+                    for item in self.checklist
+                )
+            )
+        )
+        if has_unknown_telemetry:
+            blocker = "telemetry_unavailable_grace"
+            label = "Telemetry unavailable · private data-grace watch (monitoring only)"
+        elif not is_long:
             blocker = "short_monitoring_only"
             label = "Short monitoring only (G2 applies to long coils)"
         elif self.graduation_count >= 1:

@@ -1099,6 +1099,53 @@ def test_transient_unknown_telemetry_grace_preserves_5_of_5_radar_and_recovers(t
     assert ep1.eviction_reason == "transient_unknown_telemetry_grace"
     assert ep1.unknown_telemetry_streak == 1
 
+    # Long G2 coil in transient unknown-telemetry grace must classify as MONITORING_ONLY
+    # (never ARMED_G2_CONFIRMATION while all 5 gates are unverified/unknown).
+    night_ep = AutoWatchEpisode(
+        episode_id="ep-night-grace",
+        symbol="NIGHTUSDT",
+        direction="long",
+        setup_label="COIL_SPRING_LONG",
+        execution_mode="RETEST_ACCUMULATION",
+        score=D("95.0"),
+        tick_size=D("0.00001"),
+        published_at=T0,
+        expires_at=T0 + timedelta(hours=48),
+        signal_price=D("0.03942"),
+        entry_price=D("0.03870"),
+        trigger_price=D("0.03954"),
+        stop_price=D("0.03613"),
+        target_1=D("0.04193"),
+        target_2=D("0.04503"),
+        target_3=None,
+        poc_price=D("0.03878"),
+        vah_price=D("0.04050"),
+        val_price=D("0.03720"),
+        status=AutoWatchStatus.WATCHLIST,
+        radar_presence=RadarPresence.EVICTED_FROM_RADAR,
+        radar_status_label="DATA GRACE WATCH",
+        eviction_reason="transient_unknown_telemetry_grace",
+        soft_gate_summary="Telemetry unavailable (1/1); monitoring privately",
+        checklist=tuple(unk_cl),
+        last_price=D("0.03864"),
+        last_observed_price=D("0.03864"),
+        was_promoted_to_watchlist=True,
+        unknown_telemetry_streak=1,
+    )
+    wr_grace = night_ep.watchlist_readiness(now=T0 + timedelta(hours=12))
+    assert wr_grace["watch_stage"] == "MONITORING_ONLY"
+    assert wr_grace["readiness_blocker"] == "telemetry_unavailable_grace"
+
+    night_restored = replace(
+        night_ep,
+        radar_status_label="PRE-IGNITION COIL",
+        eviction_reason="awaiting_kinetic_ignition",
+        soft_gate_summary="retest_wait_routed_to_watchlist(va6=0.90)",
+        checklist=tuple(_five_pass_checklist()),
+        unknown_telemetry_streak=0,
+    )
+    assert night_restored.watchlist_readiness(now=T0 + timedelta(hours=13))["watch_stage"] == "ARMED_G2_CONFIRMATION"
+
     # Persist through SQLite and confirm streak survives reload
     with svc._lock, svc._get_connection() as conn:
         svc._upsert_episode_locked(conn, ep1)

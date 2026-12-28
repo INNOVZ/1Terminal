@@ -18,22 +18,59 @@ export type ActiveWatchFilter = "ARMED" | "ALL" | "MONITORING";
 
 export interface ActiveWatchEpisodeLike {
   radar_presence: string;
+  eviction_reason?: string | null;
+  radar_status_label?: string | null;
+  gates_passed?: number | null;
+  gates_total?: number | null;
+  checklist?: readonly { status?: string | null; passed?: boolean | null }[] | null;
   watchlist_readiness?: {
     watch_stage?: string | null;
+    readiness_blocker?: string | null;
     low_post_trigger_payoff?: boolean | null;
   } | null;
+}
+
+export function isTransientUnknownTelemetryEpisode(ep: ActiveWatchEpisodeLike): boolean {
+  if (ep.radar_presence === "ON_RADAR") {
+    return false;
+  }
+  if (
+    ep.eviction_reason === "transient_unknown_telemetry_grace"
+    || ep.radar_status_label === "DATA GRACE WATCH"
+    || ep.watchlist_readiness?.readiness_blocker === "telemetry_unavailable_grace"
+  ) {
+    return true;
+  }
+  const checklist = ep.checklist;
+  return Boolean(
+    checklist
+      && checklist.length > 0
+      && checklist.every((item) => item?.status === "unknown"),
+  );
+}
+
+export function formatWatchlistGateBadge(ep: ActiveWatchEpisodeLike): string {
+  const total = ep.gates_total ?? 5;
+  if (isTransientUnknownTelemetryEpisode(ep)) {
+    return `?/${total}`;
+  }
+  return `${ep.gates_passed ?? 0}/${total}`;
 }
 
 /**
  * Display-only Watchlist view classifier (Phase 0):
  * Keeps live 5/5 Radar episodes and ALL Armed G2 coils visible by default —
  * explicitly preserving thin-staging-payoff G2 coils that remain Scout-eligible —
- * while routing non-G2 Monitoring-Only cards to the secondary Monitoring tab.
+ * while routing non-G2 Monitoring-Only cards (and transient unknown-telemetry grace holds)
+ * to the secondary Monitoring tab.
  * Never alters backend admission, Scout eligibility, or 5/5 gates.
  */
 export function isArmedOrRadarWatchEpisode(ep: ActiveWatchEpisodeLike): boolean {
   if (ep.radar_presence === "ON_RADAR") {
     return true;
+  }
+  if (isTransientUnknownTelemetryEpisode(ep)) {
+    return false;
   }
   const readiness = ep.watchlist_readiness;
   if (!readiness || !readiness.watch_stage) {
