@@ -925,6 +925,28 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     async def _pbu_provider() -> dict[str, Any]:
         return pbu_payload
 
+    st2_payload: dict[str, Any] = {
+        "active": [
+            {
+                "episode_id": "ranked-st2-observer-v2:rs6:62445:ARXUSDT",
+                "symbol": "ARXUSDT",
+                "direction": "long",
+                "status": "ACTIVE",
+                "expires_at": "2026-12-11T08:01:00+00:00",
+                "entry_price": 0.2077,
+                "stop_price": 0.1972,
+                "target_price": 0.2234,
+                "rs6_pp": 9.09,
+                "return_6h_pct": 7.28,
+                "current_return_pct": 2.15,
+            }
+        ],
+        "resolved": [],
+    }
+
+    async def _st2_provider() -> dict[str, Any]:
+        return st2_payload
+
     settings = Settings(
         state_db_path=db,
         telegram_alerts_enabled=True,
@@ -940,6 +962,7 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
         store,
         radar_watchlist_provider=_rw_provider,
         pbu_provider=_pbu_provider,
+        st2_provider=_st2_provider,
         http_client=_mock_client(_ok_transport),
         now_fn=lambda: now,
     )
@@ -965,16 +988,15 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
     assert "https://alfaterminal.online/?watchlistEpisode=ep-1" in digest_text
     assert "CTUSDT" in digest_text and "+3.40%" in digest_text
     assert "SHORT (1)" in digest_text
-    # By default (telegram_include_pbu_active=False), PBU Shadow Research is omitted from digest and alerts
-    assert "PBU Shorts" not in digest_text
-    assert "Shadow Shorts" not in digest_text
-    assert "MEMEUSDT" not in digest_text
-
-    # PBU mutations with default settings emit ZERO alerts and do not call PBU provider
-    pbu_payload["active"] = []
-    svc.notify_pbu()
-    assert await svc.process_once() == 0
-    assert len(sent_payloads) == 1
+    # By default (telegram_include_pbu_active=True, telegram_include_st2=True), both appear in digest
+    assert "ST2 Momentum [Beta] (1)" in digest_text
+    assert "https://alfaterminal.online/?st2Episode=ranked-st2-observer-v2%3Ars6%3A62445%3AARXUSDT" in digest_text
+    assert "ARXUSDT" in digest_text and "+2.15%" in digest_text
+    assert "PBU Shorts [Shadow Research] (1)" in digest_text
+    assert "https://alfaterminal.online/?pbuEpisode=pbu-1" in digest_text
+    assert "MEMEUSDT" in digest_text and "+0.65R" in digest_text
+    assert "https://alfaterminal.online/watchlist?tab=st2" in digest_text
+    assert "https://alfaterminal.online/watchlist?tab=shadow" in digest_text
 
     # 08:16 UTC (same 4H bucket, e.g. 15m Scout or restart): ZERO duplicate digest!
     now = datetime(2026, 12, 10, 8, 16, tzinfo=UTC)
@@ -983,6 +1005,7 @@ async def test_4h_status_digest_alignment_dedup_silent_flag_and_migration(tmp_pa
         TelegramAlertStore(db),
         radar_watchlist_provider=_rw_provider,
         pbu_provider=_pbu_provider,
+        st2_provider=_st2_provider,
         http_client=_mock_client(_ok_transport),
         now_fn=lambda: now,
     )
@@ -1202,3 +1225,119 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
     assert await portal._refresh_auto_watchlist_on_15m_tick(fake_rt) is True  # type: ignore[arg-type]
     assert refresh_calls == 1
     assert wl_signals == 1
+
+
+@pytest.mark.asyncio
+async def test_st2_momentum_alerts_outcomes_opt_out_and_archive_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    db = tmp_path / "telegram_st2.sqlite3"
+    now = datetime(2026, 12, 28, 0, 2, tzinfo=UTC)
+    sent: list[str] = []
+
+    def _ok_transport(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 700 + len(sent)}})
+
+    st2_payload: dict[str, Any] = {
+        "active": [],
+        "resolved": [],
+    }
+
+    async def _st2_provider() -> dict[str, Any]:
+        return st2_payload
+
+    svc = TelegramAlertService(
+        _make_settings(db),
+        TelegramAlertStore(db),
+        st2_provider=_st2_provider,
+        http_client=_mock_client(_ok_transport),
+        now_fn=lambda: now,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+    )
+
+    # 1. Seed silently
+    svc.notify_st2()
+    assert await svc.process_once() == 0
+    assert sent == []
+
+    # 2. New ST2 pick arrives -> instant ST2 Momentum [Beta] card with ?st2Episode= link
+    now += timedelta(hours=8)
+    ep_id = "ranked-st2-observer-v2:rs6:62445:ARXUSDT"
+    st2_payload["active"] = [
+        {
+            "episode_id": ep_id,
+            "symbol": "ARXUSDT",
+            "direction": "long",
+            "status": "ACTIVE",
+            "expires_at": (now + timedelta(hours=24)).isoformat(),
+            "entry_price": 0.2077,
+            "stop_price": 0.1972,
+            "target_price": 0.2234,
+            "rs6_pp": 9.09,
+            "return_6h_pct": 7.28,
+            "current_return_pct": 0.0,
+        }
+    ]
+    svc.notify_st2()
+    assert await svc.process_once() == 1
+    assert "+ ST2 Momentum [Beta] · ARXUSDT LONG" in sent[-1]
+    assert "+9.09pp" in sent[-1]
+    assert "?st2Episode=ranked-st2-observer-v2%3Ars6%3A62445%3AARXUSDT" in sent[-1]
+
+    # 3. Episode resolves via TARGET_REACHED -> outcome alert with % and R
+    now += timedelta(hours=4)
+    st2_payload["active"] = []
+    st2_payload["resolved"] = [
+        {
+            "episode_id": ep_id,
+            "symbol": "ARXUSDT",
+            "direction": "long",
+            "status": "TARGET_REACHED",
+            "resolved_return_pct": 7.56,
+            "realized_net_r": 1.46,
+        }
+    ]
+    svc.notify_st2()
+    assert await svc.process_once() == 1
+    assert "- ST2 Momentum [Beta] · ARXUSDT LONG" in sent[-1]
+    assert "TARGET REACHED" in sent[-1]
+    assert "+7.56%" in sent[-1] and "+1.46R" in sent[-1]
+
+    # 4. Explicit opt-out (telegram_include_st2=False) suppresses ST2 alerts cleanly
+    opt_out_svc = TelegramAlertService(
+        Settings(
+            state_db_path=tmp_path / "opt_out.sqlite3",
+            telegram_alerts_enabled=True,
+            telegram_bot_token=SecretStr(SECRET_TOKEN),
+            telegram_chat_id="123456789",
+            telegram_include_st2=False,
+            telegram_include_pbu_active=False,
+        ),
+        TelegramAlertStore(tmp_path / "opt_out.sqlite3"),
+        st2_provider=_st2_provider,
+        http_client=_mock_client(_ok_transport),
+        now_fn=lambda: now,
+    )
+    opt_out_svc.notify_st2()
+    assert opt_out_svc._dirty_st2 is False
+
+    # 5. Portal archive observer signals Telegram ST2 right after observing a scan
+    st2_signals = 0
+
+    class _FakeSt2Svc:
+        def observe_archived_scan(self, _archive_dir: Path, _scan_id: str) -> dict[str, Any]:
+            return {"status": "observed"}
+
+    def _record_st2_signal() -> None:
+        nonlocal st2_signals
+        st2_signals += 1
+
+    fake_rt = SimpleNamespace(settings=SimpleNamespace(research_archive_dir=tmp_path))
+    monkeypatch.setattr(portal, "_get_st2_shadow_service", lambda _rt=None: _FakeSt2Svc())
+    monkeypatch.setattr(portal, "_signal_telegram_st2", _record_st2_signal)
+    await portal._observe_st2_shadow_from_archive(fake_rt, "scan-st2-1")  # type: ignore[arg-type]
+    assert st2_signals == 1

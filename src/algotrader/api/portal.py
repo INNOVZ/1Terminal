@@ -333,6 +333,11 @@ async def _read_pbu_for_telegram() -> dict[str, Any] | None:
     return await asyncio.to_thread(service.snapshot)
 
 
+async def _read_st2_for_telegram() -> dict[str, Any] | None:
+    service = await asyncio.to_thread(_get_st2_shadow_service, _shared_runtime)
+    return await asyncio.to_thread(service.build_momentum_feed, days=14, limit=50)
+
+
 def _get_telegram_alert_service(settings: Settings | None = None) -> TelegramAlertService:
     global _telegram_alert_service
     active_settings = (
@@ -353,6 +358,7 @@ def _get_telegram_alert_service(settings: Settings | None = None) -> TelegramAle
                 TelegramAlertStore(db_path),
                 radar_watchlist_provider=_read_radar_and_watchlist_for_telegram,
                 pbu_provider=_read_pbu_for_telegram,
+                st2_provider=_read_st2_for_telegram,
             )
         return _telegram_alert_service
 
@@ -387,6 +393,11 @@ def _signal_telegram_watchlist() -> None:
 def _signal_telegram_pbu() -> None:
     if _telegram_alert_service is not None:
         _telegram_alert_service.notify_pbu()
+
+
+def _signal_telegram_st2() -> None:
+    if _telegram_alert_service is not None:
+        _telegram_alert_service.notify_st2()
 
 
 async def _run_pbu_watch_cycle() -> dict[str, Any]:
@@ -821,6 +832,7 @@ async def _observe_st2_shadow_from_archive(runtime: Runtime, scan_id: str) -> No
                 ),
                 timeout=15.0,
             )
+            _signal_telegram_st2()
 
 
 async def _do_crypto_screen(

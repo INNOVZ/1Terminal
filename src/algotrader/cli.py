@@ -196,12 +196,18 @@ def _research_command(args: argparse.Namespace) -> int:
 
 async def _load_digest_preview_inputs(
     settings: object,
-) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
     import httpx
 
     from algotrader.api import portal
 
-    include_pbu = bool(getattr(settings, "telegram_include_pbu_active", False))
+    include_pbu = bool(getattr(settings, "telegram_include_pbu_active", True))
+    include_st2 = bool(getattr(settings, "telegram_include_st2", True))
     try:
         async with httpx.AsyncClient(base_url="http://127.0.0.1:8000", timeout=10.0) as client:
             radar_resp = await client.get("/api/screener/live")
@@ -221,14 +227,23 @@ async def _load_digest_preview_inputs(
                 )
                 pbu_rows: list[dict[str, object]] = []
                 if include_pbu:
-                    pbu_resp = await client.get("/api/watchlist/pbu")
+                    pbu_resp = await client.get("/api/screener/pbu-watch")
                     if pbu_resp.status_code == 200:
                         pbu_data = pbu_resp.json()
                         if isinstance(pbu_data, dict) and pbu_data.get("enabled") is True:
                             pbu_rows = [
                                 r for r in pbu_data.get("active", []) if isinstance(r, dict)
                             ]
-                return opps, wl_rows, pbu_rows
+                st2_rows: list[dict[str, object]] = []
+                if include_st2:
+                    st2_resp = await client.get("/api/screener/st2-momentum")
+                    if st2_resp.status_code == 200:
+                        st2_data = st2_resp.json()
+                        if isinstance(st2_data, dict) and isinstance(st2_data.get("active"), list):
+                            st2_rows = [
+                                r for r in st2_data.get("active", []) if isinstance(r, dict)
+                            ]
+                return opps, wl_rows, pbu_rows, st2_rows
     except Exception:
         pass
 
@@ -267,7 +282,12 @@ async def _load_digest_preview_inputs(
         pbu_snap = await portal._read_pbu_for_telegram()
         if isinstance(pbu_snap, dict) and pbu_snap.get("enabled") is True:
             pbu_rows = [r for r in pbu_snap.get("active", []) if isinstance(r, dict)]
-    return opps, wl_rows, pbu_rows
+    st2_rows = []
+    if include_st2:
+        st2_snap = await portal._read_st2_for_telegram()
+        if isinstance(st2_snap, dict) and isinstance(st2_snap.get("active"), list):
+            st2_rows = [r for r in st2_snap.get("active", []) if isinstance(r, dict)]
+    return opps, wl_rows, pbu_rows, st2_rows
 
 
 async def _telegram_test(*, digest: bool = False) -> int:
@@ -278,11 +298,12 @@ async def _telegram_test(*, digest: bool = False) -> int:
     service = TelegramAlertService(settings, TelegramAlertStore(settings.state_db_path))
     try:
         if digest:
-            opps, wl_rows, pbu_rows = await _load_digest_preview_inputs(settings)
+            opps, wl_rows, pbu_rows, st2_rows = await _load_digest_preview_inputs(settings)
             result = await service.send_status_digest_preview(
                 radar_opportunities=opps,
                 watchlist_rows=wl_rows,
                 pbu_active_rows=pbu_rows,
+                st2_active_rows=st2_rows,
             )
         else:
             result = await service.send_test_message()

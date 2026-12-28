@@ -265,9 +265,51 @@ def canonicalize_pbu_active_baseline(active_rows: Sequence[Mapping[str, Any]]) -
             "episode_id": ep_id,
             "symbol": sym,
             "track": str(row.get("track") or "").strip(),
+            "tier": str(row.get("conviction_tier") or "").strip(),
             "entry": _fmt_price(row.get("entry_price")),
             "stop": _fmt_price(row.get("stop_price")),
             "target": _fmt_price(row.get("target_price")),
+        }
+    return out
+
+
+def canonicalize_st2_baseline(
+    active_rows: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build canonical ST2 Momentum (Beta) active baseline keyed by episode_id."""
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    out: dict[str, dict[str, Any]] = {}
+    for row in active_rows:
+        if str(row.get("status") or "").strip().upper() != "ACTIVE":
+            continue
+        ep_id = str(row.get("episode_id") or "").strip()
+        sym = _normalize_symbol(row.get("symbol"))
+        if not ep_id or sym is None or ep_id in out:
+            continue
+        exp = _parse_iso(row.get("expires_at"))
+        if exp is not None and exp <= ref_now:
+            continue
+        rs6_raw = row.get("rs6_pp")
+        rs6_str: str | None = None
+        if rs6_raw is not None and rs6_raw != "":
+            try:
+                rs6_num = float(rs6_raw)
+                if math.isfinite(rs6_num):
+                    rs6_str = f"{rs6_num:+.2f}pp"
+            except (TypeError, ValueError):
+                rs6_str = None
+        out[ep_id] = {
+            "episode_id": ep_id,
+            "symbol": sym,
+            "direction": str(row.get("direction") or "long").strip().upper(),
+            "entry": _fmt_price(row.get("entry_price")),
+            "stop": _fmt_price(row.get("stop_price")),
+            "target": _fmt_price(row.get("target_price")),
+            "rs6_pp": rs6_str,
+            "ret_6h": _fmt_pct(row.get("return_6h_pct")),
+            "ret": _fmt_pct(row.get("current_return_pct")),
         }
     return out
 
@@ -707,16 +749,21 @@ def build_pbu_active_messages(
             for item in added:
                 sym = str(item["symbol"])
                 ep_id = str(item["episode_id"])
-                track = html.escape(str(item.get("track") or "pbu_short").replace("_", " "))
-                lines = [
-                    f"<b>+ PBU Short [Shadow Research] · {html.escape(sym)}</b>",
-                    f"Active shadow enrollment ({track})",
+                track = html.escape(_fmt_setup_label(item.get("track"), "PBU Short").replace("_", " "))
+                tier = str(item.get("tier") or "").replace("_", " ").strip().upper()
+                card_lines = [
+                    f"<b>Track:</b> {track}"
+                    + (f"  ·  <code>{html.escape(tier)}</code>" if tier else ""),
                 ]
                 bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("target"))
                 if bracket:
-                    lines.append(bracket)
+                    card_lines.append(bracket)
                 href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
-                lines.append(f'<a href="{html.escape(href, quote=True)}">Open PBU episode</a>')
+                lines = [
+                    f"🕵️ 🔴 <b>+ PBU Short [Shadow Research] · {html.escape(sym)}</b>",
+                    f"<blockquote>{chr(10).join(card_lines)}</blockquote>",
+                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} PBU episode</a>',
+                ]
                 messages.append(
                     PendingTelegramMessage(
                         feed="pbu_active",
@@ -731,9 +778,9 @@ def build_pbu_active_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>+{len(added)} PBU Shorts Enrolled [Shadow Research]</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                        f"🕵️ <b>+{len(added)} PBU Shorts Enrolled [Shadow Research]</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
                     ]
                 )
             )
@@ -752,21 +799,25 @@ def build_pbu_active_messages(
                 sym = str(item["symbol"])
                 ep_id = str(item["episode_id"])
                 resolved = resolved_by_id.get(ep_id)
+                icon = "⚪"
                 detail = "Shadow short episode resolved."
                 if resolved is not None:
                     state = str(resolved.get("state") or "").replace("_", " ").strip()
                     r_val = _fmt_r(resolved.get("realized_r"))
-                    if state and r_val:
-                        detail = f"Outcome: <b>{html.escape(state)}</b> ({html.escape(r_val)})"
+                    ret_val = _fmt_pct(resolved.get("resolved_return_pct"))
+                    icon = _outcome_icon(state)
+                    metrics = " · ".join(p for p in (ret_val, r_val) if p)
+                    if state and metrics:
+                        detail = f"<b>Outcome:</b> {html.escape(state)} (<b>{html.escape(metrics)}</b>)"
                     elif state:
-                        detail = f"Outcome: <b>{html.escape(state)}</b>"
+                        detail = f"<b>Outcome:</b> {html.escape(state)}"
                 href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}"
                 text = _truncate_html(
                     "\n".join(
                         [
-                            f"<b>- PBU Short [Shadow Research] · {html.escape(sym)}</b>",
-                            detail,
-                            f'<a href="{html.escape(href, quote=True)}">Review PBU episode</a>',
+                            f"{icon} <b>- PBU Short [Shadow Research] · {html.escape(sym)}</b>",
+                            f"<blockquote>{detail}</blockquote>",
+                            f'🔗 <a href="{html.escape(href, quote=True)}">Review {html.escape(sym)} PBU episode</a>',
                         ]
                     )
                 )
@@ -784,9 +835,9 @@ def build_pbu_active_messages(
             text = _truncate_html(
                 "\n".join(
                     [
-                        f"<b>-{len(removed)} PBU Shorts Resolved [Shadow Research]</b>",
-                        _symbol_preview(syms),
-                        f'<a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
+                        f"⚪ <b>-{len(removed)} PBU Shorts Resolved [Shadow Research]</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open Shadow Shorts</a>',
                     ]
                 )
             )
@@ -795,6 +846,135 @@ def build_pbu_active_messages(
                     feed="pbu_active",
                     event_type="removed",
                     dedupe_key=f"pbu_active:removed:summary:{len(removed)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    return messages
+
+
+def build_st2_messages(
+    prev: Mapping[str, Any],
+    curr: Mapping[str, Any],
+    *,
+    resolved_by_id: Mapping[str, Mapping[str, Any]],
+    app_base_url: str,
+    now: datetime,
+) -> list[PendingTelegramMessage]:
+    base = app_base_url.rstrip("/")
+    ts_key = int(now.timestamp())
+    added = [curr[k] for k in sorted(curr.keys()) if k not in prev and isinstance(curr[k], dict)]
+    removed = [prev[k] for k in sorted(prev.keys()) if k not in curr and isinstance(prev[k], dict)]
+    messages: list[PendingTelegramMessage] = []
+
+    if added:
+        if len(added) <= BURST_INDIVIDUAL_LIMIT:
+            for item in added:
+                sym = str(item["symbol"])
+                ep_id = str(item["episode_id"])
+                direction = html.escape(str(item.get("direction") or "LONG").upper())
+                meta_parts: list[str] = []
+                if item.get("rs6_pp"):
+                    meta_parts.append(f"<b>RS6</b> <code>{html.escape(str(item['rs6_pp']))}</code>")
+                if item.get("ret_6h"):
+                    meta_parts.append(f"<b>6h</b> <code>{html.escape(str(item['ret_6h']))}</code>")
+                st2_card: list[str] = []
+                if meta_parts:
+                    st2_card.append("  ·  ".join(meta_parts))
+                bracket = _bracket_line(item.get("entry"), item.get("stop"), item.get("target"))
+                if bracket:
+                    st2_card.append(bracket)
+                if not st2_card:
+                    st2_card.append("ST2 Relative-Strength Momentum pick.")
+                href = f"{base}/?st2Episode={quote(ep_id, safe='')}"
+                lines = [
+                    f"⚡ 🟢 <b>+ ST2 Momentum [Beta] · {html.escape(sym)} {direction}</b>",
+                    f"<blockquote>{chr(10).join(st2_card)}</blockquote>",
+                    f'🔗 <a href="{html.escape(href, quote=True)}">Open {html.escape(sym)} ST2 episode</a>',
+                ]
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="st2",
+                        event_type="added",
+                        dedupe_key=f"st2:added:{ep_id}:{ts_key}",
+                        html_text=_truncate_html("\n".join(lines)),
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in added]
+            href = f"{base}/watchlist?tab=st2"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"⚡ <b>+{len(added)} Added to ST2 Momentum [Beta]</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open ST2 Momentum</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="st2",
+                    event_type="added",
+                    dedupe_key=f"st2:added:summary:{len(added)}:{ts_key}",
+                    html_text=text,
+                )
+            )
+
+    if removed:
+        if len(removed) <= BURST_INDIVIDUAL_LIMIT:
+            for item in removed:
+                sym = str(item["symbol"])
+                ep_id = str(item["episode_id"])
+                direction = html.escape(str(item.get("direction") or "LONG").upper())
+                resolved = resolved_by_id.get(ep_id)
+                icon = "⚪"
+                detail = "ST2 Momentum episode resolved."
+                if resolved is not None:
+                    status = str(resolved.get("status") or "").replace("_", " ").strip()
+                    ret_val = _fmt_pct(resolved.get("resolved_return_pct"))
+                    r_val = _fmt_r(resolved.get("realized_net_r"))
+                    icon = _outcome_icon(status)
+                    metrics = " · ".join(p for p in (ret_val, r_val) if p)
+                    if status and metrics:
+                        detail = f"<b>Outcome:</b> {html.escape(status)} (<b>{html.escape(metrics)}</b>)"
+                    elif status:
+                        detail = f"<b>Outcome:</b> {html.escape(status)}"
+                href = f"{base}/?st2Episode={quote(ep_id, safe='')}"
+                text = _truncate_html(
+                    "\n".join(
+                        [
+                            f"{icon} <b>- ST2 Momentum [Beta] · {html.escape(sym)} {direction}</b>",
+                            f"<blockquote>{detail}</blockquote>",
+                            f'🔗 <a href="{html.escape(href, quote=True)}">Review {html.escape(sym)} ST2 episode</a>',
+                        ]
+                    )
+                )
+                messages.append(
+                    PendingTelegramMessage(
+                        feed="st2",
+                        event_type="removed",
+                        dedupe_key=f"st2:removed:{ep_id}:{ts_key}",
+                        html_text=text,
+                    )
+                )
+        else:
+            syms = [str(item["symbol"]) for item in removed]
+            href = f"{base}/watchlist?tab=st2"
+            text = _truncate_html(
+                "\n".join(
+                    [
+                        f"⚪ <b>-{len(removed)} ST2 Momentum Episodes Resolved [Beta]</b>",
+                        f"<blockquote>{_symbol_preview(syms)}</blockquote>",
+                        f'🔗 <a href="{html.escape(href, quote=True)}">Open ST2 Momentum</a>',
+                    ]
+                )
+            )
+            messages.append(
+                PendingTelegramMessage(
+                    feed="st2",
+                    event_type="removed",
+                    dedupe_key=f"st2:removed:summary:{len(removed)}:{ts_key}",
                     html_text=text,
                 )
             )
@@ -923,13 +1103,15 @@ def build_status_digest_message(
     radar_opportunities: Sequence[Mapping[str, Any]],
     watchlist_rows: Sequence[Mapping[str, Any]],
     pbu_active_rows: Sequence[Mapping[str, Any]] = (),
+    st2_active_rows: Sequence[Mapping[str, Any]] = (),
     interval_hours: int,
     app_base_url: str,
     now: datetime,
     silent: bool = True,
     include_pbu: bool = False,
+    include_st2: bool = False,
 ) -> PendingTelegramMessage:
-    """Format a structured periodic status digest of live Radar and Auto-Watchlist (and optional PBU)."""
+    """Format a structured periodic status digest of live Radar, Watchlist, ST2, and PBU."""
     base = app_base_url.rstrip("/")
     utc_now = now.astimezone(UTC)
     bucket_id = status_digest_bucket_id(utc_now, interval_hours)
@@ -976,15 +1158,48 @@ def build_status_digest_message(
         if ep_id not in pbu_map:
             continue
         item = pbu_map[ep_id]
+        ret_raw = row.get("current_return_pct")
+        try:
+            pbu_ret_num = float(ret_raw) if ret_raw is not None and ret_raw != "" else None
+        except (TypeError, ValueError):
+            pbu_ret_num = None
         pbu_rows_norm.append(
             {
                 "episode_id": ep_id,
                 "symbol": item["symbol"],
                 "entry": item.get("entry"),
+                "target": item.get("target"),
                 "r_str": _fmt_r(row.get("unrealized_r") if row.get("unrealized_r") is not None else row.get("current_r")),
+                "ret_num": pbu_ret_num,
+                "ret_str": _fmt_pct(ret_raw),
             }
         )
     pbu_rows_norm.sort(key=lambda r: str(r["symbol"]))
+
+    st2_map = canonicalize_st2_baseline(st2_active_rows, now=utc_now)
+    st2_rows_norm: list[dict[str, Any]] = []
+    for row in st2_active_rows:
+        ep_id = str(row.get("episode_id") or "").strip()
+        if ep_id not in st2_map:
+            continue
+        item = st2_map[ep_id]
+        ret_raw = row.get("current_return_pct")
+        try:
+            st2_ret_num = float(ret_raw) if ret_raw is not None and ret_raw != "" else None
+        except (TypeError, ValueError):
+            st2_ret_num = None
+        st2_rows_norm.append(
+            {
+                "episode_id": ep_id,
+                "symbol": item["symbol"],
+                "target": item.get("target"),
+                "entry": item.get("entry"),
+                "rs6_pp": item.get("rs6_pp"),
+                "ret_num": st2_ret_num,
+                "ret_str": item.get("ret"),
+            }
+        )
+    st2_rows_norm.sort(key=lambda r: str(r["symbol"]))
 
     lines: list[str] = [
         f"📊 <b>ALFA TERMINAL · {interval_hours}H Status Digest</b>",
@@ -1057,7 +1272,8 @@ def build_status_digest_message(
             return "  ·  ".join(parts)
 
         wl_card: list[str] = []
-        char_budget = MAX_TELEGRAM_TEXT_LEN - len("\n".join(lines)) - 420
+        extra_reserve = (360 if include_st2 else 0) + (420 if include_pbu else 0)
+        char_budget = MAX_TELEGRAM_TEXT_LEN - len("\n".join(lines)) - 380 - extra_reserve
         shown_count = 0
 
         def _append_group(title: str, rows: list[dict[str, Any]]) -> None:
@@ -1087,8 +1303,38 @@ def build_status_digest_message(
 
     footer_links = [
         f'<a href="{html.escape(base + "/", quote=True)}">Open Radar</a>',
-        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Open Auto-Watchlist</a>',
+        f'<a href="{html.escape(base + "/watchlist", quote=True)}">Auto-Watchlist</a>',
     ]
+    if include_st2:
+        lines.extend(["", f"⚡ <b>ST2 Momentum [Beta] ({len(st2_rows_norm)})</b>"])
+        if not st2_rows_norm:
+            lines.append("<i>None currently active.</i>")
+        else:
+            st2_card: list[str] = []
+            shown_st2 = st2_rows_norm[:6]
+            for item in shown_st2:
+                sym = str(item["symbol"])
+                ep_id = str(item.get("episode_id") or "")
+                href = f"{base}/?st2Episode={quote(ep_id, safe='')}" if ep_id else f"{base}/watchlist?tab=st2"
+                parts = [f'🟢 <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
+                ret_str = item.get("ret_str")
+                if ret_str:
+                    ret_num = item.get("ret_num")
+                    if isinstance(ret_num, float) and ret_num > 0:
+                        parts.append(f"<b>{html.escape(str(ret_str))}</b>")
+                    else:
+                        parts.append(html.escape(str(ret_str)))
+                if item.get("target"):
+                    parts.append(f"T1 <code>{html.escape(str(item['target']))}</code>")
+                elif item.get("entry"):
+                    parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
+                st2_card.append("  ·  ".join(parts))
+            if len(st2_rows_norm) > len(shown_st2):
+                st2_card.append(f"<i>+{len(st2_rows_norm) - len(shown_st2)} more active ST2</i>")
+            lines.append(f"<blockquote>{chr(10).join(st2_card)}</blockquote>")
+        footer_links.append(
+            f'<a href="{html.escape(base + "/watchlist?tab=st2", quote=True)}">ST2 Momentum</a>'
+        )
     if include_pbu:
         lines.extend(["", f"🕵️ <b>PBU Shorts [Shadow Research] ({len(pbu_rows_norm)})</b>"])
         if not pbu_rows_norm:
@@ -1100,10 +1346,18 @@ def build_status_digest_message(
                 sym = str(item["symbol"])
                 ep_id = str(item.get("episode_id") or "")
                 href = f"{base}/?pbuEpisode={quote(ep_id, safe='')}" if ep_id else f"{base}/watchlist?tab=shadow"
-                parts = [f'• <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
+                parts = [f'🔴 <b><a href="{html.escape(href, quote=True)}">{html.escape(sym)}</a></b>']
                 if item.get("r_str"):
                     parts.append(html.escape(str(item["r_str"])))
-                if item.get("entry"):
+                elif item.get("ret_str"):
+                    ret_num = item.get("ret_num")
+                    if isinstance(ret_num, float) and ret_num > 0:
+                        parts.append(f"<b>{html.escape(str(item['ret_str']))}</b>")
+                    else:
+                        parts.append(html.escape(str(item["ret_str"])))
+                if item.get("target"):
+                    parts.append(f"T1 <code>{html.escape(str(item['target']))}</code>")
+                elif item.get("entry"):
                     parts.append(f"Entry <code>{html.escape(str(item['entry']))}</code>")
                 pbu_card.append("  ·  ".join(parts))
             if len(pbu_rows_norm) > len(shown_pbu):
@@ -1151,6 +1405,7 @@ class RadarAndWatchlistState:
 
 RadarWatchlistProvider = Callable[[], Awaitable[RadarAndWatchlistState | None]]
 PbuSnapshotProvider = Callable[[], Awaitable[Mapping[str, Any] | None]]
+St2SnapshotProvider = Callable[[], Awaitable[Mapping[str, Any] | None]]
 
 
 class TelegramAlertService:
@@ -1163,6 +1418,7 @@ class TelegramAlertService:
         *,
         radar_watchlist_provider: RadarWatchlistProvider | None = None,
         pbu_provider: PbuSnapshotProvider | None = None,
+        st2_provider: St2SnapshotProvider | None = None,
         http_client: httpx.AsyncClient | None = None,
         api_base_url: str = TELEGRAM_API_BASE,
         now_fn: Callable[[], datetime] | None = None,
@@ -1173,6 +1429,7 @@ class TelegramAlertService:
         self._store = store
         self._radar_watchlist_provider = radar_watchlist_provider
         self._pbu_provider = pbu_provider
+        self._st2_provider = st2_provider
         self._external_client = http_client is not None
         self._client = http_client
         self._api_base = api_base_url.rstrip("/")
@@ -1186,6 +1443,7 @@ class TelegramAlertService:
         self._dirty_radar = False
         self._dirty_watchlist = False
         self._dirty_pbu = False
+        self._dirty_st2 = False
         self._wake_event: asyncio.Event | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
@@ -1278,6 +1536,16 @@ class TelegramAlertService:
         if self._wake_event is not None:
             self._wake_event.set()
 
+    def notify_st2(self) -> None:
+        """Non-blocking <0.1ms signal after ST2 shadow observes an archived scan."""
+        if not self.is_configured:
+            return
+        if not self._settings.telegram_include_st2:
+            return
+        self._dirty_st2 = True
+        if self._wake_event is not None:
+            self._wake_event.set()
+
     async def process_once(self) -> int:
         """Evaluate any dirty feeds into the SQLite outbox and drain due messages once."""
         if not self.is_configured:
@@ -1298,8 +1566,8 @@ class TelegramAlertService:
 
                 if (
                     not deferred_manual_scan
-                    and (self._dirty_radar or self._dirty_watchlist or self._dirty_pbu)
-                ) or self._dirty_pbu:
+                    and (self._dirty_radar or self._dirty_watchlist or self._dirty_pbu or self._dirty_st2)
+                ) or self._dirty_pbu or self._dirty_st2:
                     continue
 
                 wait_seconds = await self._compute_next_wait_seconds()
@@ -1342,9 +1610,11 @@ class TelegramAlertService:
         need_radar = self._dirty_radar
         need_watchlist = self._dirty_watchlist
         need_pbu = self._dirty_pbu
+        need_st2 = self._dirty_st2
         self._dirty_radar = False
         self._dirty_watchlist = False
         self._dirty_pbu = False
+        self._dirty_st2 = False
         deferred_manual_scan = False
 
         now = self._now()
@@ -1352,6 +1622,8 @@ class TelegramAlertService:
         app_base = self._settings.telegram_app_base_url
         pbu_payload_cache: Mapping[str, Any] | None = None
         pbu_loaded = False
+        st2_payload_cache: Mapping[str, Any] | None = None
+        st2_loaded = False
 
         if (need_radar or need_watchlist) and self._radar_watchlist_provider is not None:
             rw_state = await self._radar_watchlist_provider()
@@ -1422,9 +1694,13 @@ class TelegramAlertService:
                     interval = self._settings.telegram_status_digest_interval_hours
                     bucket_id = status_digest_bucket_id(now, interval)
                     include_pbu_digest = self._settings.telegram_include_pbu_active
+                    include_st2_digest = self._settings.telegram_include_st2
                     if include_pbu_digest and self._pbu_provider is not None and not pbu_loaded:
                         pbu_payload_cache = await self._pbu_provider()
                         pbu_loaded = True
+                    if include_st2_digest and self._st2_provider is not None and not st2_loaded:
+                        st2_payload_cache = await self._st2_provider()
+                        st2_loaded = True
                     raw_digest_wl = (
                         rw_state.watchlist_payload.get("watchlist")
                         if isinstance(rw_state.watchlist_payload, Mapping)
@@ -1448,6 +1724,16 @@ class TelegramAlertService:
                         if isinstance(raw_digest_pbu, list)
                         else []
                     )
+                    raw_digest_st2 = (
+                        st2_payload_cache.get("active")
+                        if include_st2_digest and isinstance(st2_payload_cache, Mapping)
+                        else None
+                    )
+                    digest_st2_rows: list[Mapping[str, Any]] = (
+                        [r for r in raw_digest_st2 if isinstance(r, Mapping)]
+                        if isinstance(raw_digest_st2, list)
+                        else []
+                    )
                     await asyncio.to_thread(
                         self._store.commit_status_digest_if_due,
                         dest,
@@ -1456,11 +1742,13 @@ class TelegramAlertService:
                             radar_opportunities=rw_state.opportunities,
                             watchlist_rows=digest_wl_rows,
                             pbu_active_rows=digest_pbu_rows,
+                            st2_active_rows=digest_st2_rows,
                             interval_hours=interval,
                             app_base_url=app_base,
                             now=now,
                             silent=self._settings.telegram_status_digest_silent,
                             include_pbu=include_pbu_digest,
+                            include_st2=include_st2_digest,
                         ),
                         now=now,
                     )
@@ -1473,7 +1761,47 @@ class TelegramAlertService:
             pbu_payload = pbu_payload_cache if pbu_loaded else await self._pbu_provider()
             if isinstance(pbu_payload, Mapping):
                 await self._evaluate_pbu_payload(pbu_payload, dest=dest, app_base=app_base, now=now)
+
+        if need_st2 and self._st2_provider is not None and self._settings.telegram_include_st2:
+            st2_payload = st2_payload_cache if st2_loaded else await self._st2_provider()
+            if isinstance(st2_payload, Mapping):
+                await self._evaluate_st2_payload(st2_payload, dest=dest, app_base=app_base, now=now)
         return deferred_manual_scan
+
+    async def _evaluate_st2_payload(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        dest: str,
+        app_base: str,
+        now: datetime,
+    ) -> None:
+        active_rows = payload.get("active")
+        if not isinstance(active_rows, list):
+            return
+        st2_baseline = canonicalize_st2_baseline(active_rows, now=now)
+        resolved_raw = payload.get("resolved")
+        resolved_by_id: dict[str, Mapping[str, Any]] = {}
+        if isinstance(resolved_raw, list):
+            for ep in resolved_raw:
+                if isinstance(ep, Mapping):
+                    ep_id = str(ep.get("episode_id") or "").strip()
+                    if ep_id:
+                        resolved_by_id[ep_id] = ep
+        await asyncio.to_thread(
+            self._store.commit_feed_snapshot,
+            dest,
+            "st2",
+            st2_baseline,
+            lambda prev, curr: build_st2_messages(
+                prev,
+                curr,
+                resolved_by_id=resolved_by_id,
+                app_base_url=app_base,
+                now=now,
+            ),
+            now=now,
+        )
 
     async def _evaluate_pbu_payload(
         self,
@@ -1675,6 +2003,7 @@ class TelegramAlertService:
         radar_opportunities: Sequence[Mapping[str, Any]],
         watchlist_rows: Sequence[Mapping[str, Any]],
         pbu_active_rows: Sequence[Mapping[str, Any]] = (),
+        st2_active_rows: Sequence[Mapping[str, Any]] = (),
     ) -> TelegramTestResult:
         """Send one live status digest preview via the shared rate limiter and sender."""
         if not self.is_configured:
@@ -1683,11 +2012,13 @@ class TelegramAlertService:
             radar_opportunities=radar_opportunities,
             watchlist_rows=watchlist_rows,
             pbu_active_rows=pbu_active_rows,
+            st2_active_rows=st2_active_rows,
             interval_hours=self._settings.telegram_status_digest_interval_hours,
             app_base_url=self._settings.telegram_app_base_url,
             now=self._now(),
             silent=self._settings.telegram_status_digest_silent,
             include_pbu=self._settings.telegram_include_pbu_active,
+            include_st2=self._settings.telegram_include_st2,
         )
         result = await self._send_one_message(msg.html_text, disable_notification=msg.silent)
         if result.ok:
