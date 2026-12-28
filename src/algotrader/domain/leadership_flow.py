@@ -27,6 +27,15 @@ WEIGHT_TURNOVER = 0.25
 WEIGHT_CVD = 0.20
 WEIGHT_POSITIONING = 0.20
 
+BAR_INTERVAL_SECONDS = 3600
+BAR_STEP_TOLERANCE_SECONDS = 60
+BAR_FRESHNESS_MAX_AGE_SECONDS = 7200  # Latest closed 1H bar must be within 2h of reference_at
+SPOT_MIN_VOLUME_SHARE_PCT = 5.0  # Minimum Spot share of 6h combined volume to blend Spot CVD
+SPOT_FOMO_LIFT_MIN_SHARE_PCT = 10.0  # Minimum Spot share required to lift Perp >+8% FOMO penalty
+POSITIONING_MAX_AGE_SECONDS = 9000  # 2.5h max age for 1h Binance L/S ratios
+POSITIONING_6H_MIN_SECONDS = 5 * 3600
+POSITIONING_6H_MAX_SECONDS = 7 * 3600
+
 
 @dataclass(frozen=True, slots=True)
 class SmartMoneyPositioning:
@@ -36,17 +45,50 @@ class SmartMoneyPositioning:
     global_ls_ratio: float
     top_trader_prev_6h_ratio: float | None = None
     global_prev_6h_ratio: float | None = None
+    observed_at: datetime | None = None
+    prev_6h_observed_at: datetime | None = None
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, val))
 
 
+def _bar_minute_key(dt: datetime) -> int:
+    """Minute-quantized UTC key so Binance xx:59:59.999 and xx:00:00.000 align cleanly."""
+    return int(round(dt.timestamp() / 60.0))
+
+
 def _closed_bars(candles: Sequence[Candle], reference_at: datetime) -> list[Candle]:
-    return sorted(
-        (c for c in candles if c.closed and c.closed_at <= reference_at),
-        key=lambda c: c.opened_at,
-    )
+    by_close: dict[int, Candle] = {}
+    for c in candles:
+        if not c.closed or c.closed_at > reference_at:
+            continue
+        by_close[_bar_minute_key(c.closed_at)] = c
+    return sorted(by_close.values(), key=lambda c: c.closed_at)
+
+
+def _contiguous_fresh_tail(
+    candles: Sequence[Candle],
+    reference_at: datetime,
+    *,
+    min_bars: int = 7,
+) -> list[Candle]:
+    """Return the latest strictly contiguous, fresh 1H closed-bar tail ending within 2h of reference_at."""
+    closed = _closed_bars(candles, reference_at)
+    if not closed:
+        return []
+    age_sec = (reference_at - closed[-1].closed_at).total_seconds()
+    if age_sec < 0.0 or age_sec > BAR_FRESHNESS_MAX_AGE_SECONDS:
+        return []
+    tail = [closed[-1]]
+    for idx in range(len(closed) - 2, -1, -1):
+        step = (tail[-1].closed_at - closed[idx].closed_at).total_seconds()
+        if abs(step - BAR_INTERVAL_SECONDS) <= BAR_STEP_TOLERANCE_SECONDS:
+            tail.append(closed[idx])
+        else:
+            break
+    tail.reverse()
+    return tail if len(tail) >= min_bars else []
 
 
 def _score_rs6(directional_rs6_pp: float) -> float:
@@ -133,6 +175,8 @@ def _score_cvd(
         spot_dir_cvd_pct is not None
         and spot_dir_cvd_pct > 0.0
         and spot_dir_cvd_pct >= perp_dir_cvd_pct
+        and spot_volume_share_pct is not None
+        and spot_volume_share_pct >= SPOT_FOMO_LIFT_MIN_SHARE_PCT
     )
     if perp_dir_cvd_pct < 0.0:
         perp_score = _clamp(50.0 + perp_dir_cvd_pct * 2.2, 10.0, 50.0)
@@ -171,8 +215,14 @@ def _score_positioning(
     positioning: SmartMoneyPositioning,
     *,
     is_short: bool,
-) -> tuple[float, float, float | None]:
+    reference_at: datetime,
+) -> tuple[float, float, float | None] | None:
     """Score Binance Top-Trader vs Global Retail L/S ratio divergence -> (score, div_ratio, delta_6h_pct)."""
+    if positioning.observed_at is not None:
+        age_sec = (reference_at - positioning.observed_at).total_seconds()
+        if age_sec < -60.0 or age_sec > POSITIONING_MAX_AGE_SECONDS:
+            return None
+
     top_r = max(0.05, float(positioning.top_trader_ls_ratio))
     glob_r = max(0.05, float(positioning.global_ls_ratio))
     div_ratio = top_r / glob_r
@@ -182,7 +232,15 @@ def _score_positioning(
 
     delta_6h_pct: float | None = None
     dir_delta_bonus = 0.0
-    if positioning.top_trader_prev_6h_ratio is not None and positioning.top_trader_prev_6h_ratio > 0.05:
+    prev_window_ok = True
+    if positioning.observed_at is not None and positioning.prev_6h_observed_at is not None:
+        span_sec = (positioning.observed_at - positioning.prev_6h_observed_at).total_seconds()
+        prev_window_ok = POSITIONING_6H_MIN_SECONDS <= span_sec <= POSITIONING_6H_MAX_SECONDS
+    if (
+        prev_window_ok
+        and positioning.top_trader_prev_6h_ratio is not None
+        and positioning.top_trader_prev_6h_ratio > 0.05
+    ):
         prev_r = float(positioning.top_trader_prev_6h_ratio)
         delta_6h_pct = (top_r - prev_r) / prev_r * 100.0
         dir_delta = -delta_6h_pct if is_short else delta_6h_pct
@@ -214,33 +272,44 @@ def compute_leadership_flow(
     spot_candles_1h: Sequence[Candle] | None = None,
     positioning: SmartMoneyPositioning | None = None,
 ) -> dict[str, Any] | None:
-    """Compute strictly closed-bar Market-Leadership + Smart-Money Flow summary dict.
+    """Compute strictly closed-bar, contiguous, synchronized Market-Leadership + Smart-Money Flow dict.
 
-    Returns ``None`` only when fewer than 7 closed 1H perp bars exist.
+    Returns ``None`` when fewer than 7 contiguous fresh closed 1H perp bars exist.
+    Never fabricates RS6 from absolute return when BTC is missing, stale, or misaligned;
+    never blends stale, gapped, or sub-5%-volume-share Spot bars.
     """
-    closed_perp = _closed_bars(perp_candles_1h, reference_at)
+    closed_perp = _contiguous_fresh_tail(perp_candles_1h, reference_at, min_bars=7)
     if len(closed_perp) < 7:
         return None
-    closed_btc = _closed_bars(btc_candles_1h, reference_at)
+    closed_btc = _contiguous_fresh_tail(btc_candles_1h, reference_at, min_bars=7)
     is_short = direction is Direction.SHORT
 
-    c_now = float(closed_perp[-1].close)
-    c_6h = float(closed_perp[-7].close)
+    perp_now_bar = closed_perp[-1]
+    perp_6h_bar = closed_perp[-7]
+    c_now = float(perp_now_bar.close)
+    c_6h = float(perp_6h_bar.close)
     if not (math.isfinite(c_now) and math.isfinite(c_6h) and c_6h > 0.0):
         return None
     abs_6h_pct = (c_now - c_6h) / c_6h * 100.0
 
-    btc_6h_pct = 0.0
-    if len(closed_btc) >= 7:
-        b_now = float(closed_btc[-1].close)
-        b_6h = float(closed_btc[-7].close)
-        if math.isfinite(b_now) and math.isfinite(b_6h) and b_6h > 0.0:
-            btc_6h_pct = (b_now - b_6h) / b_6h * 100.0
-    rs6_pp = abs_6h_pct - btc_6h_pct
-    dir_rs6_pp = -rs6_pp if is_short else rs6_pp
-    rs6_score = round(_score_rs6(dir_rs6_pp), 2)
+    # Strict Perp-BTC timestamp synchronization: only compute RS6 when BTC has contiguous
+    # closed bars matching the exact same now & 6h-ago timestamps as the candidate.
+    rs6_pp: float | None = None
+    rs6_score: float | None = None
+    if closed_btc:
+        btc_by_key = {_bar_minute_key(b.closed_at): b for b in closed_btc}
+        b_now_bar = btc_by_key.get(_bar_minute_key(perp_now_bar.closed_at))
+        b_6h_bar = btc_by_key.get(_bar_minute_key(perp_6h_bar.closed_at))
+        if b_now_bar is not None and b_6h_bar is not None:
+            b_now = float(b_now_bar.close)
+            b_6h = float(b_6h_bar.close)
+            if math.isfinite(b_now) and math.isfinite(b_6h) and b_6h > 0.0:
+                btc_6h_pct = (b_now - b_6h) / b_6h * 100.0
+                rs6_pp = abs_6h_pct - btc_6h_pct
+                dir_rs6_pp = -rs6_pp if is_short else rs6_pp
+                rs6_score = round(_score_rs6(dir_rs6_pp), 2)
 
-    # 1h & 6h turnover surge (VA1 vs prior 23h avg, VA6 vs prior 18h avg)
+    # 1h & 6h turnover surge (VA1 vs prior 23h avg, VA6 vs prior 18h avg) on contiguous tail
     recent24 = closed_perp[-24:]
     va1 = 1.0
     if len(recent24) >= 8:
@@ -258,9 +327,10 @@ def compute_leadership_flow(
             va6 = max(0.1, min(10.0, last6_avg / prior_avg))
     turnover_score = _score_turnover(va1, va6)
 
-    # 6h Perp & optional Spot CVD absorption
+    # 6h Perp & optional strictly-aligned, material-share Spot CVD absorption
     sources = ["ohlcv_1h"]
-    perp_cvd_raw, perp_6h_qv = _net_taker_cvd_ratio(closed_perp[-6:])
+    perp_last6 = closed_perp[-6:]
+    perp_cvd_raw, perp_6h_qv = _net_taker_cvd_ratio(perp_last6)
     perp_dir_cvd_pct = (
         ((-perp_cvd_raw if is_short else perp_cvd_raw) * 100.0)
         if perp_cvd_raw is not None
@@ -271,34 +341,40 @@ def compute_leadership_flow(
     spot_lead_pp: float | None = None
     spot_volume_share_pct: float | None = None
     if spot_candles_1h:
-        closed_spot = _closed_bars(spot_candles_1h, reference_at)
-        if len(closed_spot) >= 6:
-            spot_cvd_raw, spot_6h_qv = _net_taker_cvd_ratio(closed_spot[-6:])
-            if spot_cvd_raw is not None:
+        spot_by_key = {_bar_minute_key(b.closed_at): b for b in _closed_bars(spot_candles_1h, reference_at)}
+        aligned_spot = [spot_by_key.get(_bar_minute_key(b.closed_at)) for b in perp_last6]
+        if all(bar is not None for bar in aligned_spot):
+            spot_bars_6 = [bar for bar in aligned_spot if bar is not None]
+            spot_cvd_raw, spot_6h_qv = _net_taker_cvd_ratio(spot_bars_6)
+            combined_6h_qv = spot_6h_qv + perp_6h_qv
+            share_pct = (spot_6h_qv / combined_6h_qv * 100.0) if (spot_6h_qv > 0.0 and combined_6h_qv > 0.0) else 0.0
+            if spot_cvd_raw is not None and share_pct >= SPOT_MIN_VOLUME_SHARE_PCT:
                 sources.append("spot_1h")
                 spot_dir_cvd_pct = (-spot_cvd_raw if is_short else spot_cvd_raw) * 100.0
+                spot_volume_share_pct = share_pct
                 if perp_dir_cvd_pct is not None:
                     spot_lead_pp = spot_dir_cvd_pct - perp_dir_cvd_pct
-                if spot_6h_qv > 0.0 and (spot_6h_qv + perp_6h_qv) > 0.0:
-                    spot_volume_share_pct = spot_6h_qv / (spot_6h_qv + perp_6h_qv) * 100.0
 
     cvd_score = _score_cvd(perp_dir_cvd_pct, spot_dir_cvd_pct, spot_volume_share_pct)
 
-    # Optional Binance Top-Trader vs Global Retail positioning divergence
+    # Optional timestamp-validated Binance Top-Trader vs Global Retail positioning divergence
     pos_score: float | None = None
     whale_div_ratio: float | None = None
     top_delta_6h_pct: float | None = None
+    pos_valid = False
     if positioning is not None:
-        pos_score, whale_div_ratio, top_delta_6h_pct = _score_positioning(
-            positioning, is_short=is_short
-        )
-        sources.append("binance_ls_ratios")
+        pos_res = _score_positioning(positioning, is_short=is_short, reference_at=reference_at)
+        if pos_res is not None:
+            pos_score, whale_div_ratio, top_delta_6h_pct = pos_res
+            pos_valid = True
+            sources.append("binance_ls_ratios")
 
-    # Renormalize weights cleanly across available components
+    # Renormalize weights cleanly across available, verified components
     weighted_terms: list[tuple[float, float]] = [
-        (WEIGHT_RS6, rs6_score),
         (WEIGHT_TURNOVER, turnover_score),
     ]
+    if rs6_score is not None:
+        weighted_terms.append((WEIGHT_RS6, rs6_score))
     if cvd_score is not None:
         weighted_terms.append((WEIGHT_CVD, cvd_score))
     if pos_score is not None:
@@ -320,7 +396,8 @@ def compute_leadership_flow(
         "score": composite,
         "tier": leadership_tier(composite),
         "direction": direction.value,
-        "rs6_pp": round(rs6_pp, 2),
+        "computed_at": reference_at.isoformat(),
+        "rs6_pp": round(rs6_pp, 2) if rs6_pp is not None else None,
         "abs_6h_pct": round(abs_6h_pct, 2),
         "va1": round(va1, 2),
         "va6": round(va6, 2),
@@ -331,16 +408,42 @@ def compute_leadership_flow(
             round(spot_volume_share_pct, 1) if spot_volume_share_pct is not None else None
         ),
         "top_trader_ls_ratio": (
-            round(float(positioning.top_trader_ls_ratio), 3) if positioning is not None else None
+            round(float(positioning.top_trader_ls_ratio), 3)
+            if (positioning is not None and pos_valid)
+            else None
         ),
         "global_ls_ratio": (
-            round(float(positioning.global_ls_ratio), 3) if positioning is not None else None
+            round(float(positioning.global_ls_ratio), 3)
+            if (positioning is not None and pos_valid)
+            else None
         ),
         "whale_divergence_ratio": whale_div_ratio,
         "top_trader_delta_6h_pct": top_delta_6h_pct,
         "components": components,
         "sources": sources,
     }
+
+
+def is_leadership_flow_fresh(
+    payload: Mapping[str, Any] | None,
+    reference_at: datetime,
+    *,
+    max_age_hours: float = 6.0,
+) -> bool:
+    """Return True only when payload has a valid `computed_at` within `max_age_hours` of reference_at."""
+    if not isinstance(payload, Mapping):
+        return False
+    raw_ts = payload.get("computed_at")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        return False
+    age_sec = (reference_at - dt).total_seconds()
+    return -60.0 <= age_sec <= max_age_hours * 3600.0
 
 
 def extract_leadership_flow_score(payload: Mapping[str, Any] | None) -> float | None:

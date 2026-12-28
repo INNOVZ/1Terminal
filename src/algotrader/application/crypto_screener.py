@@ -282,6 +282,7 @@ class CryptoOpportunityScreener:
         self._vvi_symbols: set[str] = set()
         self._emerging_symbols: set[str] = set()
         self.last_stage2_regime_tail_shadow: dict[str, Any] | None = None
+        self.last_leadership_flow_shadow: dict[str, Any] | None = None
 
     def _note(self, symbol: str, stage: str, reason: str, **details: object) -> None:
         if self._journal is not None:
@@ -1390,33 +1391,20 @@ class CryptoOpportunityScreener:
         if self._settings.bearish_continuation_enabled and self._continuation_context is not None:
             self.scan_counts["continuation_refresh_requests"] = sum(int(c.get("refresh_requests", 0)) for c in self._continuation_current.values())
             self.scan_counts["continuation_refresh_weight"] = sum(int(c.get("refresh_weight", 0)) for c in self._continuation_current.values())
-        # Estimate & Log Binance API request weight
         if self._feature_contract == "discovery_v2":
             self.scan_counts["ready_waiting_activation"] = len(self._ready_waiting_symbols)
             self.scan_counts["emerging_rs_count"] = len(self._emerging_symbols)
-        w_stage0 = 56
-        w_stage1 = len(selected_instruments) * 5 + 2
-        w_stage2 = (len(stage2_shortlist) + len(stage2_probes)) * 4 if derivatives_port is not None else 0
-        quote_refresh_weight = self.scan_counts.get("stage2_quote_refresh_requests", 0) * 55
-        total_scan_weight = w_stage0 + w_stage1 + w_stage2 + quote_refresh_weight
-        log.info(
-            "binance_scan_weight_budget",
-            total_estimated_weight=total_scan_weight,
-            rate_limit_ceiling=2400,
-            target_budget=1300,
-            stage0_weight=w_stage0,
-            stage1_symbols=len(selected_instruments),
-            stage1_weight=w_stage1,
-            stage2_candidates=len(stage2_shortlist) + len(stage2_probes),
-            stage2_probes=len(stage2_probes),
-            stage2_weight=w_stage2,
-            quote_refresh_weight=quote_refresh_weight,
-        )
 
-        # Enrich deduplicated finalists with Market-Leadership + Smart-Money Flow metrics:
-        # 6h BTC-relative strength (RS6), 1h/6h turnover surge (VA1/VA6), Spot-vs-Perp CVD,
-        # and Binance Top-Trader vs Global Retail positioning divergence.
+        # Enrich deduplicated finalists with Market-Leadership + Smart-Money Flow metrics under a
+        # single shared wall-clock deadline (8s) so optional Spot/Positioning I/O can never stall
+        # scan publication. Meter all extra requests into scan_counts and the weight budget log.
+        lf_finalists_considered = 0
+        lf_pos_requests = 0
+        lf_spot_requests = 0
+        lf_timed_out = 0
+        lf_elapsed_ms = 0
         if opportunities:
+            lf_started_mono = asyncio.get_running_loop().time()
             lf_reference_at = (
                 recovery_publication_at
                 or self._decision_at
@@ -1437,7 +1425,8 @@ class CryptoOpportunityScreener:
                 if sym not in seen_lf_syms:
                     seen_lf_syms.add(sym)
                     finalist_inst_order.append(cand.instrument)
-            fetch_insts = finalist_inst_order[:30]
+            fetch_insts = finalist_inst_order[:24]
+            lf_finalists_considered = len(fetch_insts)
             pos_fn = (
                 getattr(derivatives_port, "smart_money_positioning", None)
                 if derivatives_port is not None
@@ -1446,8 +1435,20 @@ class CryptoOpportunityScreener:
             spot_fn = getattr(market, "spot_candles", None)
             pos_by_symbol: dict[str, SmartMoneyPositioning | None] = {}
             spot_by_symbol: dict[str, Sequence[Candle]] = {}
+
+            def _parse_iso_opt(raw: Any) -> datetime | None:
+                if not isinstance(raw, str) or not raw.strip():
+                    return None
+                try:
+                    dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                    return dt.astimezone(UTC) if dt.tzinfo is not None else None
+                except ValueError:
+                    return None
+
             if fetch_insts and (callable(pos_fn) or callable(spot_fn)):
                 lf_sem = asyncio.Semaphore(6)
+                lf_pos_requests = len(fetch_insts) if callable(pos_fn) else 0
+                lf_spot_requests = len(fetch_insts) if callable(spot_fn) else 0
 
                 async def _fetch_lf_extras(
                     inst: Instrument,
@@ -1458,7 +1459,7 @@ class CryptoOpportunityScreener:
                     async with lf_sem:
                         if callable(pos_fn):
                             try:
-                                raw_pos = await asyncio.wait_for(pos_fn(inst), timeout=4.5)
+                                raw_pos = await asyncio.wait_for(pos_fn(inst), timeout=3.5)
                                 if isinstance(raw_pos, SmartMoneyPositioning):
                                     pos_obj = raw_pos
                                 elif isinstance(raw_pos, dict):
@@ -1480,13 +1481,17 @@ class CryptoOpportunityScreener:
                                                 if isinstance(prev_glob, (int, float))
                                                 else None
                                             ),
+                                            observed_at=_parse_iso_opt(raw_pos.get("observed_at")),
+                                            prev_6h_observed_at=_parse_iso_opt(
+                                                raw_pos.get("prev_6h_observed_at")
+                                            ),
                                         )
                             except Exception:
                                 pos_obj = None
                         if callable(spot_fn):
                             try:
                                 raw_spot = await asyncio.wait_for(
-                                    spot_fn(inst, "1h", 8), timeout=4.5
+                                    spot_fn(inst, "1h", 8), timeout=3.5
                                 )
                                 if isinstance(raw_spot, Sequence):
                                     spot_bars = raw_spot
@@ -1494,13 +1499,16 @@ class CryptoOpportunityScreener:
                                 spot_bars = ()
                     return sym, pos_obj, spot_bars
 
-                extras = await asyncio.gather(
-                    *(_fetch_lf_extras(inst) for inst in fetch_insts),
-                    return_exceptions=True,
-                )
-                for item in extras:
-                    if isinstance(item, tuple):
-                        sym, pos_obj, spot_bars = item
+                tasks = [asyncio.create_task(_fetch_lf_extras(inst)) for inst in fetch_insts]
+                done, pending = await asyncio.wait(tasks, timeout=8.0)
+                if pending:
+                    lf_timed_out = len(pending)
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for task in done:
+                    if not task.cancelled() and task.exception() is None:
+                        sym, pos_obj, spot_bars = task.result()
                         pos_by_symbol[sym] = pos_obj
                         spot_by_symbol[sym] = spot_bars
 
@@ -1520,99 +1528,164 @@ class CryptoOpportunityScreener:
                     replace(opp, leadership_flow=lf) if lf is not None else opp
                 )
             opportunities = enriched_lf_opps
+            lf_elapsed_ms = int((asyncio.get_running_loop().time() - lf_started_mono) * 1000)
 
-        # Rank descending by Market-Leadership + Smart-Money Flow (with checklist consensus multiplier),
-        # falling back to legacy conviction/score only when 1H history is unavailable.
-        def _conviction(o: CryptoOpportunity) -> float:
-            lf_score = extract_leadership_flow_score(o.leadership_flow)
-            if lf_score is not None:
-                base = lf_score
-            else:
-                base = float(o.conviction) if o.conviction is not None else float(o.estimated_win_rate_pct) * 0.4 + float(o.score) * 0.6
+        # Estimate & Log Binance API request weight (including metered leadership-flow enrichment)
+        w_stage0 = 56
+        w_stage1 = len(selected_instruments) * 5 + 2
+        w_stage2 = (len(stage2_shortlist) + len(stage2_probes)) * 4 if derivatives_port is not None else 0
+        quote_refresh_weight = self.scan_counts.get("stage2_quote_refresh_requests", 0) * 55
+        # Positioning hits 2 endpoints (w=1 each -> 2); Spot 1h klines (limit=8) has w=2
+        lf_enrichment_weight = lf_pos_requests * 2 + lf_spot_requests * 2
+        self.scan_counts["lf_finalists_considered"] = lf_finalists_considered
+        self.scan_counts["lf_positioning_requests"] = lf_pos_requests
+        self.scan_counts["lf_spot_requests"] = lf_spot_requests
+        self.scan_counts["lf_enrichment_timed_out"] = lf_timed_out
+        self.scan_counts["lf_enrichment_weight"] = lf_enrichment_weight
+        total_scan_weight = w_stage0 + w_stage1 + w_stage2 + quote_refresh_weight + lf_enrichment_weight
+        log.info(
+            "binance_scan_weight_budget",
+            total_estimated_weight=total_scan_weight,
+            rate_limit_ceiling=2400,
+            target_budget=1300,
+            stage0_weight=w_stage0,
+            stage1_symbols=len(selected_instruments),
+            stage1_weight=w_stage1,
+            stage2_candidates=len(stage2_shortlist) + len(stage2_probes),
+            stage2_probes=len(stage2_probes),
+            stage2_weight=w_stage2,
+            quote_refresh_weight=quote_refresh_weight,
+            lf_finalists_considered=lf_finalists_considered,
+            lf_positioning_requests=lf_pos_requests,
+            lf_spot_requests=lf_spot_requests,
+            lf_enrichment_timed_out=lf_timed_out,
+            lf_enrichment_weight=lf_enrichment_weight,
+            lf_enrichment_elapsed_ms=lf_elapsed_ms,
+        )
+
+        # Legacy conviction vs leadership-flow ranking (default: shadow-only so slot selection
+        # remains governed by legacy ordering until shadow evidence proves net-R improvement).
+        def _checklist_multiplier(o: CryptoOpportunity) -> float:
             if o.checklist_verification is not None:
                 passed = o.checklist_verification.passed_count
                 if passed == 5:
-                    return base * 1.08  # 5-system institutional consensus
-                elif passed == 4:
-                    return base * 1.04  # 4-system consensus
-                elif passed == 3:
-                    return base * 1.00  # Baseline 3-system confluence
-                elif passed == 2:
-                    return base * 0.88  # Only 2 systems passed
-                else:
-                    return base * 0.75  # 1 system passed
-            return base
+                    return 1.08  # 5-system institutional consensus
+                if passed == 4:
+                    return 1.04  # 4-system consensus
+                if passed == 3:
+                    return 1.00  # Baseline 3-system confluence
+                if passed == 2:
+                    return 0.88  # Only 2 systems passed
+                return 0.75  # 1 system passed
+            return 1.0
 
-        longs = [o for o in opportunities if o.direction is Direction.LONG]
-        shorts = [o for o in opportunities if o.direction is Direction.SHORT]
-        # ALFA v3.7 (P0-2): Prioritize active ON_RADAR breakouts ahead of passive WATCHLIST_COIL
-        # staging setups so high-scoring passive coils can never starve live ON_RADAR signals.
-        longs.sort(
-            key=lambda o: (
-                1 if o.publication_lane == "ON_RADAR" else 0,
-                _conviction(o),
-            ),
-            reverse=True,
-        )
-        shorts.sort(key=_conviction, reverse=True)
+        def _legacy_conviction(o: CryptoOpportunity) -> float:
+            base = (
+                float(o.conviction)
+                if o.conviction is not None
+                else float(o.estimated_win_rate_pct) * 0.4 + float(o.score) * 0.6
+            )
+            return base * _checklist_multiplier(o)
 
-        # Final base-asset deduplication: retain the single highest conviction pair per token
-        seen_bases: set[str] = set()
-        deduped_longs: list[CryptoOpportunity] = []
-        for o in longs:
-            if o.instrument.base_asset not in seen_bases:
-                seen_bases.add(o.instrument.base_asset)
-                deduped_longs.append(o)
+        def _flow_conviction_key(o: CryptoOpportunity) -> tuple[int, float, float]:
+            lf_score = extract_leadership_flow_score(o.leadership_flow)
+            if lf_score is not None:
+                return (1, lf_score * _checklist_multiplier(o), _legacy_conviction(o))
+            return (0, 0.0, _legacy_conviction(o))
 
-        deduped_shorts: list[CryptoOpportunity] = []
-        for o in shorts:
-            if o.instrument.base_asset not in seen_bases:
-                seen_bases.add(o.instrument.base_asset)
-                deduped_shorts.append(o)
-
+        use_flow_ranking = self._settings.leadership_flow_ranking_enabled
         effective_top_n = top_n if top_n is not None else 16
-        deduped_ids = {id(opp) for opp in (*deduped_longs, *deduped_shorts)}
-        for opp in opportunities:
-            if id(opp) not in deduped_ids:
-                self._note(opp.instrument.id.symbol, "curation", "candidate_deduplicated")
-
-        # Partition ON_RADAR longs vs WATCHLIST_COIL longs into disjoint lanes (P0-2)
-        radar_longs = [o for o in deduped_longs if o.publication_lane != "WATCHLIST_COIL"]
-        watchlist_longs = [o for o in deduped_longs if o.publication_lane == "WATCHLIST_COIL"]
         graduatable_watch_families = (
             RECOVERY_GRADUATION_FAMILIES
             if self._settings.early_recovery_enabled
             else EXTENDED_COIL_FAMILIES
         )
 
-        def _watchlist_priority(o: CryptoOpportunity) -> tuple[int, int, float, float]:
-            trig = o.breakout_trigger
-            t1 = o.suggested_targets[0] if len(o.suggested_targets) >= 1 else None
-            t2 = o.suggested_targets[1] if len(o.suggested_targets) >= 2 else None
-            is_armed_g2 = int(
-                o.setup_label in graduatable_watch_families
-                and trig is not None
-                and trig > Decimal("0")
-                and o.current_price <= trig * MAX_ARMED_WATCH_EXTENSION_RATIO
-                and has_graduatable_trigger_room(
-                    trig,
-                    t1,
-                    t2,
-                    require_target_2=len(o.suggested_targets) >= 2,
+        # Regime-aware desk allocation caps governed by COI
+        if effective_coi is not None and effective_coi >= COI_OVEREXTENDED_THRESHOLD:
+            desk_max_shorts = 8
+            desk_max_longs = 8
+        elif effective_coi is not None and effective_coi <= COI_OVERSOLD_THRESHOLD:
+            desk_max_shorts = 3
+            desk_max_longs = max(1, effective_top_n - desk_max_shorts)
+        else:
+            desk_max_shorts = 6
+            desk_max_longs = 12
+
+        def _curate_pool(
+            pool: Sequence[CryptoOpportunity],
+            *,
+            rank_by_flow: bool,
+        ) -> tuple[list[CryptoOpportunity], list[CryptoOpportunity], list[CryptoOpportunity], list[CryptoOpportunity]]:
+            longs_p = [o for o in pool if o.direction is Direction.LONG]
+            shorts_p = [o for o in pool if o.direction is Direction.SHORT]
+            if rank_by_flow:
+                longs_p.sort(
+                    key=lambda o: (
+                        1 if o.publication_lane == "ON_RADAR" else 0,
+                        _flow_conviction_key(o),
+                    ),
+                    reverse=True,
                 )
-            )
-            near_trigger_band = 0
-            trig_dist_abs = 0.25
-            if trig is not None and trig > Decimal("0") and o.current_price > Decimal("0"):
-                signed_dist = float((trig - o.current_price) / o.current_price)
-                trig_dist_abs = abs(signed_dist)
-                if -0.025 <= signed_dist <= 0.060:
-                    near_trigger_band = 1
-            lf_score = extract_leadership_flow_score(o.leadership_flow)
-            if lf_score is not None:
-                # Primary Watchlist rank: Market-Leadership + Smart-Money Flow with gentle trigger-distance tie-break
-                readiness_momentum_score = lf_score - 25.0 * min(trig_dist_abs, 0.25)
+                shorts_p.sort(key=_flow_conviction_key, reverse=True)
             else:
+                longs_p.sort(
+                    key=lambda o: (
+                        1 if o.publication_lane == "ON_RADAR" else 0,
+                        _legacy_conviction(o),
+                    ),
+                    reverse=True,
+                )
+                shorts_p.sort(key=_legacy_conviction, reverse=True)
+
+            seen_b: set[str] = set()
+            d_longs: list[CryptoOpportunity] = []
+            for o in longs_p:
+                if o.instrument.base_asset not in seen_b:
+                    seen_b.add(o.instrument.base_asset)
+                    d_longs.append(o)
+            d_shorts: list[CryptoOpportunity] = []
+            for o in shorts_p:
+                if o.instrument.base_asset not in seen_b:
+                    seen_b.add(o.instrument.base_asset)
+                    d_shorts.append(o)
+
+            r_longs = [o for o in d_longs if o.publication_lane != "WATCHLIST_COIL"]
+            w_longs = [o for o in d_longs if o.publication_lane == "WATCHLIST_COIL"]
+
+            def _wl_prio(o: CryptoOpportunity) -> tuple[int, int, int, float, float]:
+                trig = o.breakout_trigger
+                t1 = o.suggested_targets[0] if len(o.suggested_targets) >= 1 else None
+                t2 = o.suggested_targets[1] if len(o.suggested_targets) >= 2 else None
+                is_armed_g2 = int(
+                    o.setup_label in graduatable_watch_families
+                    and trig is not None
+                    and trig > Decimal("0")
+                    and o.current_price <= trig * MAX_ARMED_WATCH_EXTENSION_RATIO
+                    and has_graduatable_trigger_room(
+                        trig,
+                        t1,
+                        t2,
+                        require_target_2=len(o.suggested_targets) >= 2,
+                    )
+                )
+                near_trigger_band = 0
+                trig_dist_abs = 0.25
+                if trig is not None and trig > Decimal("0") and o.current_price > Decimal("0"):
+                    signed_dist = float((trig - o.current_price) / o.current_price)
+                    trig_dist_abs = abs(signed_dist)
+                    if -0.025 <= signed_dist <= 0.060:
+                        near_trigger_band = 1
+                if rank_by_flow:
+                    lf_sc = extract_leadership_flow_score(o.leadership_flow)
+                    if lf_sc is not None:
+                        return (
+                            is_armed_g2,
+                            near_trigger_band,
+                            1,
+                            lf_sc - 25.0 * min(trig_dist_abs, 0.25),
+                            _legacy_conviction(o),
+                        )
                 va6 = 1.0
                 kin_reason = str(o.kinetic_reason or "")
                 if "va6=" in kin_reason:
@@ -1627,52 +1700,72 @@ class CryptoOpportunityScreener:
                     + 40.0 * float(o.residual_return_24h)
                     + 4.0 * (va6 - 1.0)
                 )
-            return (is_armed_g2, near_trigger_band, readiness_momentum_score, _conviction(o))
+                return (is_armed_g2, near_trigger_band, 0, readiness_momentum_score, _legacy_conviction(o))
 
-        watchlist_longs.sort(key=_watchlist_priority, reverse=True)
+            w_longs.sort(key=_wl_prio, reverse=True)
 
-        # Regime-aware desk allocation caps governed by COI
-        if effective_coi is not None and effective_coi >= COI_OVEREXTENDED_THRESHOLD:
-            # Overextended Regime (COI >= 75): favour shorts (e.g., max 8 Longs, max 8 Shorts)
-            desk_max_shorts = 8
-            desk_max_longs = 8
-        elif effective_coi is not None and effective_coi <= COI_OVERSOLD_THRESHOLD:
-            # Capitulation / Oversold Regime (COI <= 25): cap shorts at 3
-            desk_max_shorts = 3
-            desk_max_longs = max(1, effective_top_n - desk_max_shorts)
-        else:
-            # Neutral Regime (25 < COI < 75 or unspecified): standard spec caps
-            desk_max_shorts = 6
-            desk_max_longs = 12
-
-        if target_direction is None:
-            # Curated Institutional Top Picks with Regime-aware allocation:
-            # ON_RADAR longs + shorts occupy the live radar cap; WATCHLIST_COIL setups are
-            # appended separately (up to 16) so they never displace ON_RADAR breakouts.
-            max_shorts = min(desk_max_shorts, len(deduped_shorts))
-            max_radar_longs = min(min(desk_max_longs, effective_top_n - max_shorts), len(radar_longs))
-            live_radar = radar_longs[:max_radar_longs] + deduped_shorts[:max_shorts]
-            live_radar.sort(key=_conviction, reverse=True)
-            live_radar = live_radar[:effective_top_n]
-            if self._settings.kinetic_ignition_v33_enabled:
-                final_opps = live_radar + watchlist_longs[:16]
+            if target_direction is None:
+                max_s = min(desk_max_shorts, len(d_shorts))
+                max_rl = min(min(desk_max_longs, effective_top_n - max_s), len(r_longs))
+                live_r = r_longs[:max_rl] + d_shorts[:max_s]
+                if rank_by_flow:
+                    live_r.sort(key=_flow_conviction_key, reverse=True)
+                else:
+                    live_r.sort(key=_legacy_conviction, reverse=True)
+                live_r = live_r[:effective_top_n]
+                if self._settings.kinetic_ignition_v33_enabled:
+                    selected = live_r + w_longs[:16]
+                else:
+                    rem = max(0, min(desk_max_longs, effective_top_n - max_s) - len(r_longs[:max_rl]))
+                    selected = (live_r + w_longs[:rem])[:effective_top_n]
+            elif target_direction is Direction.LONG:
+                if self._settings.kinetic_ignition_v33_enabled:
+                    selected = r_longs[:effective_top_n] + w_longs[:16]
+                else:
+                    selected = d_longs[:effective_top_n]
             else:
-                rem_slots = max(0, min(desk_max_longs, effective_top_n - max_shorts) - len(radar_longs[:max_radar_longs]))
-                final_opps = (live_radar + watchlist_longs[:rem_slots])[:effective_top_n]
-            final_ids = {id(opp) for opp in final_opps}
-            for opp in (*deduped_longs, *deduped_shorts):
-                self._note(opp.instrument.id.symbol, "curation", "published" if id(opp) in final_ids else "desk_cap")
-            self._finalize_stage2_regime_tail_shadow(final_opps)
-            self.scan_counts["returned"] = len(final_opps)
-            return final_opps
+                selected = d_shorts[:effective_top_n]
+            return selected, d_longs, d_shorts, w_longs
 
-        if target_direction is Direction.LONG:
-            if self._settings.kinetic_ignition_v33_enabled:
-                final_opps = radar_longs[:effective_top_n] + watchlist_longs[:16]
-            else:
-                final_opps = deduped_longs[:effective_top_n]
+        final_opps, deduped_longs, deduped_shorts, _ = _curate_pool(
+            opportunities, rank_by_flow=use_flow_ranking
+        )
+        # Always compute deterministic shadow comparison on the exact same qualified pool & caps
+        if opportunities:
+            shadow_opps, _, _, _ = _curate_pool(
+                opportunities, rank_by_flow=not use_flow_ranking
+            )
+            legacy_sel = shadow_opps if use_flow_ranking else final_opps
+            flow_sel = final_opps if use_flow_ranking else shadow_opps
+            legacy_radar = [o.instrument.id.symbol for o in legacy_sel if o.publication_lane != "WATCHLIST_COIL"]
+            flow_radar = [o.instrument.id.symbol for o in flow_sel if o.publication_lane != "WATCHLIST_COIL"]
+            legacy_wl = [o.instrument.id.symbol for o in legacy_sel if o.publication_lane == "WATCHLIST_COIL"]
+            flow_wl = [o.instrument.id.symbol for o in flow_sel if o.publication_lane == "WATCHLIST_COIL"]
+            self.last_leadership_flow_shadow = {
+                "ranking_mode": "active" if use_flow_ranking else "shadow",
+                "qualified_pool_size": len(opportunities),
+                "legacy_radar": legacy_radar,
+                "flow_radar": flow_radar,
+                "would_promote_radar": [s for s in flow_radar if s not in set(legacy_radar)],
+                "would_displace_radar": [s for s in legacy_radar if s not in set(flow_radar)],
+                "legacy_watchlist": legacy_wl,
+                "flow_watchlist": flow_wl,
+                "would_promote_watchlist": [s for s in flow_wl if s not in set(legacy_wl)],
+                "would_displace_watchlist": [s for s in legacy_wl if s not in set(flow_wl)],
+                "order_changed": (legacy_radar != flow_radar) or (legacy_wl != flow_wl),
+            }
+            if self.last_leadership_flow_shadow["order_changed"]:
+                log.info(
+                    "leadership_flow_shadow_comparison",
+                    **self.last_leadership_flow_shadow,
+                )
         else:
-            final_opps = deduped_shorts[:effective_top_n]
+            self.last_leadership_flow_shadow = None
+
+        deduped_ids = {id(opp) for opp in (*deduped_longs, *deduped_shorts)}
+        for opp in opportunities:
+            if id(opp) not in deduped_ids:
+                self._note(opp.instrument.id.symbol, "curation", "candidate_deduplicated")
         final_ids = {id(opp) for opp in final_opps}
         for opp in (*deduped_longs, *deduped_shorts):
             self._note(opp.instrument.id.symbol, "curation", "published" if id(opp) in final_ids else "desk_cap")

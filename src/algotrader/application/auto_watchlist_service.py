@@ -149,6 +149,7 @@ class AutoWatchlistService:
         window_hours: int = AUTO_WATCH_WINDOW_HOURS,
         emerging_monitoring: bool = False,
         unknown_telemetry_grace_cycles: int = 0,
+        leadership_flow_ranking_enabled: bool = False,
     ) -> None:
         raw_path = db_path or os.environ.get("ATLAS_STATE_DB_PATH", "atlas_state.sqlite3")
         self._db_path = Path(raw_path)
@@ -157,6 +158,7 @@ class AutoWatchlistService:
         self._window_hours = max(1, int(window_hours))
         self._emerging_monitoring = emerging_monitoring
         self._unknown_telemetry_grace_cycles = max(0, int(unknown_telemetry_grace_cycles))
+        self._leadership_flow_ranking_enabled = leadership_flow_ranking_enabled
         self._lock = Lock()
         self._refresh_lock = asyncio.Lock()
         self._last_refresh_at: datetime | None = None
@@ -1792,7 +1794,18 @@ class AutoWatchlistService:
                 )
             watchlist_dicts.append(card)
 
-        from algotrader.domain.leadership_flow import extract_leadership_flow_score
+        from algotrader.domain.leadership_flow import (
+            extract_leadership_flow_score,
+            is_leadership_flow_fresh,
+        )
+
+        def _fresh_lf_score(item: dict[str, Any]) -> float | None:
+            if not self._leadership_flow_ranking_enabled:
+                return None
+            lf = item.get("leadership_flow")
+            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=6.0):
+                return None
+            return extract_leadership_flow_score(lf)
 
         def _watchlist_card_sort_key(
             item: dict[str, Any],
@@ -1801,7 +1814,7 @@ class AutoWatchlistService:
             stage_rank = 0 if readiness.get("watch_stage") in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
             att = str(readiness.get("attention") or "AWAITING_FRESH_BOOK")
             att_rank = ATTENTION_RANK.get(att, 9)
-            lf_score = extract_leadership_flow_score(item.get("leadership_flow"))
+            lf_score = _fresh_lf_score(item)
             has_lf = 0 if lf_score is not None else 1
             neg_lf = -lf_score if lf_score is not None else 0.0
             use_ask_dist = att in ("NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK")
@@ -1814,14 +1827,15 @@ class AutoWatchlistService:
             e.as_dict(now=ref_now, g2_supported_families=g2_supported_families)
             for e in on_radar
         ]
-        on_radar_dicts.sort(
-            key=lambda item: (
-                0 if extract_leadership_flow_score(item.get("leadership_flow")) is not None else 1,
-                -(extract_leadership_flow_score(item.get("leadership_flow")) or 0.0),
-                -float(item.get("score") or 0.0),
-                str(item.get("symbol") or ""),
+        if self._leadership_flow_ranking_enabled:
+            on_radar_dicts.sort(
+                key=lambda item: (
+                    0 if _fresh_lf_score(item) is not None else 1,
+                    -(_fresh_lf_score(item) or 0.0),
+                    -float(item.get("score") or 0.0),
+                    str(item.get("symbol") or ""),
+                )
             )
-        )
         armed_g2_count = sum(
             1
             for item in watchlist_dicts

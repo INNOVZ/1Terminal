@@ -220,6 +220,10 @@ def _get_auto_watchlist_service(runtime: Runtime | None = None) -> AutoWatchlist
             unknown_telemetry_grace_cycles=int(
                 getattr(settings, "watchlist_unknown_telemetry_grace_cycles", 0) or 0
             ),
+            leadership_flow_ranking_enabled=getattr(
+                settings, "leadership_flow_ranking_enabled", False
+            )
+            is True,
         )
     if not _auto_watchlist_backfilled:
         _auto_watchlist_backfilled = True

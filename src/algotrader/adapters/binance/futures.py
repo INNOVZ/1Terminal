@@ -288,8 +288,14 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             component_observed_at=component_times,
         )
 
-    async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | None] | None:
-        """Fetch optional public Top-Trader vs Global Retail L/S ratios (100% fail-open)."""
+    async def smart_money_positioning(
+        self, instrument: Instrument
+    ) -> dict[str, float | str | None] | None:
+        """Fetch optional public Top-Trader vs Global Retail L/S ratios (100% fail-open).
+
+        Preserves sample timestamps, requires top/global latest timestamps to agree within 1h,
+        and only populates `*_prev_6h_ratio` from a genuine 5h-7h prior sample.
+        """
         symbol = instrument.id.symbol
 
         async def _fetch(path: str) -> Any:
@@ -313,35 +319,61 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
         if not isinstance(top_raw, list) or not isinstance(glob_raw, list) or not top_raw or not glob_raw:
             return None
 
-        def _extract_series(rows: list[Any]) -> list[float]:
-            parsed: list[tuple[int, float]] = []
+        def _extract_series(rows: list[Any]) -> list[tuple[int, float]]:
+            by_ts: dict[int, float] = {}
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 raw_ratio = row.get("longShortRatio")
-                if raw_ratio is None:
+                raw_ts = row.get("timestamp")
+                if raw_ratio is None or raw_ts is None:
                     continue
                 try:
                     ratio = _decimal(raw_ratio)
+                    ts_ms = int(raw_ts)
                 except (InvalidOperation, ValueError, TypeError):
                     continue
-                if not ratio.is_finite() or ratio <= Decimal("0"):
+                if not ratio.is_finite() or ratio <= Decimal("0") or ts_ms <= 0:
                     continue
-                raw_ts = row.get("timestamp")
-                ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float, str)) and str(raw_ts).isdigit() else 0
-                parsed.append((ts_ms, float(ratio)))
-            parsed.sort(key=lambda item: item[0])
-            return [val for _, val in parsed]
+                by_ts[ts_ms] = float(ratio)
+            return sorted(by_ts.items(), key=lambda item: item[0])
+
+        def _pick_6h_prior(series: list[tuple[int, float]], latest_ts_ms: int) -> tuple[int, float] | None:
+            min_ms = 5 * 3_600_000
+            max_ms = 7 * 3_600_000
+            target_ms = 6 * 3_600_000
+            candidates = [
+                (ts_ms, val)
+                for ts_ms, val in series
+                if min_ms <= (latest_ts_ms - ts_ms) <= max_ms
+            ]
+            if not candidates:
+                return None
+            return min(candidates, key=lambda item: abs((latest_ts_ms - item[0]) - target_ms))
 
         top_series = _extract_series(top_raw)
         glob_series = _extract_series(glob_raw)
         if not top_series or not glob_series:
             return None
+        top_latest_ts, top_latest_val = top_series[-1]
+        glob_latest_ts, glob_latest_val = glob_series[-1]
+        if abs(top_latest_ts - glob_latest_ts) > 3_600_000:
+            return None
+
+        observed_ts_ms = min(top_latest_ts, glob_latest_ts)
+        top_prev = _pick_6h_prior(top_series, top_latest_ts)
+        glob_prev = _pick_6h_prior(glob_series, glob_latest_ts)
         return {
-            "top_trader_ls_ratio": top_series[-1],
-            "global_ls_ratio": glob_series[-1],
-            "top_trader_prev_6h_ratio": top_series[0] if len(top_series) >= 2 else None,
-            "global_prev_6h_ratio": glob_series[0] if len(glob_series) >= 2 else None,
+            "top_trader_ls_ratio": top_latest_val,
+            "global_ls_ratio": glob_latest_val,
+            "top_trader_prev_6h_ratio": top_prev[1] if top_prev is not None else None,
+            "global_prev_6h_ratio": glob_prev[1] if glob_prev is not None else None,
+            "observed_at": datetime.fromtimestamp(observed_ts_ms / 1000.0, tz=UTC).isoformat(),
+            "prev_6h_observed_at": (
+                datetime.fromtimestamp(top_prev[0] / 1000.0, tz=UTC).isoformat()
+                if top_prev is not None
+                else None
+            ),
         }
 
     async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Quote]:

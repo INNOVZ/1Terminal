@@ -42,7 +42,8 @@ export interface LeadershipFlowMetrics {
   score: number;
   tier: "LEADER" | "STRONG" | "NEUTRAL" | "LAGGARD" | string;
   direction?: string;
-  rs6_pp: number;
+  computed_at?: string;
+  rs6_pp?: number | null;
   abs_6h_pct?: number;
   va1: number;
   va6: number;
@@ -502,7 +503,7 @@ const CandidateCard = memo(function CandidateCard({
         <span
           title={
             opp.leadership_flow
-              ? `Market-Leadership + Smart-Money Flow ${opp.leadership_flow.score.toFixed(1)} (${opp.leadership_flow.tier}) · RS6 ${opp.leadership_flow.rs6_pp >= 0 ? "+" : ""}${opp.leadership_flow.rs6_pp.toFixed(1)}pp · VA1 ${opp.leadership_flow.va1.toFixed(1)}× · VA6 ${opp.leadership_flow.va6.toFixed(1)}× · Static coil ${Number(opp.score).toFixed(1)}`
+              ? `Market-Leadership + Smart-Money Flow ${opp.leadership_flow.score.toFixed(1)} (${opp.leadership_flow.tier})${opp.leadership_flow.rs6_pp != null ? ` · RS6 ${opp.leadership_flow.rs6_pp >= 0 ? "+" : ""}${opp.leadership_flow.rs6_pp.toFixed(1)}pp` : ""} · VA1 ${opp.leadership_flow.va1.toFixed(1)}× · VA6 ${opp.leadership_flow.va6.toFixed(1)}× · Static coil ${Number(opp.score).toFixed(1)}`
               : `Composite setup score ${Number(opp.score).toFixed(1)}`
           }
           style={{
@@ -588,19 +589,21 @@ const CandidateCard = memo(function CandidateCard({
             flexWrap: "wrap",
           }}
         >
-          <span
-            style={{
-              color:
-                (isShort ? -opp.leadership_flow.rs6_pp : opp.leadership_flow.rs6_pp) >= 0
-                  ? "var(--accent-emerald)"
-                  : "var(--accent-crimson)",
-              fontWeight: 700,
-            }}
-          >
-            RS6 {opp.leadership_flow.rs6_pp >= 0 ? "+" : ""}
-            {opp.leadership_flow.rs6_pp.toFixed(1)}pp
-          </span>
-          <span>· VA1 {opp.leadership_flow.va1.toFixed(1)}×</span>
+          {opp.leadership_flow.rs6_pp != null && (
+            <span
+              style={{
+                color:
+                  (isShort ? -opp.leadership_flow.rs6_pp : opp.leadership_flow.rs6_pp) >= 0
+                    ? "var(--accent-emerald)"
+                    : "var(--accent-crimson)",
+                fontWeight: 700,
+              }}
+            >
+              RS6 {opp.leadership_flow.rs6_pp >= 0 ? "+" : ""}
+              {opp.leadership_flow.rs6_pp.toFixed(1)}pp
+            </span>
+          )}
+          <span>{opp.leadership_flow.rs6_pp != null ? "· " : ""}VA1 {opp.leadership_flow.va1.toFixed(1)}×</span>
           {opp.leadership_flow.whale_divergence_ratio != null && (
             <span style={{ color: "#38bdf8" }}>
               · W {opp.leadership_flow.whale_divergence_ratio.toFixed(2)}×
@@ -1976,7 +1979,7 @@ function CandidateSidebar({
               overflow: "hidden",
               textOverflow: "ellipsis",
             }}
-            title={`Market-Leadership + Smart-Money Flow ${ep.leadership_flow.score.toFixed(1)} (${ep.leadership_flow.tier}) · RS6 ${ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}${ep.leadership_flow.rs6_pp.toFixed(1)}pp · VA1 ${ep.leadership_flow.va1.toFixed(1)}× · VA6 ${ep.leadership_flow.va6.toFixed(1)}×`}
+            title={`Market-Leadership + Smart-Money Flow ${ep.leadership_flow.score.toFixed(1)} (${ep.leadership_flow.tier})${ep.leadership_flow.rs6_pp != null ? ` · RS6 ${ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}${ep.leadership_flow.rs6_pp.toFixed(1)}pp` : ""} · VA1 ${ep.leadership_flow.va1.toFixed(1)}× · VA6 ${ep.leadership_flow.va6.toFixed(1)}×`}
           >
             <span
               style={{
@@ -1991,10 +1994,12 @@ function CandidateSidebar({
             >
               FLOW {ep.leadership_flow.score.toFixed(0)}
             </span>
-            <span>
-              · RS6 {ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}
-              {ep.leadership_flow.rs6_pp.toFixed(1)}pp
-            </span>
+            {ep.leadership_flow.rs6_pp != null && (
+              <span>
+                · RS6 {ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}
+                {ep.leadership_flow.rs6_pp.toFixed(1)}pp
+              </span>
+            )}
             <span>· VA1 {ep.leadership_flow.va1.toFixed(1)}×</span>
             {ep.leadership_flow.whale_divergence_ratio != null && (
               <span style={{ color: "#38bdf8" }}>

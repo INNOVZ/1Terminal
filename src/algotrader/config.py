@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     coil_trigger_15m_recovery_graduation_enabled: bool = False
     emerging_monitoring_enabled: bool = False
     family_activation_enabled: bool = False
+    leadership_flow_ranking_enabled: bool = False
     bearish_continuation_enabled: bool = False
     bearish_continuation_canary_enabled: bool = False
     post_blowoff_unwind_watch_enabled: bool = False

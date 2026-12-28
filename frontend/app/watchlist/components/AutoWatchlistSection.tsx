@@ -871,8 +871,9 @@ export default function AutoWatchlistSection({
                             </strong>
                             {" "}
                             <span>
-                              (RS6 {ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}
-                              {ep.leadership_flow.rs6_pp.toFixed(1)}pp · VA1 {ep.leadership_flow.va1.toFixed(1)}× · VA6 {ep.leadership_flow.va6.toFixed(1)}×
+                              ({ep.leadership_flow.rs6_pp != null
+                                ? `RS6 ${ep.leadership_flow.rs6_pp >= 0 ? "+" : ""}${ep.leadership_flow.rs6_pp.toFixed(1)}pp · `
+                                : ""}VA1 {ep.leadership_flow.va1.toFixed(1)}× · VA6 {ep.leadership_flow.va6.toFixed(1)}×
                               {ep.leadership_flow.whale_divergence_ratio != null
                                 ? ` · Whale ${ep.leadership_flow.whale_divergence_ratio.toFixed(2)}×`
                                 : ""}

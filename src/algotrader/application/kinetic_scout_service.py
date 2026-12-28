@@ -113,6 +113,16 @@ class _SubsetScoutMarket:
             })
         return bars
 
+    async def spot_candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+        fn = getattr(self._inner, "spot_candles", None)
+        if not callable(fn):
+            return ()
+        try:
+            bars = await fn(instrument, interval, limit)
+            return bars if isinstance(bars, Sequence) else ()
+        except Exception:
+            return ()
+
 
 class _ScoutDerivatives:
     """Retain the same Stage-2 snapshots for the frozen-bracket check."""
@@ -125,6 +135,15 @@ class _ScoutDerivatives:
         snapshot = await self._source.derivatives_snapshot(instrument)
         self.snapshots[instrument.id] = snapshot
         return snapshot
+
+    async def smart_money_positioning(self, instrument: Instrument) -> Any:
+        fn = getattr(self._source, "smart_money_positioning", None)
+        if not callable(fn):
+            return None
+        try:
+            return await fn(instrument)
+        except Exception:
+            return None
 
 
 class KineticScoutService:

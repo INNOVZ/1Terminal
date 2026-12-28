@@ -119,6 +119,7 @@ async def replay_scan(record: ScanRecord) -> ReplayReport:
             "coil_trigger_15m_recovery_graduation_enabled": False,
             "emerging_monitoring_enabled": False,
             "family_activation_enabled": False,
+            "leadership_flow_ranking_enabled": False,
             **record.identity["configuration"],
             "_env_file": None,
         }

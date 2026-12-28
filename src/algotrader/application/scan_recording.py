@@ -87,6 +87,8 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["emerging_monitoring_enabled"] = True
     if settings.family_activation_enabled:
         config["family_activation_enabled"] = True
+    if settings.leadership_flow_ranking_enabled:
+        config["leadership_flow_ranking_enabled"] = True
     return config
 
 
@@ -176,12 +178,12 @@ class RecordingMarketData:
         provider = self.derivatives
         return cast(DerivativesSnapshot, await self.tape.capture("derivatives_snapshot", {"instrument": instrument}, lambda: provider.derivatives_snapshot(instrument)))
 
-    async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | None] | None:
+    async def smart_money_positioning(self, instrument: Instrument) -> dict[str, float | str | None] | None:
         fn = getattr(self.derivatives, "smart_money_positioning", None) if self.derivatives is not None else None
         if not callable(fn):
             return None
 
-        async def _safe_pos() -> dict[str, float | None] | None:
+        async def _safe_pos() -> dict[str, float | str | None] | None:
             try:
                 raw = await fn(instrument)
             except Exception:
@@ -194,15 +196,19 @@ class RecordingMarketData:
                 return None
             prev_top = raw.get("top_trader_prev_6h_ratio")
             prev_glob = raw.get("global_prev_6h_ratio")
+            obs_at = raw.get("observed_at")
+            prev_obs_at = raw.get("prev_6h_observed_at")
             return {
                 "top_trader_ls_ratio": float(top_r),
                 "global_ls_ratio": float(glob_r),
                 "top_trader_prev_6h_ratio": float(prev_top) if isinstance(prev_top, (int, float)) else None,
                 "global_prev_6h_ratio": float(prev_glob) if isinstance(prev_glob, (int, float)) else None,
+                "observed_at": obs_at if isinstance(obs_at, str) else None,
+                "prev_6h_observed_at": prev_obs_at if isinstance(prev_obs_at, str) else None,
             }
 
         return cast(
-            dict[str, float | None] | None,
+            dict[str, float | str | None] | None,
             await self.tape.capture(
                 "smart_money_positioning",
                 {"instrument": instrument},
