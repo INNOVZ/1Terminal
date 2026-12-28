@@ -1207,6 +1207,83 @@ async def test_watchlist_breakout_breakdown_trigger_alerts_legacy_upgrade_and_15
     assert "HYPE  " in digest.html_text and "HYPE *" not in digest.html_text
     assert "* trigger crossed" in digest.html_text
 
+    # 3b. 4H Status Digest aligns with Sidebar: excludes MONITORING_ONLY, unknown-telemetry grace,
+    #     and live Radar duplicates from 48H WATCHLIST table while reporting Monitoring count cleanly.
+    aligned_digest = build_status_digest_message(
+        radar_opportunities=[
+            {
+                "symbol": "BLUAIUSDT",
+                "direction": "short",
+                "score": 80.6,
+                "suggested_targets": ["0.00606"],
+                "checklist": [{"passed": True} for _ in range(5)],
+            }
+        ],
+        watchlist_rows=[
+            {
+                "episode_id": "ep-sky",
+                "symbol": "SKYUSDT",
+                "direction": "long",
+                "score": 92.0,
+                "target_1": 0.0466,
+                "current_return_pct": 0.88,
+                "breakout_touched": False,
+                "watchlist_readiness": {"watch_stage": "ARMED_G2_CONFIRMATION"},
+            },
+            {
+                "episode_id": "ep-uni",
+                "symbol": "UNIUSDT",
+                "direction": "long",
+                "score": 88.0,
+                "target_1": 5.315,
+                "current_return_pct": -4.63,
+                "watchlist_readiness": {
+                    "watch_stage": "MONITORING_ONLY",
+                    "readiness_blocker": "stalled_below_ceiling_breakout",
+                },
+            },
+            {
+                "episode_id": "ep-night",
+                "symbol": "NIGHTUSDT",
+                "direction": "long",
+                "score": 95.0,
+                "target_1": 0.0419,
+                "eviction_reason": "transient_unknown_telemetry_grace",
+                "radar_status_label": "DATA GRACE WATCH",
+                "checklist": [{"status": "unknown", "passed": False} for _ in range(5)],
+                "watchlist_readiness": {"watch_stage": "ARMED_G2_CONFIRMATION"},
+            },
+            {
+                "episode_id": "ep-cow",
+                "symbol": "COWUSDT",
+                "direction": "short",
+                "score": 84.0,
+                "target_1": 0.0978,
+                "watchlist_readiness": {
+                    "watch_stage": "MONITORING_ONLY",
+                    "readiness_blocker": "short_monitoring_only",
+                },
+            },
+            {
+                "episode_id": "ep-bluai-dup",
+                "symbol": "BLUAIUSDT",
+                "direction": "short",
+                "score": 80.6,
+                "target_1": 0.00606,
+                "watchlist_readiness": {"watch_stage": "ARMED_G2_CONFIRMATION"},
+            },
+        ],
+        interval_hours=4,
+        app_base_url="https://alfaterminal.online",
+        now=now,
+    )
+    assert "48H WATCHLIST (1)" in aligned_digest.html_text
+    assert "SKY" in aligned_digest.html_text
+    assert "UNI" not in aligned_digest.html_text
+    assert "NIGHT" not in aligned_digest.html_text
+    assert "COW" not in aligned_digest.html_text
+    assert "+3 monitoring only on /watchlist" in aligned_digest.html_text
+
     # 4. 15m tick helper skips when full scan holds _scan_execution_lock, and signals Telegram when free.
     refresh_calls = 0
     wl_signals = 0

@@ -1163,6 +1163,33 @@ def status_digest_bucket_id(now: datetime, interval_hours: int) -> str:
     return f"{utc_now.strftime('%Y-%m-%d')}:H{bucket_hour:02d}"
 
 
+def _is_armed_watchlist_row(row: Mapping[str, Any]) -> bool:
+    """Mirror Sidebar Watchlist visibility: keep Armed G2 coils (and legacy rows without readiness),
+    and exclude MONITORING_ONLY or transient unknown-telemetry grace holds."""
+    eviction_reason = str(row.get("eviction_reason") or "").strip()
+    status_label = str(row.get("radar_status_label") or "").strip()
+    readiness = row.get("watchlist_readiness")
+    readiness_map = readiness if isinstance(readiness, Mapping) else None
+    blocker = str(readiness_map.get("readiness_blocker") or "").strip() if readiness_map else ""
+    if (
+        eviction_reason == "transient_unknown_telemetry_grace"
+        or status_label == "DATA GRACE WATCH"
+        or blocker == "telemetry_unavailable_grace"
+    ):
+        return False
+    checklist = row.get("checklist")
+    if (
+        isinstance(checklist, Sequence)
+        and not isinstance(checklist, (str, bytes))
+        and len(checklist) > 0
+        and all(isinstance(item, Mapping) and item.get("status") == "unknown" for item in checklist)
+    ):
+        return False
+    if readiness_map is None or not readiness_map.get("watch_stage"):
+        return True
+    return str(readiness_map.get("watch_stage")) == "ARMED_G2_CONFIRMATION"
+
+
 def build_status_digest_message(
     *,
     radar_opportunities: Sequence[Mapping[str, Any]],
@@ -1183,17 +1210,22 @@ def build_status_digest_message(
     stamp = utc_now.strftime("%Y-%m-%d %H:%M UTC")
 
     radar_map = canonicalize_radar_baseline(radar_opportunities)
+    radar_symbols = {str(item["symbol"]).upper() for item in radar_map.values()}
     wl_rows_norm: list[dict[str, Any]] = []
     seen_wl: set[str] = set()
+    monitoring_wl_count = 0
     for row in watchlist_rows:
         sym = _normalize_symbol(row.get("symbol"))
-        if sym is None:
+        if sym is None or sym in radar_symbols:
             continue
         direction = str(row.get("direction") or "long").strip().lower()
         pair = f"{sym}:{direction}"
         if pair in seen_wl:
             continue
         seen_wl.add(pair)
+        if not _is_armed_watchlist_row(row):
+            monitoring_wl_count += 1
+            continue
         ret_val = row.get("current_return_pct")
         try:
             ret_num = float(ret_val) if ret_val is not None and ret_val != "" else None
@@ -1301,7 +1333,10 @@ def build_status_digest_message(
 
     lines.extend(["", f"<b>48H WATCHLIST ({len(wl_rows_norm)})</b>{split_note}"])
     if not wl_rows_norm:
-        lines.append("<i>None active.</i>")
+        if monitoring_wl_count > 0:
+            lines.append(f"<i>None armed ({monitoring_wl_count} monitoring only on /watchlist).</i>")
+        else:
+            lines.append("<i>None active.</i>")
     else:
         wl_table: list[str] = []
         has_triggered = False
@@ -1338,8 +1373,13 @@ def build_status_digest_message(
         if len(wl_rows_norm) > shown_count:
             wl_table.append(f"+{len(wl_rows_norm) - shown_count} more")
         lines.append(f"<pre>{html.escape(chr(10).join(wl_table))}</pre>")
+        wl_footnotes: list[str] = []
         if has_triggered:
-            lines.append("<i>* trigger crossed</i>")
+            wl_footnotes.append("* trigger crossed")
+        if monitoring_wl_count > 0:
+            wl_footnotes.append(f"+{monitoring_wl_count} monitoring only on /watchlist")
+        if wl_footnotes:
+            lines.append(f"<i>{' · '.join(wl_footnotes)}</i>")
 
     btn_row_1: list[tuple[str, str]] = [
         ("Radar ↗", f"{base}/"),
