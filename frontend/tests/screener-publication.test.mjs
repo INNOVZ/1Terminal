@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { screenerPublication } from "../app/lib/screenerPublication.ts";
+import {
+  preserveWatchlistSelectionOnRadarClear,
+  screenerPublication,
+} from "../app/lib/screenerPublication.ts";
 
 test("scheduled snapshots replace the previous cohort including an authoritative empty result", () => {
   const previous = [{ symbol: "OLDUSDT" }];
@@ -27,4 +30,12 @@ test("withheld state always clears publication even when a scan is active", () =
 test("manual/init progress remains distinct from an authoritative empty scan", () => {
   assert.equal(screenerPublication({ is_scanning: true, opportunities: [] }).action, "progress");
   assert.equal(screenerPublication({ is_scanning: false, opportunities: [] }).action, "replace");
+});
+
+test("preserveWatchlistSelectionOnRadarClear preserves linked WATCHLIST_48H episodes while clearing Radar cards", () => {
+  const watchlistOpp = { symbol: "SOLUSDT", radar_status: "WATCHLIST_48H" };
+  const radarOpp = { symbol: "BTCUSDT", radar_status: "ON_RADAR" };
+  assert.equal(preserveWatchlistSelectionOnRadarClear(watchlistOpp), watchlistOpp);
+  assert.equal(preserveWatchlistSelectionOnRadarClear(radarOpp), null);
+  assert.equal(preserveWatchlistSelectionOnRadarClear(null), null);
 });

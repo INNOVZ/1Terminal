@@ -30,9 +30,11 @@ import {
 import { st2EpisodeHref, type ST2Episode } from "./lib/st2Episode";
 import { formatCandidatePrice } from "./components/CandidateSidebar";
 import { operatorRequestHeaders } from "./lib/operatorClient";
-import { isWithheldStatus, screenerPublication } from "./lib/screenerPublication";
-import { emitCandidateSnapshot } from "./lib/candidateNotificationRuntime";
-import { preserveWatchlistSelectionOnRadarClear } from "./lib/candidateNotifications";
+import {
+  isWithheldStatus,
+  preserveWatchlistSelectionOnRadarClear,
+  screenerPublication,
+} from "./lib/screenerPublication";
 import { getSupabaseClient, type UserWatchlistRow } from "./lib/supabaseClient";
 import { AccountScope, type AccountTicket } from "./lib/accountScope";
 
@@ -979,7 +981,6 @@ function RadarPageContent() {
 
       const controller = new AbortController();
       const requestTimeout = setTimeout(() => controller.abort(), 25000);
-      const requestStartedAtMs = Date.now();
       const res = await fetch(url, {
         cache: "no-store",
         credentials: "same-origin",
@@ -991,7 +992,6 @@ function RadarPageContent() {
       let data: ScreenerResponse | null = null;
       if (res && res.ok) {
         data = (await res.json()) as ScreenerResponse;
-        emitCandidateSnapshot("radar", data, requestStartedAtMs);
       } else if (isLiveRefresh && res && !res.ok) {
         setIsScanning(false);
         setScanSource(null);
@@ -1252,11 +1252,9 @@ function RadarPageContent() {
   const fetchAutoWatchlist = useCallback(async () => {
     const seq = ++autoWatchlistNextSeqRef.current;
     try {
-      const requestStartedAtMs = Date.now();
       const res = await fetch("/api/watchlist/auto?days=7", { cache: "no-store" }).catch(() => null);
       if (!res || !res.ok) return;
       const payload = (await res.json()) as { watchlist?: SidebarWatchlistEpisode[] };
-      emitCandidateSnapshot("watchlist", payload, requestStartedAtMs);
       if (Array.isArray(payload.watchlist) && seq >= autoWatchlistCompletedSeqRef.current) {
         autoWatchlistCompletedSeqRef.current = seq;
         setAutoWatchlist(payload.watchlist);
@@ -1350,14 +1348,12 @@ function RadarPageContent() {
     };
     const fetchShadowShorts = async () => {
       try {
-        const requestStartedAtMs = Date.now();
         const res = await fetch("/api/screener/pbu-watch", { cache: "no-store" }).catch(() => null);
         if (!res || !res.ok) return;
         const payload = (await res.json()) as {
           enabled?: boolean; active?: PbuShadowEpisode[]; resolved?: PbuShadowEpisode[];
           watchlist_stages?: PbuWatchlistStage[];
         };
-        emitCandidateSnapshot("pbu", payload, requestStartedAtMs);
         setPbuWatchlistStages(payload.enabled === true && Array.isArray(payload.watchlist_stages)
           ? payload.watchlist_stages.filter((row) => /^[A-Z0-9]{2,24}$/.test(row.symbol)
             && (row.stage === "early_watch" || row.stage === "exhaustion_staging")

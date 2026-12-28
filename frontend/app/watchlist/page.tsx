@@ -4,7 +4,7 @@ import { Suspense, useEffect, useState, useMemo, useCallback, useRef } from "rea
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AccountScope } from "../lib/accountScope";
-import { parseWatchlistTab, watchlistTabHref } from "../lib/candidateNotifications";
+import { parseWatchlistTab, watchlistTabHref } from "../lib/watchlistTab";
 import type { User } from "@supabase/supabase-js";
 import {
   BookmarkCheck,

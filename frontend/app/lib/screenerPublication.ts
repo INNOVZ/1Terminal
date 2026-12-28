@@ -29,3 +29,9 @@ export function screenerPublication(envelope: PublicationEnvelope) {
   }
   return { action: "replace" as const, status, detail: null };
 }
+
+export function preserveWatchlistSelectionOnRadarClear<
+  T extends { radar_status?: string | null },
+>(prev: T | null): T | null {
+  return prev?.radar_status === "WATCHLIST_48H" ? prev : null;
+}
