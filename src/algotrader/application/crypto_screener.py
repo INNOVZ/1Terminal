@@ -1447,17 +1447,23 @@ class CryptoOpportunityScreener:
 
             if fetch_insts and (callable(pos_fn) or callable(spot_fn)):
                 lf_sem = asyncio.Semaphore(6)
-                lf_pos_requests = len(fetch_insts) if callable(pos_fn) else 0
-                lf_spot_requests = len(fetch_insts) if callable(spot_fn) else 0
+                queued_timeout_check = getattr(market, "was_lf_queued_timeout", None)
+                record_queued_timeout = getattr(market, "record_lf_queued_timeout", None)
+                started_syms: set[str] = set()
 
                 async def _fetch_lf_extras(
                     inst: Instrument,
                 ) -> tuple[str, SmartMoneyPositioning | None, Sequence[Candle]]:
+                    nonlocal lf_pos_requests, lf_spot_requests
                     sym = inst.id.symbol
                     pos_obj: SmartMoneyPositioning | None = None
                     spot_bars: Sequence[Candle] = ()
                     async with lf_sem:
+                        if callable(queued_timeout_check) and (await queued_timeout_check(inst)) is True:
+                            raise asyncio.CancelledError
+                        started_syms.add(sym)
                         if callable(pos_fn):
+                            lf_pos_requests += 1
                             try:
                                 raw_pos = await asyncio.wait_for(pos_fn(inst), timeout=3.5)
                                 if isinstance(raw_pos, SmartMoneyPositioning):
@@ -1482,6 +1488,9 @@ class CryptoOpportunityScreener:
                                                 else None
                                             ),
                                             observed_at=_parse_iso_opt(raw_pos.get("observed_at")),
+                                            oldest_observed_at=_parse_iso_opt(
+                                                raw_pos.get("oldest_observed_at")
+                                            ),
                                             prev_6h_observed_at=_parse_iso_opt(
                                                 raw_pos.get("prev_6h_observed_at")
                                             ),
@@ -1489,6 +1498,7 @@ class CryptoOpportunityScreener:
                             except Exception:
                                 pos_obj = None
                         if callable(spot_fn):
+                            lf_spot_requests += 1
                             try:
                                 raw_spot = await asyncio.wait_for(
                                     spot_fn(inst, "1h", 8), timeout=3.5
@@ -1499,13 +1509,21 @@ class CryptoOpportunityScreener:
                                 spot_bars = ()
                     return sym, pos_obj, spot_bars
 
-                tasks = [asyncio.create_task(_fetch_lf_extras(inst)) for inst in fetch_insts]
+                task_by_inst = [
+                    (inst, asyncio.create_task(_fetch_lf_extras(inst)))
+                    for inst in fetch_insts
+                ]
+                tasks = [t for _, t in task_by_inst]
                 done, pending = await asyncio.wait(tasks, timeout=8.0)
                 if pending:
-                    lf_timed_out = len(pending)
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+                    if callable(record_queued_timeout):
+                        for inst, task in task_by_inst:
+                            if task in pending and inst.id.symbol not in started_syms:
+                                await record_queued_timeout(inst)
+                lf_timed_out = sum(1 for task in tasks if task.cancelled())
                 for task in done:
                     if not task.cancelled() and task.exception() is None:
                         sym, pos_obj, spot_bars = task.result()
@@ -1730,7 +1748,8 @@ class CryptoOpportunityScreener:
         final_opps, deduped_longs, deduped_shorts, _ = _curate_pool(
             opportunities, rank_by_flow=use_flow_ranking
         )
-        # Always compute deterministic shadow comparison on the exact same qualified pool & caps
+        # Always persist a complete, deterministic per-scan shadow comparison on the exact same
+        # qualified pool & desk caps (including displaced/promoted candidates & bracket context).
         if opportunities:
             shadow_opps, _, _, _ = _curate_pool(
                 opportunities, rank_by_flow=not use_flow_ranking
@@ -1741,7 +1760,29 @@ class CryptoOpportunityScreener:
             flow_radar = [o.instrument.id.symbol for o in flow_sel if o.publication_lane != "WATCHLIST_COIL"]
             legacy_wl = [o.instrument.id.symbol for o in legacy_sel if o.publication_lane == "WATCHLIST_COIL"]
             flow_wl = [o.instrument.id.symbol for o in flow_sel if o.publication_lane == "WATCHLIST_COIL"]
+            shadow_candidates = [
+                {
+                    "symbol": o.instrument.id.symbol,
+                    "direction": o.direction.value,
+                    "lane": o.publication_lane,
+                    "setup_label": o.setup_label.value,
+                    "static_score": float(o.score),
+                    "legacy_conviction": round(_legacy_conviction(o), 2),
+                    "flow_score": extract_leadership_flow_score(o.leadership_flow),
+                    "flow_tier": (o.leadership_flow or {}).get("tier"),
+                    "rs6_pp": (o.leadership_flow or {}).get("rs6_pp"),
+                    "va1": (o.leadership_flow or {}).get("va1"),
+                    "va6": (o.leadership_flow or {}).get("va6"),
+                    "sources": list((o.leadership_flow or {}).get("sources") or ()),
+                    "computed_at": (o.leadership_flow or {}).get("computed_at"),
+                    "entry": str(o.suggested_entry),
+                    "stop": str(o.suggested_stop),
+                    "target_1": str(o.suggested_targets[0]) if o.suggested_targets else None,
+                }
+                for o in opportunities
+            ]
             self.last_leadership_flow_shadow = {
+                "evaluated_at": lf_reference_at.isoformat(),
                 "ranking_mode": "active" if use_flow_ranking else "shadow",
                 "qualified_pool_size": len(opportunities),
                 "legacy_radar": legacy_radar,
@@ -1753,11 +1794,27 @@ class CryptoOpportunityScreener:
                 "would_promote_watchlist": [s for s in flow_wl if s not in set(legacy_wl)],
                 "would_displace_watchlist": [s for s in legacy_wl if s not in set(flow_wl)],
                 "order_changed": (legacy_radar != flow_radar) or (legacy_wl != flow_wl),
+                "candidates": shadow_candidates,
             }
+            self._note(
+                "*",
+                "leadership_flow_shadow",
+                "evaluated",
+                **self.last_leadership_flow_shadow,
+            )
             if self.last_leadership_flow_shadow["order_changed"]:
                 log.info(
                     "leadership_flow_shadow_comparison",
-                    **self.last_leadership_flow_shadow,
+                    evaluated_at=self.last_leadership_flow_shadow["evaluated_at"],
+                    ranking_mode=self.last_leadership_flow_shadow["ranking_mode"],
+                    legacy_radar=legacy_radar,
+                    flow_radar=flow_radar,
+                    would_promote_radar=self.last_leadership_flow_shadow["would_promote_radar"],
+                    would_displace_radar=self.last_leadership_flow_shadow["would_displace_radar"],
+                    legacy_watchlist=legacy_wl,
+                    flow_watchlist=flow_wl,
+                    would_promote_watchlist=self.last_leadership_flow_shadow["would_promote_watchlist"],
+                    would_displace_watchlist=self.last_leadership_flow_shadow["would_displace_watchlist"],
                 )
         else:
             self.last_leadership_flow_shadow = None

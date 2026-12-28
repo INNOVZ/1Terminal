@@ -28,7 +28,7 @@ WEIGHT_CVD = 0.20
 WEIGHT_POSITIONING = 0.20
 
 BAR_INTERVAL_SECONDS = 3600
-BAR_STEP_TOLERANCE_SECONDS = 60
+BAR_STEP_TOLERANCE_SECONDS = 2
 BAR_FRESHNESS_MAX_AGE_SECONDS = 7200  # Latest closed 1H bar must be within 2h of reference_at
 SPOT_MIN_VOLUME_SHARE_PCT = 5.0  # Minimum Spot share of 6h combined volume to blend Spot CVD
 SPOT_FOMO_LIFT_MIN_SHARE_PCT = 10.0  # Minimum Spot share required to lift Perp >+8% FOMO penalty
@@ -46,6 +46,7 @@ class SmartMoneyPositioning:
     top_trader_prev_6h_ratio: float | None = None
     global_prev_6h_ratio: float | None = None
     observed_at: datetime | None = None
+    oldest_observed_at: datetime | None = None
     prev_6h_observed_at: datetime | None = None
 
 
@@ -53,9 +54,10 @@ def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, val))
 
 
-def _bar_minute_key(dt: datetime) -> int:
-    """Minute-quantized UTC key so Binance xx:59:59.999 and xx:00:00.000 align cleanly."""
-    return int(round(dt.timestamp() / 60.0))
+def _bar_close_sec(dt: datetime) -> int:
+    """Exact-second UTC bar close key: snaps only Binance's 1ms xx:59:59.999 close to xx:00:00."""
+    ts_ms = int(round(dt.timestamp() * 1000.0))
+    return (ts_ms + 1) // 1000
 
 
 def _closed_bars(candles: Sequence[Candle], reference_at: datetime) -> list[Candle]:
@@ -63,7 +65,7 @@ def _closed_bars(candles: Sequence[Candle], reference_at: datetime) -> list[Cand
     for c in candles:
         if not c.closed or c.closed_at > reference_at:
             continue
-        by_close[_bar_minute_key(c.closed_at)] = c
+        by_close[_bar_close_sec(c.closed_at)] = c
     return sorted(by_close.values(), key=lambda c: c.closed_at)
 
 
@@ -217,10 +219,23 @@ def _score_positioning(
     is_short: bool,
     reference_at: datetime,
 ) -> tuple[float, float, float | None] | None:
-    """Score Binance Top-Trader vs Global Retail L/S ratio divergence -> (score, div_ratio, delta_6h_pct)."""
-    if positioning.observed_at is not None:
-        age_sec = (reference_at - positioning.observed_at).total_seconds()
-        if age_sec < -60.0 or age_sec > POSITIONING_MAX_AGE_SECONDS:
+    """Score Binance Top-Trader vs Global Retail L/S ratio divergence -> (score, div_ratio, delta_6h_pct).
+
+    Requires an explicit timezone-aware `observed_at` (newest constituent timestamp) that is
+    not after `reference_at` and not stale (> 2.5h). When `oldest_observed_at` is also provided,
+    validates that the older constituent is neither in the future nor stale. Requires an explicit
+    `prev_6h_observed_at` within 5h-7h prior before crediting any 6h positioning delta.
+    """
+    if positioning.observed_at is None or positioning.observed_at.tzinfo is None:
+        return None
+    newest_age_sec = (reference_at - positioning.observed_at).total_seconds()
+    if newest_age_sec < 0.0 or newest_age_sec > POSITIONING_MAX_AGE_SECONDS:
+        return None
+    if positioning.oldest_observed_at is not None:
+        if positioning.oldest_observed_at.tzinfo is None:
+            return None
+        oldest_age_sec = (reference_at - positioning.oldest_observed_at).total_seconds()
+        if oldest_age_sec < 0.0 or oldest_age_sec > POSITIONING_MAX_AGE_SECONDS:
             return None
 
     top_r = max(0.05, float(positioning.top_trader_ls_ratio))
@@ -232,19 +247,18 @@ def _score_positioning(
 
     delta_6h_pct: float | None = None
     dir_delta_bonus = 0.0
-    prev_window_ok = True
-    if positioning.observed_at is not None and positioning.prev_6h_observed_at is not None:
-        span_sec = (positioning.observed_at - positioning.prev_6h_observed_at).total_seconds()
-        prev_window_ok = POSITIONING_6H_MIN_SECONDS <= span_sec <= POSITIONING_6H_MAX_SECONDS
     if (
-        prev_window_ok
+        positioning.prev_6h_observed_at is not None
+        and positioning.prev_6h_observed_at.tzinfo is not None
         and positioning.top_trader_prev_6h_ratio is not None
         and positioning.top_trader_prev_6h_ratio > 0.05
     ):
-        prev_r = float(positioning.top_trader_prev_6h_ratio)
-        delta_6h_pct = (top_r - prev_r) / prev_r * 100.0
-        dir_delta = -delta_6h_pct if is_short else delta_6h_pct
-        dir_delta_bonus = max(-18.0, min(20.0, dir_delta * 1.1))
+        span_sec = (positioning.observed_at - positioning.prev_6h_observed_at).total_seconds()
+        if POSITIONING_6H_MIN_SECONDS <= span_sec <= POSITIONING_6H_MAX_SECONDS:
+            prev_r = float(positioning.top_trader_prev_6h_ratio)
+            delta_6h_pct = (top_r - prev_r) / prev_r * 100.0
+            dir_delta = -delta_6h_pct if is_short else delta_6h_pct
+            dir_delta_bonus = max(-18.0, min(20.0, dir_delta * 1.1))
 
     # dir_log_div: 0 -> 50, +0.35 (~1.42x) -> 76, +0.60 (~1.82x) -> 95, -0.35 -> 24
     base_score = 50.0 + dir_log_div * 75.0 + dir_delta_bonus
@@ -297,9 +311,9 @@ def compute_leadership_flow(
     rs6_pp: float | None = None
     rs6_score: float | None = None
     if closed_btc:
-        btc_by_key = {_bar_minute_key(b.closed_at): b for b in closed_btc}
-        b_now_bar = btc_by_key.get(_bar_minute_key(perp_now_bar.closed_at))
-        b_6h_bar = btc_by_key.get(_bar_minute_key(perp_6h_bar.closed_at))
+        btc_by_key = {_bar_close_sec(b.closed_at): b for b in closed_btc}
+        b_now_bar = btc_by_key.get(_bar_close_sec(perp_now_bar.closed_at))
+        b_6h_bar = btc_by_key.get(_bar_close_sec(perp_6h_bar.closed_at))
         if b_now_bar is not None and b_6h_bar is not None:
             b_now = float(b_now_bar.close)
             b_6h = float(b_6h_bar.close)
@@ -341,8 +355,8 @@ def compute_leadership_flow(
     spot_lead_pp: float | None = None
     spot_volume_share_pct: float | None = None
     if spot_candles_1h:
-        spot_by_key = {_bar_minute_key(b.closed_at): b for b in _closed_bars(spot_candles_1h, reference_at)}
-        aligned_spot = [spot_by_key.get(_bar_minute_key(b.closed_at)) for b in perp_last6]
+        spot_by_key = {_bar_close_sec(b.closed_at): b for b in _closed_bars(spot_candles_1h, reference_at)}
+        aligned_spot = [spot_by_key.get(_bar_close_sec(b.closed_at)) for b in perp_last6]
         if all(bar is not None for bar in aligned_spot):
             spot_bars_6 = [bar for bar in aligned_spot if bar is not None]
             spot_cvd_raw, spot_6h_qv = _net_taker_cvd_ratio(spot_bars_6)

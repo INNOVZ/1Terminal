@@ -88,11 +88,13 @@ class _SubsetScoutMarket:
         selected: Sequence[Instrument],
         quotes_by_symbol: dict[str, Quote],
         candle_evidence: list[dict[str, Any]] | None = None,
+        spot_market: MarketDataPort | None = None,
     ) -> None:
         self._inner = inner
         self._selected = tuple(selected)
         self._quotes_by_symbol = quotes_by_symbol
         self._candle_evidence = candle_evidence
+        self._spot_market = spot_market
         self.venue: Venue = getattr(inner, "venue", Venue.BINANCE_USDM)
 
     async def instruments(self) -> Sequence[Instrument]:
@@ -114,12 +116,20 @@ class _SubsetScoutMarket:
         return bars
 
     async def spot_candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+        if self._spot_market is not None:
+            try:
+                bars = await asyncio.wait_for(
+                    self._spot_market.candles(instrument, interval, limit), timeout=3.5
+                )
+                return tuple(b for b in bars if isinstance(b, Candle)) if isinstance(bars, Sequence) else ()
+            except Exception:
+                return ()
         fn = getattr(self._inner, "spot_candles", None)
         if not callable(fn):
             return ()
         try:
             bars = await fn(instrument, interval, limit)
-            return bars if isinstance(bars, Sequence) else ()
+            return tuple(b for b in bars if isinstance(b, Candle)) if isinstance(bars, Sequence) else ()
         except Exception:
             return ()
 
@@ -254,7 +264,12 @@ class KineticScoutService:
             if episode.trigger_price is not None else {},
         )
         opportunities = await screener.screen(
-            _SubsetScoutMarket(self._market, [btc, instrument], local_quotes),
+            _SubsetScoutMarket(
+                self._market,
+                [btc, instrument],
+                local_quotes,
+                spot_market=self._spot_market,
+            ),
             derivatives_port=snapshots, mode=ScreenerMode.ALL, target_direction=Direction.LONG,
             max_symbols=2, enforce_quality=True, top_gainer_symbols=top10,
         )
@@ -617,7 +632,11 @@ class KineticScoutService:
                     quotes_by_sym.update({q.instrument_id.symbol:q for q in refreshed})
                     decision_now = self._live_now()
                 subset_market = _SubsetScoutMarket(
-                    self._market, subset_insts, quotes_by_sym, deep_candles if capture_h1 else None,
+                    self._market,
+                    subset_insts,
+                    quotes_by_sym,
+                    deep_candles if capture_h1 else None,
+                    spot_market=self._spot_market,
                 )
                 v33_settings = self._settings.model_copy(update={
                     "kinetic_ignition_v33_enabled": True,

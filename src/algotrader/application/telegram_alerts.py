@@ -17,7 +17,10 @@ from urllib.parse import quote
 import httpx
 
 from algotrader.config import Settings
-from algotrader.domain.leadership_flow import extract_leadership_flow_score
+from algotrader.domain.leadership_flow import (
+    extract_leadership_flow_score,
+    is_leadership_flow_fresh,
+)
 from algotrader.infrastructure.telegram_alerts import (
     OutboxMessage,
     PendingTelegramMessage,
@@ -214,6 +217,7 @@ def canonicalize_radar_baseline(opportunities: Sequence[Mapping[str, Any]]) -> d
             "setup_label": str(opp.get("setup_label") or "").strip(),
             "score": _fmt_score(opp.get("score")),
             "lf_score": extract_leadership_flow_score(opp.get("leadership_flow")),
+            "leadership_flow": opp.get("leadership_flow") if isinstance(opp.get("leadership_flow"), Mapping) else None,
             "entry": _fmt_price(opp.get("suggested_entry") or opp.get("pullback_entry")),
             "stop": _fmt_price(opp.get("suggested_stop")),
             "t1": _fmt_price(t1),
@@ -1204,6 +1208,7 @@ def build_status_digest_message(
     silent: bool = True,
     include_pbu: bool = False,
     include_st2: bool = False,
+    use_leadership_flow_ranking: bool = False,
 ) -> PendingTelegramMessage:
     """Format a structured periodic status digest of live Radar, Watchlist, ST2, and PBU."""
     base = app_base_url.rstrip("/")
@@ -1233,7 +1238,12 @@ def build_status_digest_message(
             ret_num = float(ret_val) if ret_val is not None and ret_val != "" else None
         except (TypeError, ValueError):
             ret_num = None
-        lf_score = extract_leadership_flow_score(row.get("leadership_flow"))
+        raw_lf = row.get("leadership_flow")
+        lf_score = (
+            extract_leadership_flow_score(raw_lf)
+            if (use_leadership_flow_ranking and is_leadership_flow_fresh(raw_lf, utc_now, max_age_hours=6.0))
+            else None
+        )
         wl_rows_norm.append(
             {
                 "symbol": sym,
@@ -1250,14 +1260,17 @@ def build_status_digest_message(
                 "gates_total": row.get("gates_total"),
             }
         )
-    wl_rows_norm.sort(
-        key=lambda r: (
-            0 if r["lf_score"] is not None else 1,
-            -(float(r["lf_score"]) if r["lf_score"] is not None else 0.0),
-            -float(r["score"]),
-            str(r["symbol"]),
+    if use_leadership_flow_ranking:
+        wl_rows_norm.sort(
+            key=lambda r: (
+                0 if r["lf_score"] is not None else 1,
+                -(float(r["lf_score"]) if r["lf_score"] is not None else 0.0),
+                -float(r["score"]),
+                str(r["symbol"]),
+            )
         )
-    )
+    else:
+        wl_rows_norm.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
 
     pbu_map = canonicalize_pbu_active_baseline(pbu_active_rows)
     pbu_rows_norm: list[dict[str, Any]] = []
@@ -1319,21 +1332,38 @@ def build_status_digest_message(
         lines.append("<i>None qualified.</i>")
     else:
         radar_rows: list[str] = []
-        shown_radar = sorted(
-            radar_map.values(),
-            key=lambda item: (
-                0 if item.get("lf_score") is not None else 1,
-                -(float(item["lf_score"]) if item.get("lf_score") is not None else 0.0),
-                -(float(item["score"]) if item.get("score") else 0.0),
-                str(item.get("symbol") or ""),
-            ),
-        )[:8]
+        if use_leadership_flow_ranking:
+            def _fresh_radar_lf(item: Mapping[str, Any]) -> float | None:
+                raw = item.get("leadership_flow")
+                if not is_leadership_flow_fresh(raw, utc_now, max_age_hours=6.0):
+                    return None
+                return extract_leadership_flow_score(raw)
+
+            shown_radar = sorted(
+                radar_map.values(),
+                key=lambda item: (
+                    0 if _fresh_radar_lf(item) is not None else 1,
+                    -(_fresh_radar_lf(item) or 0.0),
+                    -(float(item["score"]) if item.get("score") else 0.0),
+                    str(item.get("symbol") or ""),
+                ),
+            )[:8]
+        else:
+            shown_radar = list(radar_map.values())[:8]
         for item in shown_radar:
             side = "S" if str(item.get("direction") or "").upper() == "SHORT" else "L"
             tkr = _short_ticker(str(item["symbol"]), max_len=11)
+            fresh_lf = (
+                extract_leadership_flow_score(item.get("leadership_flow"))
+                if (
+                    use_leadership_flow_ranking
+                    and is_leadership_flow_fresh(item.get("leadership_flow"), utc_now, max_age_hours=6.0)
+                )
+                else None
+            )
             rank_txt = (
-                f"F{float(item['lf_score']):.0f}"
-                if item.get("lf_score") is not None
+                f"F{fresh_lf:.0f}"
+                if fresh_lf is not None
                 else str(item.get("score") or "--")
             ).rjust(4)
             t1_txt = f"T1 {item['t1']}" if item.get("t1") else (f"E {item['entry']}" if item.get("entry") else "")
@@ -1834,6 +1864,7 @@ class TelegramAlertService:
                             silent=self._settings.telegram_status_digest_silent,
                             include_pbu=include_pbu_digest,
                             include_st2=include_st2_digest,
+                            use_leadership_flow_ranking=self._settings.leadership_flow_ranking_enabled,
                         ),
                         now=now,
                     )
@@ -2105,6 +2136,7 @@ class TelegramAlertService:
             silent=self._settings.telegram_status_digest_silent,
             include_pbu=self._settings.telegram_include_pbu_active,
             include_st2=self._settings.telegram_include_st2,
+            use_leadership_flow_ranking=self._settings.leadership_flow_ranking_enabled,
         )
         result = await self._send_one_message(
             msg.html_text,

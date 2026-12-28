@@ -197,6 +197,7 @@ class RecordingMarketData:
             prev_top = raw.get("top_trader_prev_6h_ratio")
             prev_glob = raw.get("global_prev_6h_ratio")
             obs_at = raw.get("observed_at")
+            oldest_obs_at = raw.get("oldest_observed_at")
             prev_obs_at = raw.get("prev_6h_observed_at")
             return {
                 "top_trader_ls_ratio": float(top_r),
@@ -204,6 +205,7 @@ class RecordingMarketData:
                 "top_trader_prev_6h_ratio": float(prev_top) if isinstance(prev_top, (int, float)) else None,
                 "global_prev_6h_ratio": float(prev_glob) if isinstance(prev_glob, (int, float)) else None,
                 "observed_at": obs_at if isinstance(obs_at, str) else None,
+                "oldest_observed_at": oldest_obs_at if isinstance(oldest_obs_at, str) else None,
                 "prev_6h_observed_at": prev_obs_at if isinstance(prev_obs_at, str) else None,
             }
 
@@ -236,6 +238,20 @@ class RecordingMarketData:
                 "spot_candles",
                 {"instrument": instrument, "interval": interval, "limit": limit},
                 _safe_spot,
+            ),
+        )
+
+    async def record_lf_queued_timeout(self, instrument: Instrument) -> bool:
+        """Record that an unstarted leadership-flow finalist task was cancelled by the shared deadline."""
+        async def _mark() -> bool:
+            return True
+
+        return cast(
+            bool,
+            await self.tape.capture(
+                "lf_queued_timeout",
+                {"instrument": instrument},
+                _mark,
             ),
         )
 

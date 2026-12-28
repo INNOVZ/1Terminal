@@ -53,6 +53,10 @@ class ReplayTape:
         if not queue:
             self.calls.pop(key, None)
         if call.error is not None:
+            if call.error == "CancelledError":
+                raise asyncio.CancelledError
+            if call.error == "TimeoutError":
+                raise TimeoutError("recorded provider timeout")
             return default
         return call.result
 
@@ -88,6 +92,9 @@ class ReplayMarket:
             {"instrument": instrument, "interval": interval, "limit": limit},
             (),
         )
+
+    async def was_lf_queued_timeout(self, instrument: Any) -> bool:
+        return bool(self.tape.take_optional("lf_queued_timeout", {"instrument": instrument}, False))
 
     async def get_context(self) -> Any:
         return self.tape.take("macro", {})

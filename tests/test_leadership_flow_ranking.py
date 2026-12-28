@@ -183,6 +183,9 @@ def test_leadership_flow_long_leader_vs_laggard_and_zero_lookahead() -> None:
         global_ls_ratio=1.15,
         top_trader_prev_6h_ratio=1.60,
         global_prev_6h_ratio=1.20,
+        observed_at=ref_at,
+        oldest_observed_at=ref_at,
+        prev_6h_observed_at=ref_at - timedelta(hours=6),
     )
     laggard_perp = _make_1h_series(
         inst=laggard,
@@ -198,6 +201,9 @@ def test_leadership_flow_long_leader_vs_laggard_and_zero_lookahead() -> None:
         global_ls_ratio=1.40,
         top_trader_prev_6h_ratio=1.05,
         global_prev_6h_ratio=1.35,
+        observed_at=ref_at,
+        oldest_observed_at=ref_at,
+        prev_6h_observed_at=ref_at - timedelta(hours=6),
     )
 
     lf_leader = compute_leadership_flow(
@@ -249,6 +255,9 @@ def test_leadership_flow_short_direction_and_climax_taper_and_renormalization() 
         global_ls_ratio=1.45,
         top_trader_prev_6h_ratio=0.95,
         global_prev_6h_ratio=1.30,
+        observed_at=ref_at,
+        oldest_observed_at=ref_at,
+        prev_6h_observed_at=ref_at - timedelta(hours=6),
     )
 
     lf_short = compute_leadership_flow(
@@ -363,7 +372,21 @@ async def test_binance_adapter_smart_money_positioning_and_fail_open() -> None:
     assert pos["top_trader_prev_6h_ratio"] == pytest.approx(1.5)
     assert pos["global_prev_6h_ratio"] == pytest.approx(1.2)
     assert pos["observed_at"] == datetime(2026, 12, 28, 12, 0, tzinfo=UTC).isoformat()
+    assert pos["oldest_observed_at"] == datetime(2026, 12, 28, 12, 0, tzinfo=UTC).isoformat()
     assert pos["prev_6h_observed_at"] == datetime(2026, 12, 28, 6, 0, tzinfo=UTC).isoformat()
+
+    # When top is 1h newer than global (within 1h skew), observed_at publishes the NEWER
+    # constituent so future-lookahead checks cannot be bypassed, and oldest_observed_at carries the older.
+    class _OneHourSkewClient:
+        async def request(self, method: str, path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            if path == "/futures/data/topLongShortPositionRatio":
+                return [{"symbol": "SOLUSDT", "longShortRatio": "1.8000", "timestamp": t_6h}]
+            return [{"symbol": "SOLUSDT", "longShortRatio": "1.1000", "timestamp": t_5h}]
+
+    skew1h = await BinanceUsdmAdapter(_OneHourSkewClient()).smart_money_positioning(_inst("SOLUSDT", "SOL"))  # type: ignore[arg-type]
+    assert skew1h is not None
+    assert skew1h["observed_at"] == datetime(2026, 12, 28, 12, 0, tzinfo=UTC).isoformat()
+    assert skew1h["oldest_observed_at"] == datetime(2026, 12, 28, 11, 0, tzinfo=UTC).isoformat()
 
     # Only 2 samples 1h apart MUST NOT fabricate a "6h ago" ratio
     two_bar_adapter = BinanceUsdmAdapter(_FakeClient("two_bars_1h"))  # type: ignore[arg-type]
@@ -397,6 +420,15 @@ def test_rs6_rejects_misaligned_or_missing_btc_and_gapped_perp() -> None:
     assert lf_aligned is not None
     assert lf_aligned["rs6_pp"] == pytest.approx(0.0, abs=0.05)
     assert lf_aligned["components"]["rs6"] is not None
+
+    # 20-second BTC shift MUST NOT match (no 1-minute rounding slack)
+    btc_20s_shifted = _make_1h_series(inst=btc, ref_at=ref_at - timedelta(seconds=20), last6_pct=-4.0)
+    lf_20s = compute_leadership_flow(
+        direction=Direction.LONG, perp_candles_1h=tok_bars, btc_candles_1h=btc_20s_shifted, reference_at=ref_at
+    )
+    assert lf_20s is not None
+    assert lf_20s["rs6_pp"] is None
+    assert lf_20s["components"]["rs6"] is None
 
     # BTC ending 3 hours earlier: RS6 MUST be None (never +9.00pp)
     lf_shifted = compute_leadership_flow(
@@ -441,19 +473,33 @@ def test_thin_or_stale_spot_and_stale_positioning_cannot_cancel_fomo_penalty() -
     stale_spot = _make_1h_series(
         inst=tok, ref_at=ref_at - timedelta(hours=24), last6_pct=4.0, base_qv=500_000.0, last6_qv_mult=2.0, last1_qv_mult=2.0, buy_share=0.90
     )
-    # Stale positioning (>2.5h old)
+    # Stale positioning (>2.5h old), untimestamped positioning, and future-constituent positioning MUST all be rejected
     stale_pos = SmartMoneyPositioning(
         top_trader_ls_ratio=2.5,
         global_ls_ratio=1.0,
         observed_at=ref_at - timedelta(hours=5),
+    )
+    untimestamped_pos = SmartMoneyPositioning(
+        top_trader_ls_ratio=2.5,
+        global_ls_ratio=1.0,
+        top_trader_prev_6h_ratio=1.2,
+    )
+    future_constituent_pos = SmartMoneyPositioning(
+        top_trader_ls_ratio=2.5,
+        global_ls_ratio=1.0,
+        observed_at=ref_at + timedelta(minutes=10),
+        oldest_observed_at=ref_at - timedelta(minutes=50),
     )
 
     lf_base = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at)
     lf_tiny = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, spot_candles_1h=tiny_spot)
     lf_stale_spot = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, spot_candles_1h=stale_spot)
     lf_stale_pos = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, positioning=stale_pos)
+    lf_untimestamped = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, positioning=untimestamped_pos)
+    lf_future_pos = compute_leadership_flow(direction=Direction.LONG, perp_candles_1h=fomo_perp, btc_candles_1h=btc_bars, reference_at=ref_at, positioning=future_constituent_pos)
 
     assert lf_base is not None and lf_tiny is not None and lf_stale_spot is not None and lf_stale_pos is not None
+    assert lf_untimestamped is not None and lf_future_pos is not None
     assert lf_tiny["score"] == lf_base["score"]
     assert lf_tiny["spot_cvd_6h_pct"] is None
     assert "spot_1h" not in lf_tiny["sources"]
@@ -461,6 +507,11 @@ def test_thin_or_stale_spot_and_stale_positioning_cannot_cancel_fomo_penalty() -
     assert lf_stale_spot["spot_cvd_6h_pct"] is None
     assert lf_stale_pos["score"] == lf_base["score"]
     assert "binance_ls_ratios" not in lf_stale_pos["sources"]
+    assert lf_untimestamped["score"] == lf_base["score"]
+    assert lf_untimestamped["components"]["positioning"] is None
+    assert "binance_ls_ratios" not in lf_untimestamped["sources"]
+    assert lf_future_pos["score"] == lf_base["score"]
+    assert "binance_ls_ratios" not in lf_future_pos["sources"]
 
 
 def test_auto_watchlist_persists_and_ranks_by_leadership_flow(tmp_path: Path) -> None:
@@ -514,8 +565,10 @@ def test_auto_watchlist_persists_and_ranks_by_leadership_flow(tmp_path: Path) ->
     assert [row["symbol"] for row in payload_after["watchlist"]] == ["LAGUSDT", "LEADUSDT"]
 
 
-def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
+def test_telegram_status_digest_respects_shadow_flag_and_freshness() -> None:
     now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    fresh_iso = (now - timedelta(minutes=30)).isoformat()
+    stale_iso = (now - timedelta(hours=10)).isoformat()
     radar = [
         {
             "symbol": "STATICUSDT",
@@ -523,7 +576,7 @@ def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
             "score": "92.0",
             "suggested_entry": "1.00",
             "suggested_targets": ["1.12"],
-            "leadership_flow": {"score": 52.0, "tier": "NEUTRAL"},
+            "leadership_flow": {"score": 52.0, "tier": "NEUTRAL", "computed_at": fresh_iso},
         },
         {
             "symbol": "FLOWUSDT",
@@ -531,7 +584,7 @@ def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
             "score": "71.0",
             "suggested_entry": "2.00",
             "suggested_targets": ["2.24"],
-            "leadership_flow": {"score": 88.0, "tier": "LEADER"},
+            "leadership_flow": {"score": 88.0, "tier": "LEADER", "computed_at": fresh_iso},
         },
     ]
     watchlist = [
@@ -542,7 +595,7 @@ def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
             "score": 91.0,
             "target_1": 1.15,
             "current_return_pct": 0.5,
-            "leadership_flow": {"score": 49.0, "tier": "NEUTRAL"},
+            "leadership_flow": {"score": 49.0, "tier": "NEUTRAL", "computed_at": fresh_iso},
         },
         {
             "episode_id": "w2",
@@ -551,19 +604,43 @@ def test_telegram_status_digest_sorts_by_leadership_flow() -> None:
             "score": 66.0,
             "target_1": 2.30,
             "current_return_pct": 1.8,
-            "leadership_flow": {"score": 86.0, "tier": "LEADER"},
+            "leadership_flow": {"score": 86.0, "tier": "LEADER", "computed_at": fresh_iso},
+        },
+        {
+            "episode_id": "w3",
+            "symbol": "STALEUSDT",
+            "direction": "long",
+            "score": 60.0,
+            "target_1": 3.00,
+            "current_return_pct": 0.2,
+            "leadership_flow": {"score": 99.0, "tier": "LEADER", "computed_at": stale_iso},
         },
     ]
-    msg = build_status_digest_message(
+    # Default shadow mode (use_leadership_flow_ranking=False): preserves legacy ordering
+    msg_shadow = build_status_digest_message(
         radar_opportunities=radar,
         watchlist_rows=watchlist,
         interval_hours=4,
         app_base_url="https://alfaterminal.online",
         now=now,
     )
-    assert msg.html_text.index("FLOW") < msg.html_text.index("STATIC")
-    assert "F88" in msg.html_text
-    assert msg.html_text.index("FAST") < msg.html_text.index("SLOW")
+    assert msg_shadow.html_text.index("STATIC") < msg_shadow.html_text.index("FLOW")
+    assert msg_shadow.html_text.index("SLOW") < msg_shadow.html_text.index("FAST")
+    assert "F88" not in msg_shadow.html_text
+
+    # Active mode (use_leadership_flow_ranking=True): fresh FLOW leads, stale FLOW (99) does not jump ahead
+    msg_active = build_status_digest_message(
+        radar_opportunities=radar,
+        watchlist_rows=watchlist,
+        interval_hours=4,
+        app_base_url="https://alfaterminal.online",
+        now=now,
+        use_leadership_flow_ranking=True,
+    )
+    assert msg_active.html_text.index("FLOW") < msg_active.html_text.index("STATIC")
+    assert "F88" in msg_active.html_text
+    assert msg_active.html_text.index("FAST") < msg_active.html_text.index("SLOW")
+    assert msg_active.html_text.index("SLOW") < msg_active.html_text.index("STALE")
 
 
 @pytest.mark.asyncio
@@ -725,11 +802,15 @@ async def test_screener_ranks_finalists_by_leadership_flow_over_static_score(
     macro.get_context.return_value = _macro(now)
 
     # 1. Default shadow mode (leadership_flow_ranking_enabled=False):
-    # Preserves legacy slot selection while computing leadership_flow + shadow comparison + metering.
+    # Preserves legacy slot selection while computing leadership_flow + persisted shadow journal + metering.
+    from algotrader.domain.scan_observations import ScanDecisionJournal
+
+    shadow_journal = ScanDecisionJournal()
     screener_shadow = CryptoOpportunityScreener(
         Settings(_env_file=None, kinetic_ignition_v33_enabled=True),
         macro_provider=macro,
         evaluated_at=now,
+        journal=shadow_journal,
     )
 
     candles_map = {
@@ -779,6 +860,14 @@ async def test_screener_ranks_finalists_by_leadership_flow_over_static_score(
         "COILLEADUSDT",
         "COILLAGUSDT",
     ]
+    assert screener_shadow.last_leadership_flow_shadow["evaluated_at"] == now.isoformat()
+    assert len(screener_shadow.last_leadership_flow_shadow["candidates"]) == 4
+    shadow_events = [
+        ev for ev in shadow_journal.snapshot() if ev.get("stage") == "leadership_flow_shadow"
+    ]
+    assert len(shadow_events) == 1
+    assert shadow_events[0]["evaluated_at"] == now.isoformat()
+    assert shadow_events[0]["flow_radar"] == ["LEADUSDT", "LAGUSDT"]
 
     # 2. Explicit opt-in active mode (leadership_flow_ranking_enabled=True):
     screener_active = CryptoOpportunityScreener(
@@ -808,7 +897,7 @@ async def test_screener_ranks_finalists_by_leadership_flow_over_static_score(
 
 
 @pytest.mark.asyncio
-async def test_scout_wrappers_forward_spot_candles_and_smart_money_positioning() -> None:
+async def test_scout_wrappers_wire_production_spot_market_and_positioning() -> None:
     from unittest.mock import AsyncMock
 
     from algotrader.application.kinetic_scout_service import _ScoutDerivatives, _SubsetScoutMarket
@@ -822,16 +911,218 @@ async def test_scout_wrappers_forward_spot_candles_and_smart_money_positioning()
         "top_trader_prev_6h_ratio": 1.4,
         "global_prev_6h_ratio": 1.1,
         "observed_at": ref_at.isoformat(),
+        "oldest_observed_at": ref_at.isoformat(),
         "prev_6h_observed_at": (ref_at - timedelta(hours=6)).isoformat(),
     }
 
-    inner_market = AsyncMock()
-    inner_market.spot_candles.return_value = spot_bars
-    subset = _SubsetScoutMarket(inner_market, [inst], {})
-    assert await subset.spot_candles(inst, "1h", 8) == spot_bars
+    # Production Futures adapter has NO `spot_candles` method; Spot adapter is passed separately!
+    class _FuturesOnlyMarket:
+        venue = Venue.BINANCE_USDM
+
+        async def instruments(self) -> Sequence[Instrument]:
+            return (inst,)
+
+        async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Any]:
+            return ()
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            return ()
+
+    class _SpotMarket:
+        venue = Venue.BINANCE_SPOT
+
+        async def instruments(self) -> Sequence[Instrument]:
+            return (inst,)
+
+        async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Any]:
+            return ()
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            return spot_bars
+
+    subset = _SubsetScoutMarket(
+        _FuturesOnlyMarket(),  # type: ignore[arg-type]
+        [inst],
+        {},
+        spot_market=_SpotMarket(),  # type: ignore[arg-type]
+    )
+    assert await subset.spot_candles(inst, "1h", 8) == tuple(spot_bars)
 
     inner_deriv = AsyncMock()
     inner_deriv.smart_money_positioning.return_value = pos_payload
     scout_deriv = _ScoutDerivatives(inner_deriv)
     assert await scout_deriv.smart_money_positioning(inst) == pos_payload
+
+
+@pytest.mark.asyncio
+async def test_shared_deadline_timeout_replays_deterministically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from dataclasses import replace
+
+    from algotrader.application import crypto_screener as cs_mod
+    from algotrader.application.crypto_screener import CryptoOpportunityScreener
+    from algotrader.application.scan_recording import CallTape, RecordingMarketData
+    from algotrader.application.scan_replay import ReplayMarket, ReplayTape
+    from algotrader.config import Settings
+    from algotrader.domain.crypto_screener_models import (
+        ChecklistVerification,
+        CryptoMarketRegime,
+        CryptoOpportunity,
+        CryptoScreenerScoreBreakdown,
+        ScreenerMode,
+        SetupLabel,
+    )
+    from algotrader.domain.models import Quote
+    from tests.test_top_gainer_short_watch import _macro
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    btc = _inst("BTCUSDT", "BTC")
+    tok = _inst("SLOWSPOTUSDT", "SLOWSPOT")
+    btc_1h = _make_1h_series(inst=btc, ref_at=now, last6_pct=0.0)
+    tok_1h = _make_1h_series(inst=tok, ref_at=now, last6_pct=5.0, last6_qv_mult=2.0, last1_qv_mult=2.0, buy_share=0.53)
+    quote_map = {
+        i.id.symbol: Quote(
+            instrument_id=i.id,
+            bid=Decimal("99.95"),
+            ask=Decimal("100.05"),
+            last=Decimal("100.00"),
+            quote_volume_24h=Decimal("50000000"),
+            observed_at=now,
+        )
+        for i in (btc, tok)
+    }
+
+    class _BaseMarket:
+        venue = Venue.BINANCE_USDM
+
+        async def instruments(self) -> Sequence[Instrument]:
+            return (btc, tok)
+
+        async def quotes(self, instruments: Sequence[Instrument]) -> Sequence[Quote]:
+            return tuple(quote_map[i.id.symbol] for i in instruments)
+
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            return btc_1h if instrument.id.symbol == "BTCUSDT" else tok_1h
+
+    class _HangingSpot:
+        async def candles(self, instrument: Instrument, interval: str, limit: int) -> Sequence[Candle]:
+            await asyncio.sleep(5.0)
+            return ()
+
+    class _MacroStub:
+        async def get_context(self) -> Any:
+            return _macro(now)
+
+    # Shorten shared enrichment deadline to 0.05s for fast deterministic cancellation test
+    real_wait = asyncio.wait
+
+    async def _fast_wait(fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
+        return await real_wait(fs, timeout=0.05 if timeout == 8.0 else timeout, **kwargs)
+
+    monkeypatch.setattr(cs_mod.asyncio, "wait", _fast_wait)
+
+    proto = CryptoOpportunity(
+        instrument=tok,
+        direction=Direction.LONG,
+        regime=CryptoMarketRegime.STRONG_TREND_UP,
+        setup_label=SetupLabel.VCP_COMPRESSION_LONG,
+        score=Decimal("82.0"),
+        score_breakdown=CryptoScreenerScoreBreakdown(
+            trend_score=Decimal("80"),
+            momentum_score=Decimal("80"),
+            derivatives_score=Decimal("80"),
+            alpha_score=Decimal("80"),
+            volume_score=Decimal("80"),
+            structure_score=Decimal("80"),
+            macro_multiplier=Decimal("1.0"),
+            final_composite_score=Decimal("82.0"),
+        ),
+        current_price=Decimal("100.00"),
+        atr14=Decimal("2.00"),
+        suggested_entry=Decimal("100.00"),
+        breakout_trigger=Decimal("102.00"),
+        suggested_stop=Decimal("94.00"),
+        suggested_targets=(Decimal("114.00"), Decimal("124.00")),
+        risk_reward_ratio=Decimal("2.3"),
+        btc_beta=Decimal("1.0"),
+        residual_return_24h=Decimal("0.02"),
+        funding_rate=Decimal("0.0001"),
+        oi_change_1h=Decimal("0.01"),
+        taker_ratio=Decimal("1.10"),
+        rationale=("test",),
+        macro_narrative="test",
+        checklist=(
+            ("Trend Baseline", True, "ok"),
+            ("Anti-Chasing Validated", True, "ok"),
+            ("Value Acceptance", True, "ok"),
+            ("Volatility Compression", True, "ok"),
+            ("Smart Money Absorption", True, "ok"),
+        ),
+        checklist_verification=ChecklistVerification(
+            value_acceptance=True,
+            volatility_structure=True,
+            momentum_alignment=True,
+            volume_microstructure=True,
+            derivatives_positioning=True,
+        ),
+        evaluated_at=now,
+        conviction=Decimal("82.0"),
+        publication_lane="ON_RADAR",
+    )
+
+    async def _fake_eval(**kwargs: Any) -> list[CryptoOpportunity]:
+        inst = kwargs["inst"]
+        if inst.id.symbol == "SLOWSPOTUSDT":
+            if kwargs.get("candle_cache") is not None:
+                kwargs["candle_cache"]["SLOWSPOTUSDT"] = (tok_1h, (), ())
+            return [replace(proto)]
+        return []
+
+    tape = CallTape()
+    rec_market = RecordingMarketData(
+        _BaseMarket(),  # type: ignore[arg-type]
+        None,
+        tape,
+        spot_market=_HangingSpot(),  # type: ignore[arg-type]
+    )
+    live_screener = CryptoOpportunityScreener(
+        Settings(_env_file=None),
+        macro_provider=_MacroStub(),
+        evaluated_at=now,
+    )
+    monkeypatch.setattr(live_screener, "_evaluate_single", _fake_eval)
+    live_out = await live_screener.screen(
+        rec_market,
+        max_symbols=5,
+        min_score=Decimal("0"),
+        mode=ScreenerMode.ALL,
+        enforce_quality=False,
+    )
+    assert tape.recording_error is None
+    assert live_screener.scan_counts["lf_enrichment_timed_out"] == 1
+    assert live_screener.scan_counts["lf_spot_requests"] == 1
+    assert len(live_out) == 1 and live_out[0].leadership_flow is not None
+    assert live_out[0].leadership_flow["sources"] == ["ohlcv_1h"]
+
+    # Offline replay MUST produce identical timeout count, request count, and leadership_flow output!
+    replay_tape = ReplayTape(tuple(tape.calls))
+    replay_market = ReplayMarket(replay_tape)
+    replay_screener = CryptoOpportunityScreener(
+        Settings(_env_file=None),
+        macro_provider=_MacroStub(),
+        evaluated_at=now,
+    )
+    monkeypatch.setattr(replay_screener, "_evaluate_single", _fake_eval)
+    replay_out = await replay_screener.screen(
+        replay_market,
+        max_symbols=5,
+        min_score=Decimal("0"),
+        mode=ScreenerMode.ALL,
+        enforce_quality=False,
+    )
+    replay_tape.assert_consumed()
+    assert replay_screener.scan_counts == live_screener.scan_counts
+    assert [o.as_dict() for o in replay_out] == [o.as_dict() for o in live_out]
 

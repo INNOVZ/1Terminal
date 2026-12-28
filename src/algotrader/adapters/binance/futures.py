@@ -360,7 +360,8 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
         if abs(top_latest_ts - glob_latest_ts) > 3_600_000:
             return None
 
-        observed_ts_ms = min(top_latest_ts, glob_latest_ts)
+        newest_ts_ms = max(top_latest_ts, glob_latest_ts)
+        oldest_ts_ms = min(top_latest_ts, glob_latest_ts)
         top_prev = _pick_6h_prior(top_series, top_latest_ts)
         glob_prev = _pick_6h_prior(glob_series, glob_latest_ts)
         return {
@@ -368,7 +369,8 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             "global_ls_ratio": glob_latest_val,
             "top_trader_prev_6h_ratio": top_prev[1] if top_prev is not None else None,
             "global_prev_6h_ratio": glob_prev[1] if glob_prev is not None else None,
-            "observed_at": datetime.fromtimestamp(observed_ts_ms / 1000.0, tz=UTC).isoformat(),
+            "observed_at": datetime.fromtimestamp(newest_ts_ms / 1000.0, tz=UTC).isoformat(),
+            "oldest_observed_at": datetime.fromtimestamp(oldest_ts_ms / 1000.0, tz=UTC).isoformat(),
             "prev_6h_observed_at": (
                 datetime.fromtimestamp(top_prev[0] / 1000.0, tz=UTC).isoformat()
                 if top_prev is not None
