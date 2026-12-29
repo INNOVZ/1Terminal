@@ -125,6 +125,11 @@ async def test_oi_led_candidate_can_enter_stage2_without_stage1_setup(settings: 
         "stage2_derivatives_attempted": 1,
         "stage2_derivatives_unavailable": 0,
         "returned": 1,
+        "lf_finalists_considered": 1,
+        "lf_positioning_requests": 0,
+        "lf_spot_requests": 0,
+        "lf_enrichment_timed_out": 0,
+        "lf_enrichment_weight": 0,
     }
 
 
