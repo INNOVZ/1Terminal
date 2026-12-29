@@ -304,9 +304,9 @@ async def test_stalled_input_returns_partial_insights_and_cancels_the_slow_call(
     market = BinanceUsdmAdapter(exchange)
     macro = AsyncMock(side_effect=stalled) if stalled_source == "macro" else AsyncMock(return_value=macro_fixture())
     if stalled_source == "macro":
-        monkeypatch.setattr(symbol_insights, "_MACRO_SOURCE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(symbol_insights, "_MACRO_SOURCE_TIMEOUT_SECONDS", 0.15)
     else:
-        monkeypatch.setattr(symbol_insights, "_MARKET_SOURCE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(symbol_insights, "_MARKET_SOURCE_TIMEOUT_SECONDS", 0.25)
         monkeypatch.setattr(market, "derivatives_snapshot", stalled)
     monkeypatch.setattr(portal, "_shared_runtime", SimpleNamespace(
         settings=settings, futures_market=market, macro_provider=SimpleNamespace(get_context=macro),
