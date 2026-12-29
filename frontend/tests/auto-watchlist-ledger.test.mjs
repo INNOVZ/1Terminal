@@ -128,6 +128,17 @@ test("displays clean outcome badges and Graduated (G2) Radar lineage", () => {
     label: "Graduated (G2)",
     tone: "cyan",
   });
+  assert.deepEqual(
+    resolveRadarLineage({
+      ...HYPE_GRADUATED,
+      symbol: "TAKEUSDT",
+      radar_lineage: "DIRECT_FROM_WATCHLIST",
+    }),
+    {
+      label: "Promoted (Direct)",
+      tone: "amber",
+    },
+  );
   assert.deepEqual(resolveRadarLineage(PHA_ON_RADAR), {
     label: "On 5/5",
     tone: "green",

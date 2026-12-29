@@ -80,7 +80,7 @@ export interface AutoWatchEpisode {
   resolution_reason: string | null;
   origin_lane?: "ON_RADAR" | "WATCHLIST_COIL" | "UNKNOWN" | string;
   is_untriggered_watchlist_cancellation?: boolean;
-  radar_lineage?: "ON_RADAR" | "GRADUATED_G2" | "WATCHLIST_STAGED" | "EVICTED_FROM_RADAR" | string;
+  radar_lineage?: "ON_RADAR" | "GRADUATED_G2" | "DIRECT_FROM_WATCHLIST" | "WATCHLIST_STAGED" | "EVICTED_FROM_RADAR" | string;
   watchlist_readiness?: {
     attention?: string;
     ask_dist_to_trigger_pct?: number;

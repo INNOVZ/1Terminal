@@ -1001,6 +1001,7 @@ def test_untriggered_watchlist_cancellations_excluded_from_trade_denominators_an
         **hype_cand,
         "current_price": "67.200",
         "radar_status_label": "KINETIC BREAKOUT",
+        "coil_graduation_evidence": {"verified": True, "mode": "futures_hold"},
         "radar_signal": {
             "version": 1,
             "episode_id": "ep-HYPEUSDT-graduated",

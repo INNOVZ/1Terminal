@@ -35,7 +35,11 @@ from algotrader.application.shadow_experiments_service import (
     ShadowExperimentsService,
 )
 from algotrader.config import Settings
-from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
+from algotrader.domain.auto_watchlist import (
+    AutoWatchEpisode,
+    AutoWatchStatus,
+    has_verified_g2_graduation,
+)
 from algotrader.domain.coil_graduation import (
     COIL_FAMILIES,
     EXTENDED_COIL_FAMILIES,
@@ -47,7 +51,7 @@ from algotrader.domain.coil_graduation import (
     has_graduatable_trigger_room,
     is_graduation_label_compatible,
 )
-from algotrader.domain.crypto_screener_models import ScreenerMode, SetupLabel
+from algotrader.domain.crypto_screener_models import CryptoOpportunity, ScreenerMode, SetupLabel
 from algotrader.domain.discovery_selection import scout_features, scout_selection
 from algotrader.domain.g2_watchlist_attention import first_cross_probe_room
 from algotrader.domain.kinetic_readiness import is_actionable_watchlist_coil
@@ -77,6 +81,24 @@ MAX_IGNITION_ENRICHMENTS = 6
 SCOUT_LOCK_RETRY_SECONDS = 10
 SCOUT_MAX_LOCK_RETRIES = 2
 SCOUT_EARLY_WAKE_TOLERANCE_SECONDS = 0.1
+
+
+def _closed_15m_btc_6h_return(
+    btc_15m: Sequence[Candle],
+    reference_at: datetime,
+) -> Decimal | None:
+    """Strictly closed-bar 6h BTC return (%) from 15m candles (zero lookahead)."""
+    closed = sorted(
+        (c for c in btc_15m if c.closed and c.closed_at <= reference_at),
+        key=lambda c: c.opened_at,
+    )
+    if len(closed) < 25:
+        return None
+    c_now = closed[-1].close
+    c_prev = closed[-25].close
+    if not (c_now.is_finite() and c_prev.is_finite() and c_prev > Decimal("0")):
+        return None
+    return ((c_now - c_prev) / c_prev * Decimal("100")).quantize(Decimal("0.01"))
 
 
 class _SubsetScoutMarket:
@@ -279,7 +301,11 @@ class KineticScoutService:
         derivatives = snapshots.snapshots.get(instrument.id)
         observed = self._live_now()
         payload: dict[str, Any] = {
-            "publication_enabled": False, "status": "no_fresh_staged_setup",
+            "publication_enabled": False,
+            "zero_live_admission_impact": True,
+            "source_path": "spare_slot_probe",
+            "in_top_ignited": False,
+            "status": "no_fresh_staged_setup",
             "ask": str(quote.ask), "bid": str(quote.bid),
             "book_observed_at": (quote.book_observed_at or quote.observed_at).isoformat(),
             "decision_at": observed.isoformat(), "trigger": str(episode.trigger_price),
@@ -312,6 +338,79 @@ class KineticScoutService:
             )
         return payload
 
+    def _evaluate_reused_first_cross_shadow(
+        self,
+        *,
+        episode: AutoWatchEpisode,
+        current: CryptoOpportunity | None,
+        quote: Quote | None,
+        bars: Sequence[Candle],
+        derivatives: DerivativesSnapshot | None,
+        decision_at: datetime,
+        observed_at: datetime,
+        top10: frozenset[str],
+        decision_reasons: Sequence[tuple[str, str]] = (),
+    ) -> dict[str, Any]:
+        """Pure in-memory 1-bar G2 shadow evaluation reusing already-enriched top_ignited evidence."""
+        payload: dict[str, Any] = {
+            "publication_enabled": False,
+            "zero_live_admission_impact": True,
+            "source_path": "reused_top_ignited",
+            "in_top_ignited": True,
+            "status": "missing_quote" if quote is None else "no_fresh_staged_setup",
+            "ask": str(quote.ask) if quote is not None else None,
+            "bid": str(quote.bid) if quote is not None else None,
+            "book_observed_at": (
+                (quote.book_observed_at or quote.observed_at).isoformat()
+                if quote is not None
+                else None
+            ),
+            "decision_at": observed_at.isoformat(),
+            "trigger": str(episode.trigger_price),
+            "stage2_derivatives_attempted": 0,
+            "stage2_quote_refresh_requests": 0,
+            "target_1": str(episode.target_1),
+            "target_2": str(episode.target_2),
+            "derivatives_observed_at": (
+                derivatives.observed_at.isoformat() if derivatives is not None else None
+            ),
+            "decision_reasons": list(decision_reasons),
+        }
+        if quote is None or current is None or current.evaluated_at < decision_at:
+            return payload
+        payload["fresh_checklist"] = [[label, passed] for label, passed, _ in current.checklist]
+        opportunity = graduate_staged_episode_futures(
+            episode,
+            current,
+            quote,
+            bars,
+            derivatives,
+            now=observed_at,
+            top_gainer_symbols=top10,
+            include_recovery_family=self._settings.coil_trigger_15m_recovery_graduation_enabled,
+            require_hold=False,
+            use_ask=True,
+        )
+        payload["status"] = "graduation_rejected"
+        if opportunity is not None:
+            reasons = publication_rejection_reasons(
+                opportunity,
+                quote=quote,
+                reference_at=observed_at,
+                top_gainer_symbols=top10,
+            )
+            payload.update(
+                status="publication_rejected" if reasons else "qualified",
+                publication_rejections=list(reasons),
+                stop=str(opportunity.suggested_stop),
+                graduation=(
+                    opportunity.coil_graduation_evidence.as_dict()
+                    if opportunity.coil_graduation_evidence
+                    else None
+                ),
+            )
+        return payload
+
     async def run_quarter_hour_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         ref_now = (now or self._live_now()).astimezone(UTC)
         if ref_now.minute < 6 or ref_now.minute >= 58:
@@ -341,6 +440,20 @@ class KineticScoutService:
         deep_candles: list[dict[str, Any]] = []
         deep_evidence: dict[str, Any] | None = None
         graduation_checks: dict[str, Any] = {}
+        reused_first_cross_inputs: list[
+            tuple[
+                AutoWatchEpisode,
+                CryptoOpportunity | None,
+                Quote | None,
+                Sequence[Candle],
+                DerivativesSnapshot | None,
+                datetime,
+                datetime,
+                frozenset[str],
+                list[tuple[str, str]],
+                str,
+            ]
+        ] = []
         tick_result: dict[str, Any]
         async with self._scan_lock:
             all_insts = await asyncio.wait_for(self._market.instruments(), timeout=6.0)
@@ -1024,7 +1137,51 @@ class KineticScoutService:
                         "graduation_checks": graduation_checks,
                     }
 
+                if (
+                    self._settings.scout_first_cross_shadow_enabled
+                    and self._settings.coil_trigger_15m_futures_hold_enabled
+                    and self._settings.coil_trigger_15m_shelf_stop_enabled
+                    and self._shadow_experiments is not None
+                ):
+                    for inst in top_ignited:
+                        sym = inst.id.symbol
+                        if (
+                            sym not in coil_episodes
+                            or sym in already_radar
+                            or sym in trigger_bars
+                            or sym in live_top10
+                        ):
+                            continue
+                        ep = coil_episodes[sym]
+                        bars_sym = checked_bars_15m.get(sym, ())
+                        if (
+                            ep.trigger_price is None
+                            or ep.expires_at <= published_at
+                            or not confirmed_coil_cross(bars_sym, ep.trigger_price, now=published_at)
+                        ):
+                            continue
+                        dec_reasons = (
+                            [(str(r["stage"]), str(r["reason"])) for r in journal.events if r["symbol"] == sym]
+                            if journal is not None
+                            else []
+                        )
+                        reused_first_cross_inputs.append(
+                            (
+                                ep,
+                                current_staged.get(inst.id),
+                                quotes_by_sym.get(sym),
+                                bars_sym,
+                                current_derivatives.snapshots.get(inst.id),
+                                decision_now,
+                                published_at,
+                                live_top10,
+                                dec_reasons,
+                                scan_id,
+                            )
+                        )
+
                 if self._shadow_experiments is not None and promoted_dicts:
+                    scout_btc_6h = _closed_15m_btc_6h_return(btc_15m, published_at)
                     for p in promoted_dicts:
                         if str(p.get("direction", "long")).lower() != "long":
                             continue
@@ -1036,32 +1193,100 @@ class KineticScoutService:
                         ep_id = str(sig_map.get("episode_id") or f"{scan_id}:{sym}")
                         targets = list(p.get("suggested_targets") or ())
                         sig_px = sig_map.get("price") or p.get("current_price")
-                        is_g2 = sym in coil_episodes or bool(p.get("coil_graduation_evidence"))
+                        has_g2_proof = has_verified_g2_graduation(p)
+                        was_staged = sym in coil_episodes
+                        origin_lane = "WATCHLIST_COIL" if (has_g2_proof or was_staged) else "ON_RADAR"
+                        route_stage = (
+                            "G2_GRADUATED"
+                            if has_g2_proof
+                            else ("DIRECT_FROM_WATCHLIST" if was_staged else "DIRECT_RADAR")
+                        )
+                        setup_val = str(p.get("setup_label") or "UNKNOWN")
+                        bracket_obj = {
+                            "signal_price": float(sig_px) if sig_px is not None else None,
+                            "stop_price": float(p["suggested_stop"]) if p.get("suggested_stop") is not None else None,
+                            "target_1": float(targets[0]) if len(targets) >= 1 else None,
+                            "target_2": float(targets[1]) if len(targets) >= 2 else None,
+                        }
                         pending_shadow_receipts.append(
                             {
                                 "experiment": "radar_t2_runner",
                                 "episode_id": ep_id,
                                 "scan_id": T2_ENROLLMENT_KEY,
                                 "symbol": sym,
-                                "origin_lane": "WATCHLIST_COIL" if is_g2 else "ON_RADAR",
-                                "setup_label": str(p.get("setup_label") or "UNKNOWN"),
+                                "origin_lane": origin_lane,
+                                "setup_label": setup_val,
                                 "payload": {
                                     "publication_enabled": False,
-                                    "origin_lane": "WATCHLIST_COIL" if is_g2 else "ON_RADAR",
-                                    "route_stage": "G2_GRADUATED" if is_g2 else "DIRECT_RADAR",
+                                    "origin_lane": origin_lane,
+                                    "route_stage": route_stage,
+                                    "g2_verified": has_g2_proof,
                                     "enrollment_scan_id": scan_id,
                                     "published_at": published_at.isoformat(),
-                                    "bracket": {
-                                        "signal_price": float(sig_px) if sig_px is not None else None,
-                                        "stop_price": float(p["suggested_stop"]) if p.get("suggested_stop") is not None else None,
-                                        "target_1": float(targets[0]) if len(targets) >= 1 else None,
-                                        "target_2": float(targets[1]) if len(targets) >= 2 else None,
-                                    },
+                                    "bracket": bracket_obj,
                                     "grading": None,
                                 },
                                 "recorded_at": published_at,
                             }
                         )
+                        if not has_g2_proof:
+                            btc_regime = (
+                                "BTC_WEAK"
+                                if scout_btc_6h is not None and scout_btc_6h <= Decimal("-1.0")
+                                else (
+                                    "BTC_STRONG"
+                                    if scout_btc_6h is not None and scout_btc_6h >= Decimal("1.0")
+                                    else "BTC_NEUTRAL"
+                                )
+                            )
+                            common_direct = {
+                                "publication_enabled": False,
+                                "zero_live_admission_impact": True,
+                                "publication_source": "scout",
+                                "origin_lane": origin_lane,
+                                "route_stage": route_stage,
+                                "setup_label": setup_val,
+                                "execution_mode": str(p.get("execution_mode") or ""),
+                                "enrollment_scan_id": scan_id,
+                                "published_at": published_at.isoformat(),
+                                "btc_6h_return_pct": float(scout_btc_6h) if scout_btc_6h is not None else None,
+                                "btc_regime": btc_regime,
+                                "bracket": bracket_obj,
+                                "leadership_flow": p.get("leadership_flow"),
+                            }
+                            pending_shadow_receipts.append(
+                                {
+                                    "experiment": "direct_me_withhold",
+                                    "episode_id": ep_id,
+                                    "scan_id": T2_ENROLLMENT_KEY,
+                                    "symbol": sym,
+                                    "origin_lane": origin_lane,
+                                    "setup_label": setup_val,
+                                    "payload": {
+                                        **common_direct,
+                                        "would_withhold": setup_val == SetupLabel.MOMENTUM_EMERGING_LONG.value,
+                                    },
+                                    "recorded_at": published_at,
+                                }
+                            )
+                            pending_shadow_receipts.append(
+                                {
+                                    "experiment": "direct_btc_weak_withhold",
+                                    "episode_id": ep_id,
+                                    "scan_id": T2_ENROLLMENT_KEY,
+                                    "symbol": sym,
+                                    "origin_lane": origin_lane,
+                                    "setup_label": setup_val,
+                                    "payload": {
+                                        **common_direct,
+                                        "threshold_pct": -1.0,
+                                        "would_withhold": bool(
+                                            scout_btc_6h is not None and scout_btc_6h <= Decimal("-1.0")
+                                        ),
+                                    },
+                                    "recorded_at": published_at,
+                                }
+                            )
 
                 tick_result = {
                     "status": "ok",
@@ -1112,6 +1337,53 @@ class KineticScoutService:
                 "baseline_enrichments": [inst.id.symbol for inst in top_ignited],
                 "deep": deep_evidence,
             }
+        # Pure in-memory 1-bar G2 shadow evaluation for staged coils already enriched in top_ignited.
+        # Zero extra exchange calls and runs even when all 6 enrichment slots were used.
+        if reused_first_cross_inputs:
+            reused_summary: list[dict[str, Any]] = []
+            spare_slots_before = max(0, MAX_IGNITION_ENRICHMENTS - len(top_ignited))
+            for (
+                ep,
+                curr_opp,
+                q_sym,
+                bars_sym,
+                deriv_sym,
+                dec_at,
+                obs_at,
+                top10_snap,
+                dec_reasons,
+                reused_scan_id,
+            ) in reused_first_cross_inputs:
+                with contextlib.suppress(Exception):
+                    payload = self._evaluate_reused_first_cross_shadow(
+                        episode=ep,
+                        current=curr_opp,
+                        quote=q_sym,
+                        bars=bars_sym,
+                        derivatives=deriv_sym,
+                        decision_at=dec_at,
+                        observed_at=obs_at,
+                        top10=top10_snap,
+                        decision_reasons=dec_reasons,
+                    )
+                    payload["spare_slots_before"] = spare_slots_before
+                    payload["eligible_first_cross_count"] = len(reused_first_cross_inputs)
+                    reused_summary.append({"symbol": ep.symbol, "status": payload["status"]})
+                    pending_shadow_receipts.append(
+                        {
+                            "experiment": "g2_first_cross_probe",
+                            "episode_id": ep.episode_id,
+                            "scan_id": reused_scan_id,
+                            "symbol": ep.symbol,
+                            "origin_lane": ep.effective_origin_lane,
+                            "setup_label": ep.setup_label,
+                            "payload": payload,
+                            "recorded_at": ref_now,
+                        }
+                    )
+            if reused_summary:
+                tick_result["first_cross_shadow_reused"] = reused_summary
+
         # Build the comparison after publication using only the already-fetched candles.
         if ignited_candidates:
             with contextlib.suppress(Exception):

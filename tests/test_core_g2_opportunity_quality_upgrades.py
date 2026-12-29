@@ -423,3 +423,417 @@ def test_stage2_btc_regime_ranking_zero_lookahead_and_tail_shadow(tmp_path: Path
     assert summary["stage2_regime_tail_seat_shadow"]["by_regime"]["BTC_WEAK"] == 1
     assert summary["g2_first_cross_probe_shadow"]["probed"] == 1
     assert summary["g2_first_cross_probe_shadow"]["status:qualified"] == 1
+
+
+def test_option_a_reused_top_ignited_first_cross_shadow_zero_api_calls() -> None:
+    """Bugfix 1A: in-memory reuse scores AEVO-style qualified and MEME-style thin first crosses."""
+    from unittest.mock import MagicMock
+
+    from algotrader.application.kinetic_scout_service import KineticScoutService
+    from algotrader.config import Settings
+    from algotrader.domain.crypto_screener_models import (
+        ChecklistVerification,
+        CryptoMarketRegime,
+        CryptoOpportunity,
+        CryptoScreenerScoreBreakdown,
+        SetupLabel,
+    )
+    from algotrader.domain.models import (
+        AssetClass,
+        DerivativesSnapshot,
+        Direction,
+        Instrument,
+        MarketKind,
+    )
+
+    settings = Settings()
+    svc = KineticScoutService(
+        settings=settings,
+        market=MagicMock(),
+        derivatives=None,
+        auto_watchlist=MagicMock(),
+        macro_provider=MagicMock(),
+        scan_lock=MagicMock(),
+    )
+    inst_id = InstrumentId(venue=Venue.BINANCE_USDM, symbol="AEVOUSDT")
+    inst = Instrument(
+        id=inst_id,
+        asset_class=AssetClass.CRYPTO,
+        base_asset="AEVO",
+        quote_asset="USDT",
+        market_kind=MarketKind.FUTURES,
+        price_tick=D("0.01"),
+        quantity_step=D("1"),
+        min_notional=D("5"),
+        min_quantity=D("1"),
+        max_leverage=20,
+        trading=True,
+    )
+    checklist = tuple((f"Gate {i}", True, "ok") for i in range(1, 6))
+    opp = CryptoOpportunity(
+        instrument=inst,
+        direction=Direction.LONG,
+        regime=CryptoMarketRegime.VOLATILITY_SQUEEZE,
+        setup_label=SetupLabel.VCP_COMPRESSION_LONG,
+        score=D("95.0"),
+        score_breakdown=CryptoScreenerScoreBreakdown(
+            trend_score=D("90"),
+            momentum_score=D("90"),
+            derivatives_score=D("90"),
+            alpha_score=D("90"),
+            volume_score=D("90"),
+            structure_score=D("90"),
+            macro_multiplier=D("1.0"),
+            final_composite_score=D("95.0"),
+        ),
+        current_price=D("100.8"),
+        atr14=D("2.0"),
+        suggested_entry=D("100.0"),
+        suggested_stop=D("95.0"),
+        suggested_targets=(D("108.0"), D("114.0"), D("120.0")),
+        risk_reward_ratio=D("2.0"),
+        btc_beta=D("1.0"),
+        residual_return_24h=D("0.03"),
+        funding_rate=D("0.0001"),
+        oi_change_1h=D("0.05"),
+        taker_ratio=D("1.20"),
+        rationale=("test",),
+        macro_narrative="neutral",
+        volume_contraction_ratio=D("0.85"),
+        oi_change_4h=D("0.08"),
+        oi_change_7d=D("0.25"),
+        breakout_trigger=D("100.0"),
+        checklist=checklist,
+        checklist_verification=ChecklistVerification(
+            value_acceptance=True,
+            volatility_structure=True,
+            momentum_alignment=True,
+            volume_microstructure=True,
+            derivatives_positioning=True,
+        ),
+        evaluated_at=NOW,
+        estimated_win_rate_pct=D("60.0"),
+        expected_value_r=D("0.8"),
+        grade="Grade A",
+        execution_mode="CEILING_BREAKOUT",
+        retest_stop=D("95.0"),
+        breakout_stop=D("95.0"),
+        publication_lane="WATCHLIST_COIL",
+    )
+    deriv = DerivativesSnapshot(
+        funding_rate=D("0.0001"),
+        basis_rate=D("0.0002"),
+        open_interest=D("1000000"),
+        open_interest_change_1h=D("0.05"),
+        taker_buy_sell_ratio=D("1.20"),
+        bid_depth_notional=D("500000"),
+        ask_depth_notional=D("500000"),
+        open_interest_change_4h=D("0.08"),
+        open_interest_change_24h=D("0.12"),
+        open_interest_change_7d=D("0.25"),
+        observed_at=NOW - timedelta(seconds=5),
+    )
+    bars = _make_15m_bars(count=16, end_at=NOW, cross_close="100.8", cross_low="97.2")
+
+    # 1. Qualified AEVO-style 1-bar cross reused from top_ignited (zero extra API calls)
+    ep_aevo = _episode("AEVOUSDT", episode_id="ep-aevo", trigger="100.0", stop="95.0", t1="108.0", t2="114.0")
+    q_aevo = _quote("AEVOUSDT", bid="100.8", ask="100.9", vol="5000000", age_seconds=5)
+    res_aevo = svc._evaluate_reused_first_cross_shadow(
+        episode=ep_aevo,
+        current=opp,
+        quote=q_aevo,
+        bars=bars,
+        derivatives=deriv,
+        decision_at=NOW - timedelta(seconds=5),
+        observed_at=NOW,
+        top10=frozenset(),
+        decision_reasons=[("stage2", "admitted")],
+    )
+    assert res_aevo["source_path"] == "reused_top_ignited"
+    assert res_aevo["in_top_ignited"] is True
+    assert res_aevo["stage2_derivatives_attempted"] == 0
+    assert res_aevo["stage2_quote_refresh_requests"] == 0
+    assert res_aevo["status"] == "qualified"
+    assert res_aevo["graduation"]["require_hold"] is False
+
+    # 2. Thin-payoff MEME-style 1-bar cross -> properly graduation_rejected at archived ask
+    ep_meme = _episode("MEMEUSDT", episode_id="ep-meme", trigger="100.0", stop="95.0", t1="101.8", t2="104.0")
+    q_meme = _quote("MEMEUSDT", bid="100.8", ask="100.9", vol="5000000", age_seconds=5)
+    res_meme = svc._evaluate_reused_first_cross_shadow(
+        episode=ep_meme,
+        current=opp,
+        quote=q_meme,
+        bars=bars,
+        derivatives=deriv,
+        decision_at=NOW - timedelta(seconds=5),
+        observed_at=NOW,
+        top10=frozenset(),
+    )
+    assert res_meme["source_path"] == "reused_top_ignited"
+    assert res_meme["stage2_derivatives_attempted"] == 0
+    assert res_meme["status"] == "graduation_rejected"
+
+
+def test_option_a_g2_provenance_distinguishes_take_direct_from_verified_g2(tmp_path: Path) -> None:
+    """Bugfix 1B: non-G2 promotions from Watchlist must NOT be labeled GRADUATED_G2."""
+    db_path = tmp_path / "state.sqlite3"
+    aw = AutoWatchlistService(db_path=db_path)
+    shadow = ShadowExperimentsService(db_path=db_path)
+    checklist = [
+        {"title": f"Gate {i}", "passed": True, "status": "passed", "detail": "ok"}
+        for i in range(1, 6)
+    ]
+
+    def _cand(
+        sym: str,
+        *,
+        g2_ev: dict | None,
+        px: str = "100.5",
+        setup: str = "COIL_SPRING_LONG",
+        with_radar_signal: bool = True,
+    ) -> dict:
+        c: dict = {
+            "symbol": sym,
+            "direction": "long",
+            "setup_label": setup,
+            "execution_mode": "EXECUTABLE" if g2_ev else "RETEST_ACCUMULATION",
+            "score": "95.0",
+            "tick_size": "0.01",
+            "current_price": px,
+            "suggested_entry": px,
+            "breakout_trigger": "101.0",
+            "suggested_stop": "95.0",
+            "suggested_targets": ["108.0", "114.0", "120.0"],
+            "checklist": checklist,
+        }
+        if with_radar_signal:
+            c["radar_signal"] = {
+                "version": 1,
+                "episode_id": f"radar-{sym}",
+                "published_at": NOW.isoformat(),
+                "price": px,
+                "quote_observed_at": NOW.isoformat(),
+            }
+        if g2_ev is not None:
+            c["coil_graduation_evidence"] = g2_ev
+        return c
+
+    # 1. TAKEUSDT-style non-G2 promotion from Watchlist (e.g. t10_direct_admission)
+    take_stage = aw.enroll_pre_ignition_coil(
+        _cand("TAKEUSDT", g2_ev=None, px="99.5", with_radar_signal=False),
+        published_at=NOW - timedelta(hours=1),
+        scan_id="s0",
+    )
+    assert take_stage is not None
+    take_radar_cand = _cand("TAKEUSDT", g2_ev=None, px="100.5")
+    take_promoted = aw.enroll_candidate(take_radar_cand, published_at=NOW, scan_id="scout-take")
+    assert take_promoted is not None
+    assert take_promoted.radar_activation is not None
+    assert take_promoted.radar_activation["activation_route"] == "T10_DIRECT_FROM_WATCHLIST"
+    assert take_promoted.radar_activation["g2_verified"] is False
+    assert take_promoted.is_verified_g2_graduation is False
+    # After eviction/invalidation, radar_lineage MUST be DIRECT_FROM_WATCHLIST, NOT GRADUATED_G2!
+    from dataclasses import replace
+
+    take_evicted = replace(take_promoted, status=AutoWatchStatus.HARD_INVALIDATED, radar_presence=RadarPresence.EVICTED_FROM_RADAR)
+    assert take_evicted.radar_lineage == "DIRECT_FROM_WATCHLIST"
+
+    # 2. TRXUSDT-style verified 2-bar G2 graduation
+    trx_stage = aw.enroll_pre_ignition_coil(
+        _cand("TRXUSDT", g2_ev=None, px="99.5", with_radar_signal=False),
+        published_at=NOW - timedelta(hours=1),
+        scan_id="s0",
+    )
+    assert trx_stage is not None
+    trx_radar_cand = _cand("TRXUSDT", g2_ev={"verified": True, "mode": "futures_hold"}, px="101.2")
+    trx_grad = aw.enroll_candidate(trx_radar_cand, published_at=NOW, scan_id="scout-trx")
+    assert trx_grad is not None
+    assert trx_grad.radar_activation is not None
+    assert trx_grad.radar_activation["activation_route"] == "G2_FUTURES_HOLD"
+    assert trx_grad.radar_activation["g2_verified"] is True
+    assert trx_grad.is_verified_g2_graduation is True
+    trx_evicted = replace(trx_grad, status=AutoWatchStatus.EXPIRED_48H, radar_presence=RadarPresence.EVICTED_FROM_RADAR)
+    assert trx_evicted.radar_lineage == "GRADUATED_G2"
+
+    # 3. Verify shadow attribution separates DIRECT_FROM_WATCHLIST vs G2_GRADUATED
+    btc_weak = _make_1h_bars(
+        closes=[D("100")] * 18 + [D("100"), D("99.5"), D("99.0"), D("98.6"), D("98.2"), D("98.0")],
+        include_unclosed_tail=True,
+    )
+    me_direct = _cand("MEUSDT", g2_ev=None, px="100.0", setup="MOMENTUM_EMERGING_LONG")
+    aw.enroll_candidate(me_direct, published_at=NOW, scan_id="core-me")
+    counts = shadow.record_scan_observations(
+        scan_id="core-scan-1",
+        now=NOW,
+        published_radar=[take_radar_cand, trx_radar_cand, me_direct],
+        pre_ignition_coils=[],
+        stage1_candles_1h={"BTCUSDT": btc_weak},
+        recent_episodes=aw.list_episodes(days=3, now=NOW),
+    )
+    # Only TAKEUSDT (DIRECT_FROM_WATCHLIST) and MEUSDT (DIRECT_RADAR) enter Direct withhold shadows; TRXUSDT (verified G2) does NOT!
+    assert counts["direct_me_withhold"] == 2
+    assert counts["direct_btc_weak_withhold"] == 2
+    summary = shadow.build_summary(days=7, now=NOW + timedelta(minutes=1))
+    assert "G2_GRADUATED" in summary["spike_and_climax_by_route_stage"]
+    assert "DIRECT_FROM_WATCHLIST" in summary["spike_and_climax_by_route_stage"]
+    assert summary["direct_me_withhold_shadow"] == {"enrolled": 2, "would_withhold": 1, "would_keep": 1}
+    assert summary["direct_btc_weak_withhold_shadow"] == {
+        "enrolled": 2,
+        "would_withhold": 2,
+        "would_keep": 0,
+        "unmeasured_btc": 0,
+    }
+
+
+def test_option_a_cap6_tail_prospective_replacement_and_6h_cooldown(tmp_path: Path) -> None:
+    """Shadow 2A: cap6 picks actual <=6% overflow replacement and respects 6h repeat cooldown."""
+    btc_weak = _make_1h_bars(
+        closes=[D("100")] * 18 + [D("100"), D("99.5"), D("99.0"), D("98.6"), D("98.2"), D("98.0")],
+    )
+    ext_bars = _make_1h_bars(
+        closes=[D("10")] * 18 + [D("10.0"), D("10.3"), D("10.6"), D("10.8"), D("11.0"), D("11.2")],
+        quote_vols=[D("1000000")] * 18 + [D("2500000")] * 6,
+    )  # +12.0% abs_6h -> uncapped #1, filtered out by cap6
+    cap1_bars = _make_1h_bars(
+        closes=[D("10")] * 18 + [D("10.0"), D("10.1"), D("10.2"), D("10.25"), D("10.35"), D("10.40")],
+        quote_vols=[D("1000000")] * 18 + [D("1800000")] * 6,
+    )  # +4.0% abs_6h -> cap6 #1
+    cap2_bars = _make_1h_bars(
+        closes=[D("10")] * 18 + [D("10.0"), D("10.05"), D("10.10"), D("10.15"), D("10.20"), D("10.25")],
+        quote_vols=[D("1000000")] * 18 + [D("1500000")] * 6,
+    )  # +2.5% abs_6h -> cap6 #2 (replaces CAP1 during 6h cooldown)
+    quotes = {
+        "TAIL1": _quote("TAIL1", bid="10", ask="10.01", vol="2000000"),
+        "EXT1": _quote("EXT1", bid="11.19", ask="11.20", vol="8000000"),
+        "CAP1": _quote("CAP1", bid="10.39", ask="10.40", vol="8000000"),
+        "CAP2": _quote("CAP2", bid="10.24", ask="10.25", vol="8000000"),
+    }
+    shadow_payload = evaluate_stage2_regime_tail_shadow(
+        btc_candles_1h=btc_weak,
+        candle_cache_1h={"TAIL1": cap2_bars, "EXT1": ext_bars, "CAP1": cap1_bars, "CAP2": cap2_bars},
+        quotes_by_symbol=quotes,
+        stage2_probe_symbols=["TAIL1"],
+        protected_probe_symbols=frozenset(),
+        overflow_symbols=["EXT1", "CAP1", "CAP2"],
+        top10_symbols=frozenset(),
+        probe_limit=1,
+        reference_at=NOW,
+    )
+    assert shadow_payload is not None
+    assert shadow_payload["regime_challenger"]["symbol"] == "EXT1"
+    assert shadow_payload["regime_challenger_cap6"]["symbol"] == "CAP1"
+    assert shadow_payload["regime_challenger_cap6"]["replaces_uncapped_pick"] is True
+    assert shadow_payload["cap6_extended_filtered_count"] == 1
+    assert shadow_payload["cap6_pool_size"] == 2
+
+    svc = ShadowExperimentsService(db_path=tmp_path / "shadow.sqlite3")
+    svc.record_scan_observations(
+        scan_id="scan-h0",
+        now=NOW,
+        published_radar=[],
+        pre_ignition_coils=[],
+        stage1_candles_1h={"BTCUSDT": btc_weak},
+        recent_episodes=[],
+        stage2_regime_tail_shadow=shadow_payload,
+    )
+    # 1 hour later: CAP1 is inside 6h cooldown, so cap6 MUST step down to CAP2!
+    svc.record_scan_observations(
+        scan_id="scan-h1",
+        now=NOW + timedelta(hours=1),
+        published_radar=[],
+        pre_ignition_coils=[],
+        stage1_candles_1h={"BTCUSDT": btc_weak},
+        recent_episodes=[],
+        stage2_regime_tail_shadow=shadow_payload,
+    )
+    # 7 hours later: CAP1 cooldown expired, so CAP1 is nominated again!
+    svc.record_scan_observations(
+        scan_id="scan-h7",
+        now=NOW + timedelta(hours=7),
+        published_radar=[],
+        pre_ignition_coils=[],
+        stage1_candles_1h={"BTCUSDT": btc_weak},
+        recent_episodes=[],
+        stage2_regime_tail_shadow=shadow_payload,
+    )
+    summary = svc.build_summary(days=7, now=NOW + timedelta(hours=7, minutes=1))
+    recs = {r["scan_id"]: r["payload"] for r in summary["recent_receipts"] if r["experiment"] == "stage2_regime_tail_seat"}
+    assert recs["scan-h0"]["regime_challenger_cap6"]["symbol"] == "CAP1"
+    assert recs["scan-h1"]["regime_challenger_cap6"]["symbol"] == "CAP2"
+    assert recs["scan-h1"]["cap6_cooldown_skipped_count"] == 1
+    assert recs["scan-h7"]["regime_challenger_cap6"]["symbol"] == "CAP1"
+    assert summary["stage2_regime_tail_seat_shadow"]["cap6_nominated"] == 3
+    assert summary["stage2_regime_tail_seat_shadow"]["cap6_replaces_uncapped_count"] == 3
+    assert summary["stage2_regime_tail_seat_shadow"]["cap6_cooldown_skipped_sum"] == 1
+
+
+def test_option_a_bel_high_va6_staged_coil_shadow_preserves_live_filter(tmp_path: Path) -> None:
+    """Shadow 2C: live is_actionable_watchlist_coil stays False while BEL-class coils log in shadow."""
+    from algotrader.domain.kinetic_readiness import (
+        build_bel_high_va6_staged_coil_shadow,
+        is_actionable_watchlist_coil,
+    )
+
+    bel_cand = {
+        "symbol": "BELUSDT",
+        "direction": "long",
+        "publication_lane": "WATCHLIST_COIL",
+        "setup_label": "OI_ACCUMULATION_LONG",
+        "execution_mode": "CEILING_BREAKOUT",
+        "kinetic_reason": "ceiling_breakout_staged_for_g2(va6=5.20)",
+        "current_price": "0.0770",
+        "suggested_entry": "0.0770",
+        "breakout_trigger": "0.0785",
+        "breakout_stop": "0.0730",
+        "suggested_targets": ["0.0830", "0.0890"],
+        "taker_buy_sell_ratio_1h": "1.25",
+        "taker_buy_sell_ratio_4h": "1.15",
+        "oi_change_7d_pct": "+44.2%",
+        "oi_change_4h_pct": "+6.5%",
+        "oi_change_1h_pct": "+2.1%",
+        "volume_contraction_ratio": "0.95",
+        "score": "98.5",
+    }
+    mtl_weak_oi = {
+        **bel_cand,
+        "symbol": "MTLUSDT",
+        "oi_change_7d_pct": "+0.31%",
+    }
+    magic_failed_ign = {
+        **bel_cand,
+        "symbol": "MAGICUSDT",
+        "kinetic_reason": "retest_wait_routed_to_watchlist(va6=7.25)",
+    }
+
+    # Live Watchlist filter MUST remain unchanged (all 3 still return False)
+    assert is_actionable_watchlist_coil(bel_cand) is False
+    assert is_actionable_watchlist_coil(mtl_weak_oi) is False
+    assert is_actionable_watchlist_coil(magic_failed_ign) is False
+
+    # Shadow classifies BEL (exempt=True), MTL (exempt=False), and ignores MAGIC (not ceiling_breakout_staged_for_g2)
+    bel_shadow = build_bel_high_va6_staged_coil_shadow(bel_cand)
+    assert bel_shadow is not None
+    assert bel_shadow["would_exempt_accumulation"] is True
+    assert bel_shadow["va6"] == 5.2
+    mtl_shadow = build_bel_high_va6_staged_coil_shadow(mtl_weak_oi)
+    assert mtl_shadow is not None
+    assert mtl_shadow["would_exempt_accumulation"] is False
+    assert build_bel_high_va6_staged_coil_shadow(magic_failed_ign) is None
+
+    svc = ShadowExperimentsService(db_path=tmp_path / "shadow.sqlite3")
+    counts = svc.record_scan_observations(
+        scan_id="scan-bel-1",
+        now=NOW,
+        published_radar=[],
+        pre_ignition_coils=[],
+        stage1_candles_1h={},
+        recent_episodes=[],
+        dropped_watchlist_coils=[bel_cand, mtl_weak_oi, magic_failed_ign],
+    )
+    assert counts["bel_high_va6_staged_coil"] == 2
+    summary = svc.build_summary(days=7, now=NOW + timedelta(minutes=1))
+    assert summary["bel_high_va6_staged_coil_shadow"] == {
+        "total_blocked": 2,
+        "would_exempt_accumulation": 1,
+        "unique_symbols": 2,
+    }

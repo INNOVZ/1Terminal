@@ -268,12 +268,24 @@ class AutoWatchEpisode:
         )
 
     @property
+    def is_verified_g2_graduation(self) -> bool:
+        """True when the episode graduated via typed G2 proof (or legacy pre-route graduation)."""
+        if self.radar_activation is not None:
+            route = self.radar_activation.get("activation_route")
+            if route is not None:
+                return str(route) == "G2_FUTURES_HOLD"
+            return True
+        return self.graduation_count >= 1
+
+    @property
     def radar_lineage(self) -> str:
         """Historical Radar provenance for UI & ledger attribution."""
         if self.radar_presence is RadarPresence.ON_RADAR:
             return "ON_RADAR"
         if self.graduation_count >= 1 or self.radar_activation is not None:
-            return "GRADUATED_G2"
+            if self.is_verified_g2_graduation:
+                return "GRADUATED_G2"
+            return "DIRECT_FROM_WATCHLIST"
         if self.effective_origin_lane == "WATCHLIST_COIL":
             return "WATCHLIST_STAGED"
         return "EVICTED_FROM_RADAR"
@@ -804,15 +816,29 @@ class AutoWatchEpisode:
         return out
 
 
+def has_verified_g2_graduation(candidate: Mapping[str, Any] | None) -> bool:
+    """Return True ONLY when a Radar candidate carries typed verified G2 graduation proof."""
+    if not isinstance(candidate, Mapping):
+        return False
+    ev = candidate.get("coil_graduation_evidence")
+    if isinstance(ev, Mapping):
+        return ev.get("verified") is True
+    verified_attr = getattr(ev, "verified", None)
+    if isinstance(verified_attr, bool):
+        return verified_attr
+    return False
+
+
 def build_radar_activation_plan(
     *,
     staging_episode_id: str,
     radar_episode: AutoWatchEpisode,
     activated_at: datetime,
     scan_id: str | None = None,
+    activation_route: str | None = None,
 ) -> dict[str, Any]:
-    """Build an immutable activation-plan linkage snapshot when a staged coil graduates to ON_RADAR."""
-    return {
+    """Build an immutable activation-plan linkage snapshot when a staged coil reaches ON_RADAR."""
+    plan: dict[str, Any] = {
         "radar_episode_id": radar_episode.episode_id,
         "staging_episode_id": staging_episode_id,
         "activated_at": activated_at.astimezone(UTC).isoformat(),
@@ -831,6 +857,10 @@ def build_radar_activation_plan(
         "target_2": str(radar_episode.target_2) if radar_episode.target_2 is not None else None,
         "target_3": str(radar_episode.target_3) if radar_episode.target_3 is not None else None,
     }
+    if activation_route is not None:
+        plan["activation_route"] = activation_route
+        plan["g2_verified"] = activation_route == "G2_FUTURES_HOLD"
+    return plan
 
 
 def build_auto_watch_episode(

@@ -520,7 +520,12 @@ def test_shadow_service_scan_observations_requalification_and_readonly_endpoint(
         blocked_radar_pairs={("TNSRUSDT", "long"): "resolved_cooldown:HARD_INVALIDATED"},
         all_verified_longs=[fresh_tnsr],
     )
-    assert dup_counts == {"spike_and_climax": 0, "radar_t2_runner": 0, "post_eviction_requalification": 0}
+    assert dup_counts["spike_and_climax"] == 0
+    assert dup_counts["radar_t2_runner"] == 0
+    assert dup_counts["post_eviction_requalification"] == 0
+    assert dup_counts["direct_me_withhold"] == 0
+    assert dup_counts["direct_btc_weak_withhold"] == 0
+    assert dup_counts["bel_high_va6_staged_coil"] == 0
 
     # Verify read-only FastAPI endpoint
     monkeypatch.setattr(portal_mod, "_shadow_experiments_service", shadow)
@@ -626,7 +631,10 @@ def test_spike_summary_excludes_unmeasured_and_preserves_immutable_origin_lane(t
         scan_id="scan-0",
     )
     assert coil is not None
-    grad_cand = _sample_candidate("RAVEUSDT", setup_label="VCP_COMPRESSION_LONG", price="1.03", now=t0 + timedelta(minutes=30))
+    grad_cand = {
+        **_sample_candidate("RAVEUSDT", setup_label="VCP_COMPRESSION_LONG", price="1.03", now=t0 + timedelta(minutes=30)),
+        "coil_graduation_evidence": {"verified": True, "mode": "futures_hold"},
+    }
     grad_ep = aw.enroll_candidate(grad_cand, published_at=t0 + timedelta(minutes=30), scan_id="scan-1")
     assert grad_ep is not None and grad_ep.radar_activation is not None
 

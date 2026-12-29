@@ -6,11 +6,11 @@ Separates:
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from algotrader.domain.crypto_screener_models import (
     ChecklistVerification,
@@ -432,10 +432,10 @@ def assess_kinetic_readiness(
     return KineticAssessment(False, "WATCHLIST_COIL", va6, f"low_velocity_coil(va6={va6})")
 
 
-def is_actionable_watchlist_coil(
-    candidate: dict[str, object],
-) -> bool:
-    """Filter passive WATCHLIST_COIL setups so unreachable-trigger & high-churn losers do not pollute Watchlist."""
+def diagnose_watchlist_coil_rejection(
+    candidate: Mapping[str, object],
+) -> str | None:
+    """Return the first Watchlist coil filter rejection reason, or None if actionable."""
     try:
         px_raw = candidate.get("current_price")
         px = Decimal(str(px_raw)) if px_raw not in (None, "N/A", "") else Decimal("0")
@@ -448,13 +448,13 @@ def is_actionable_watchlist_coil(
             tk1_raw = candidate.get("taker_ratio_1h")
         tk1 = Decimal(str(tk1_raw)) if tk1_raw not in (None, "N/A", "") else None
     except Exception:
-        return True
+        return None
     if tk1 is not None and tk1 < Decimal("0.90"):
-        return False
+        return "tk1_below_0_90"
     if px > Decimal("0") and trig is not None and trig > Decimal("0"):
         trig_dist = (trig - px) / px
         if trig_dist > Decimal("0.135"):
-            return False
+            return "trigger_distance_above_13_5pct"
     targets = candidate.get("suggested_targets")
     if trig is not None and trig > Decimal("0") and isinstance(targets, (list, tuple)) and len(targets) >= 1:
         try:
@@ -462,11 +462,11 @@ def is_actionable_watchlist_coil(
             if t1_raw not in (None, "N/A", ""):
                 t1 = Decimal(str(t1_raw))
                 if t1.is_finite() and (t1 - trig) / trig < Decimal("0.024"):
-                    return False
+                    return "t1_room_below_2_4pct"
             if len(targets) >= 2 and targets[1] not in (None, "N/A", ""):
                 t2 = Decimal(str(targets[1]))
                 if t2.is_finite() and (t2 - trig) / trig < Decimal("0.035"):
-                    return False
+                    return "t2_room_below_3_5pct"
         except Exception:
             pass
     kin_reason = str(candidate.get("kinetic_reason") or "")
@@ -483,13 +483,105 @@ def is_actionable_watchlist_coil(
             trig_dist_cb <= Decimal("0.015")
             or (trig_dist_cb <= Decimal("0.030") and va6 >= Decimal("0.70"))
         ):
-            return False
+            return "ceiling_breakout_trigger_distance"
     # ALFA v3.6 (Bug #6a): A coin that printed an explosive turnover spike (va6 >= 2.20x) yet
     # STILL failed ON_RADAR kinetic ignition (e.g. MAGICUSDT va6=7.25x) is a high-volume
     # distribution/rejection spike, NOT a pre-ignition 5/5 coil.
     if va6 >= Decimal("2.20"):
-        return False
-    return not (vcr is not None and vcr > Decimal("1.32") and va6 < Decimal("1.35"))
+        if kin_reason.startswith("ceiling_breakout_staged_for_g2"):
+            return "va6_ge_2_20_ceiling_breakout_staged_for_g2"
+        return "va6_ge_2_20"
+    if vcr is not None and vcr > Decimal("1.32") and va6 < Decimal("1.35"):
+        return "vcr_above_1_32_low_va6"
+    return None
+
+
+def is_actionable_watchlist_coil(
+    candidate: dict[str, object],
+) -> bool:
+    """Filter passive WATCHLIST_COIL setups so unreachable-trigger & high-churn losers do not pollute Watchlist."""
+    return diagnose_watchlist_coil_rejection(candidate) is None
+
+
+def _parse_optional_pct(raw: object) -> Decimal | None:
+    if raw in (None, "N/A", ""):
+        return None
+    s = str(raw).strip().rstrip("%").lstrip("+")
+    try:
+        val = Decimal(s)
+        return val if val.is_finite() else None
+    except Exception:
+        return None
+
+
+def build_bel_high_va6_staged_coil_shadow(
+    candidate: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Build a read-only shadow record when a `ceiling_breakout_staged_for_g2` coil is blocked only by `va6 >= 2.20`."""
+    if str(candidate.get("direction", "long")).lower().strip() != "long":
+        return None
+    if str(candidate.get("publication_lane") or "") != "WATCHLIST_COIL":
+        return None
+    if diagnose_watchlist_coil_rejection(candidate) != "va6_ge_2_20_ceiling_breakout_staged_for_g2":
+        return None
+    kin_reason = str(candidate.get("kinetic_reason") or "")
+    va6 = _parse_optional_pct(
+        kin_reason.split("va6=")[1].split(")")[0].split(",")[0] if "va6=" in kin_reason else None
+    )
+    tk1 = _parse_optional_pct(
+        candidate.get("taker_buy_sell_ratio_1h")
+        if candidate.get("taker_buy_sell_ratio_1h") not in (None, "N/A", "")
+        else candidate.get("taker_ratio_1h")
+    )
+    tk4 = _parse_optional_pct(
+        candidate.get("taker_buy_sell_ratio_4h")
+        if candidate.get("taker_buy_sell_ratio_4h") not in (None, "N/A", "")
+        else candidate.get("taker_ratio_4h")
+    )
+    oi_7d = _parse_optional_pct(candidate.get("oi_change_7d_pct"))
+    oi_4h = _parse_optional_pct(candidate.get("oi_change_4h_pct"))
+    oi_1h = _parse_optional_pct(candidate.get("oi_change_1h_pct"))
+    vcr = _parse_optional_pct(candidate.get("volume_contraction_ratio"))
+    score = _parse_optional_pct(candidate.get("score"))
+    targets = list(candidate.get("suggested_targets") or ())
+    would_exempt_accumulation = bool(
+        tk1 is not None
+        and tk1 >= Decimal("1.00")
+        and tk4 is not None
+        and tk4 >= Decimal("1.04")
+        and oi_7d is not None
+        and oi_7d >= Decimal("10.0")
+        and oi_4h is not None
+        and oi_4h >= Decimal("0.0")
+    )
+    return {
+        "publication_enabled": False,
+        "zero_live_admission_impact": True,
+        "blocked_rule": "va6_ge_2_20_ceiling_breakout_staged_for_g2",
+        "would_exempt_accumulation": would_exempt_accumulation,
+        "setup_label": str(candidate.get("setup_label") or "UNKNOWN"),
+        "execution_mode": str(candidate.get("execution_mode") or ""),
+        "kinetic_reason": kin_reason,
+        "va6": float(va6) if va6 is not None else None,
+        "vcr": float(vcr) if vcr is not None else None,
+        "taker_1h": float(tk1) if tk1 is not None else None,
+        "taker_4h": float(tk4) if tk4 is not None else None,
+        "oi_change_7d_pct": float(oi_7d) if oi_7d is not None else None,
+        "oi_change_4h_pct": float(oi_4h) if oi_4h is not None else None,
+        "oi_change_1h_pct": float(oi_1h) if oi_1h is not None else None,
+        "score": float(score) if score is not None else None,
+        "bracket": {
+            "current_price": str(candidate.get("current_price")) if candidate.get("current_price") is not None else None,
+            "entry_price": str(candidate.get("suggested_entry")) if candidate.get("suggested_entry") is not None else None,
+            "trigger_price": str(candidate.get("breakout_trigger")) if candidate.get("breakout_trigger") is not None else None,
+            "stop_price": str(candidate.get("breakout_stop") or candidate.get("suggested_stop"))
+            if (candidate.get("breakout_stop") or candidate.get("suggested_stop")) is not None
+            else None,
+            "target_1": str(targets[0]) if len(targets) >= 1 else None,
+            "target_2": str(targets[1]) if len(targets) >= 2 else None,
+        },
+        "leadership_flow": candidate.get("leadership_flow"),
+    }
 
 
 def has_recent_bearish_divergence_below_support(

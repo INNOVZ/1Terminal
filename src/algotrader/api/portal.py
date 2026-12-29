@@ -815,6 +815,7 @@ async def _flush_core_shadow_observations(job: dict[str, Any]) -> None:
                 blocked_radar_pairs=job["blocked_radar_pairs"],
                 all_verified_longs=job["all_verified_longs"],
                 stage2_regime_tail_shadow=job.get("stage2_regime_tail_shadow"),
+                dropped_watchlist_coils=job.get("dropped_watchlist_coils") or (),
             ),
             timeout=1.0,
         )
@@ -1001,6 +1002,7 @@ async def _do_crypto_screen_locked(
                 )
                 watchlist_vetoes_known = True
         pre_ignition_coils: list[dict[str, Any]] = []
+        dropped_watchlist_coils: list[dict[str, Any]] = []
         seen_bases: set[str] = set()
         deduped_opps: list[dict[str, Any]] = []
         for o in opps_list:
@@ -1062,6 +1064,8 @@ async def _do_crypto_screen_locked(
             if v33_kinetic_on and o.get("publication_lane") == "WATCHLIST_COIL":
                 if is_actionable_watchlist_coil(o):
                     pre_ignition_coils.append(o)
+                else:
+                    dropped_watchlist_coils.append(o)
                 continue
             base = o.get("base_asset") or sym.removesuffix("USDT").removesuffix("USDC")
             if base and base not in seen_bases:
@@ -1484,6 +1488,7 @@ async def _do_crypto_screen_locked(
                         "now": now,
                         "published_radar": list(final_opps),
                         "pre_ignition_coils": list(pre_ignition_coils),
+                        "dropped_watchlist_coils": list(dropped_watchlist_coils),
                         "stage1_candles_1h": dict(getattr(run, "stage1_candles_1h", None) or {}),
                         "stage2_regime_tail_shadow": getattr(run, "stage2_regime_tail_shadow", None),
                         "blocked_radar_pairs": dict(blocked_radar_pairs),

@@ -39,6 +39,7 @@ from algotrader.domain.auto_watchlist import (
     directional_return_pct,
     evaluate_auto_watch_episode,
     grade_invalidation_followthrough,
+    has_verified_g2_graduation,
     update_post_t1_continuation,
 )
 from algotrader.domain.g2_watchlist_attention import (
@@ -822,11 +823,17 @@ class AutoWatchlistService:
                         )
                         if not crossing_trigger:
                             return None
+                    activation_route = (
+                        "G2_FUTURES_HOLD"
+                        if has_verified_g2_graduation(candidate)
+                        else "T10_DIRECT_FROM_WATCHLIST"
+                    )
                     activation_plan = build_radar_activation_plan(
                         staging_episode_id=live_ep.episode_id,
                         radar_episode=ep,
                         activated_at=ref_now,
                         scan_id=scan_id,
+                        activation_route=activation_route,
                     )
                     graduated = replace(
                         live_ep,
@@ -850,11 +857,17 @@ class AutoWatchlistService:
                     and abs((ep.published_at - live_ep.published_at).total_seconds()) < 6 * 3600
                 ):
                     if live_ep.radar_episode_id is None and ep.episode_id != live_ep.episode_id:
+                        activation_route = (
+                            "G2_FUTURES_HOLD"
+                            if has_verified_g2_graduation(candidate)
+                            else "T10_DIRECT_FROM_WATCHLIST"
+                        )
                         activation_plan = live_ep.radar_activation or build_radar_activation_plan(
                             staging_episode_id=live_ep.episode_id,
                             radar_episode=ep,
                             activated_at=ref_now,
                             scan_id=scan_id,
+                            activation_route=activation_route,
                         )
                         linked = replace(
                             live_ep,

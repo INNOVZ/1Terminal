@@ -151,6 +151,9 @@ export function resolveRadarLineage(ep: ResolvedEpisodeLike): RadarLineageDispla
   if (ep.radar_presence === "ON_RADAR") {
     return { label: "On 5/5", tone: "green" };
   }
+  if (ep.radar_lineage === "DIRECT_FROM_WATCHLIST") {
+    return { label: "Promoted (Direct)", tone: "amber" };
+  }
   if (ep.radar_lineage === "GRADUATED_G2" || (ep.graduation_count ?? 0) >= 1) {
     return { label: "Graduated (G2)", tone: "cyan" };
   }

@@ -22,6 +22,9 @@ D = Decimal
 ZERO = D("0")
 HUNDRED = D("100")
 BTC_REGIME_THRESHOLD_PCT = D("1.0")
+CAP6_MAX_ABS_6H_PCT = D("6.0")
+CAP6_REPEAT_COOLDOWN_HOURS = 6
+CAP6_TOP_CANDIDATES_LIMIT = 8
 
 Btc6hRegime = Literal["BTC_WEAK", "BTC_NEUTRAL", "BTC_STRONG"]
 
@@ -122,6 +125,43 @@ def _serialize_candidate(
     }
 
 
+def apply_cap6_cooldown(
+    shadow_payload: Mapping[str, Any],
+    recent_cap6_symbols: frozenset[str],
+) -> dict[str, Any]:
+    """Select the #1 non-cooldown candidate from `cap6_top_candidates` without altering uncapped arms."""
+    out = dict(shadow_payload)
+    raw_cands = out.get("cap6_top_candidates")
+    if not isinstance(raw_cands, list) or not raw_cands:
+        return out
+    uncapped = out.get("regime_challenger")
+    uncapped_sym = str(uncapped.get("symbol")) if isinstance(uncapped, Mapping) else None
+    uncapped_abs_6h = uncapped.get("abs_6h_pct") if isinstance(uncapped, Mapping) else None
+    skipped = 0
+    picked: dict[str, Any] | None = None
+    for cand in raw_cands:
+        if not isinstance(cand, Mapping):
+            continue
+        sym = str(cand.get("symbol") or "").upper().strip()
+        if not sym:
+            continue
+        if sym in recent_cap6_symbols:
+            skipped += 1
+            continue
+        picked = dict(cand)
+        break
+    if picked is not None:
+        picked["replaces_uncapped_pick"] = bool(uncapped_sym and picked["symbol"] != uncapped_sym)
+        picked["uncapped_pick_symbol"] = uncapped_sym
+        picked["uncapped_pick_abs_6h_pct"] = uncapped_abs_6h
+        picked["cooldown_hours"] = CAP6_REPEAT_COOLDOWN_HOURS
+        picked["cooldown_skipped_count"] = skipped
+        picked["cap6_max_abs_6h_pct"] = float(CAP6_MAX_ABS_6H_PCT)
+    out["regime_challenger_cap6"] = picked
+    out["cap6_cooldown_skipped_count"] = skipped
+    return out
+
+
 def evaluate_stage2_regime_tail_shadow(
     *,
     btc_candles_1h: Sequence[Candle],
@@ -134,6 +174,7 @@ def evaluate_stage2_regime_tail_shadow(
     probe_limit: int,
     reference_at: datetime,
     published_symbols: frozenset[str] = frozenset(),
+    cap6_cooldown_symbols: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """Build an immutable shadow record for the 1-seat BTC-regime Stage-2 tail allocation."""
     btc_6h, regime = classify_btc_6h_regime(btc_candles_1h, reference_at)
@@ -181,6 +222,12 @@ def evaluate_stage2_regime_tail_shadow(
 
     regime_challenger: dict[str, Any] | None = None
     rotation_control: dict[str, Any] | None = None
+    regime_challenger_cap6: dict[str, Any] | None = None
+    rotation_control_cap6: dict[str, Any] | None = None
+    cap6_top_candidates: list[dict[str, Any]] = []
+    cap6_pool_size = 0
+    cap6_extended_filtered_count = 0
+    cap6_cooldown_skipped_count = 0
     if scored_overflow:
         scored_overflow.sort(key=lambda item: item[0])
         _, top_sym, top_q, top_feats, top_sc = scored_overflow[0]
@@ -191,6 +238,37 @@ def evaluate_stage2_regime_tail_shadow(
         rot_idx = int(reference_at.timestamp() // 3600) % len(by_sym)
         _, rot_sym, rot_q, rot_feats, rot_sc = by_sym[rot_idx]
         rotation_control = _serialize_candidate(rot_sym, rot_q, rot_feats, rot_sc)
+
+        # Prospective pre-extension-capped (`abs_6h_pct <= 6.0%`) challenger arm so replacement
+        # picks are measured prospectively on the actual overflow pool rather than post-hoc filtered.
+        cap6_eligible = [
+            item for item in scored_overflow if item[3]["abs_6h_pct"] <= CAP6_MAX_ABS_6H_PCT
+        ]
+        cap6_pool_size = len(cap6_eligible)
+        cap6_extended_filtered_count = len(scored_overflow) - cap6_pool_size
+        if cap6_eligible:
+            cap6_top_candidates = [
+                _serialize_candidate(sym, q, feats, sc)
+                for _, sym, q, feats, sc in cap6_eligible[:CAP6_TOP_CANDIDATES_LIMIT]
+            ]
+            by_sym_cap6 = sorted(cap6_eligible, key=lambda item: item[1])
+            rot_cap6_idx = int(reference_at.timestamp() // 3600) % len(by_sym_cap6)
+            _, rc_sym, rc_q, rc_feats, rc_sc = by_sym_cap6[rot_cap6_idx]
+            rotation_control_cap6 = _serialize_candidate(rc_sym, rc_q, rc_feats, rc_sc)
+            for cand_dict in cap6_top_candidates:
+                if cand_dict["symbol"] in cap6_cooldown_symbols:
+                    cap6_cooldown_skipped_count += 1
+                    continue
+                regime_challenger_cap6 = {
+                    **cand_dict,
+                    "replaces_uncapped_pick": cand_dict["symbol"] != top_sym,
+                    "uncapped_pick_symbol": top_sym,
+                    "uncapped_pick_abs_6h_pct": float(top_feats["abs_6h_pct"]),
+                    "cooldown_hours": CAP6_REPEAT_COOLDOWN_HOURS,
+                    "cooldown_skipped_count": cap6_cooldown_skipped_count,
+                    "cap6_max_abs_6h_pct": float(CAP6_MAX_ABS_6H_PCT),
+                }
+                break
 
     tail_info: dict[str, Any] | None = None
     if discretionary_tail is not None:
@@ -222,5 +300,11 @@ def evaluate_stage2_regime_tail_shadow(
         "discretionary_tail": tail_info,
         "regime_challenger": regime_challenger,
         "rotation_control": rotation_control,
+        "regime_challenger_cap6": regime_challenger_cap6,
+        "rotation_control_cap6": rotation_control_cap6,
+        "cap6_pool_size": cap6_pool_size,
+        "cap6_extended_filtered_count": cap6_extended_filtered_count,
+        "cap6_cooldown_skipped_count": cap6_cooldown_skipped_count,
+        "cap6_top_candidates": cap6_top_candidates,
     }
 

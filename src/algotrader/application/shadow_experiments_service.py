@@ -30,7 +30,13 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from algotrader.domain.auto_watchlist import AutoWatchEpisode, AutoWatchStatus
+from algotrader.domain.auto_watchlist import (
+    AutoWatchEpisode,
+    AutoWatchStatus,
+    has_verified_g2_graduation,
+)
+from algotrader.domain.crypto_screener_models import SetupLabel
+from algotrader.domain.kinetic_readiness import build_bel_high_va6_staged_coil_shadow
 from algotrader.domain.models import Candle
 from algotrader.domain.shadow_experiments import (
     build_post_eviction_requalification_receipt,
@@ -38,10 +44,15 @@ from algotrader.domain.shadow_experiments import (
     first_eligible_15m_open,
     grade_paired_t2_runner,
 )
+from algotrader.domain.stage2_regime_ranking import (
+    CAP6_REPEAT_COOLDOWN_HOURS,
+    apply_cap6_cooldown,
+    classify_btc_6h_regime,
+)
 
 SHADOW_EXPERIMENTS_SCHEMA_VERSION = "atlas-shadow-experiments-v2"
 MAX_SHADOW_RETENTION_DAYS = 30
-MAX_SHADOW_ROWS = 2000
+MAX_SHADOW_ROWS = 8000
 T2_ENROLLMENT_KEY = "enrollment"
 T2_TERMINAL_STATUSES = frozenset({"measured", "invalid", "unrecoverable_missing_evidence"})
 T2_MAX_RECOVERY_AGE_HOURS = 24.5
@@ -177,6 +188,35 @@ class ShadowExperimentsService:
                 inserted += 1
         return inserted
 
+    def _recent_cap6_tail_symbols(
+        self,
+        *,
+        now: datetime,
+        cooldown_hours: int = CAP6_REPEAT_COOLDOWN_HOURS,
+    ) -> frozenset[str]:
+        """Return symbols nominated by `regime_challenger_cap6` within the last `cooldown_hours`."""
+        cutoff = (now.astimezone(UTC) - timedelta(hours=cooldown_hours)).isoformat()
+        recent_syms: set[str] = set()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM atlas_shadow_receipts
+                WHERE experiment = 'stage2_regime_tail_seat' AND recorded_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    payload = json.loads(str(row["payload_json"]))
+                except Exception:
+                    continue
+                cap6 = payload.get("regime_challenger_cap6")
+                if isinstance(cap6, Mapping):
+                    sym = str(cap6.get("symbol") or "").upper().strip()
+                    if sym:
+                        recent_syms.add(sym)
+        return frozenset(recent_syms)
+
     def record_scan_observations(
         self,
         *,
@@ -189,18 +229,35 @@ class ShadowExperimentsService:
         blocked_radar_pairs: Mapping[tuple[str, str], str] | None = None,
         all_verified_longs: Sequence[Mapping[str, Any]] = (),
         stage2_regime_tail_shadow: Mapping[str, Any] | None = None,
+        dropped_watchlist_coils: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, int]:
         """Record zero-extra-API-call shadow receipts AFTER releasing the live scan lock."""
         ref_now = now.astimezone(UTC)
         btc_1h = stage1_candles_1h.get("BTCUSDT") or ()
+        btc_6h, btc_regime = classify_btc_6h_regime(btc_1h, ref_now)
+        closed_btc_1h = sorted(
+            (c for c in btc_1h if c.closed and c.closed_at <= ref_now),
+            key=lambda c: c.opened_at,
+        )
+        btc_24h: Decimal | None = None
+        if len(closed_btc_1h) >= 25:
+            c_now = closed_btc_1h[-1].close
+            c_24h = closed_btc_1h[-25].close
+            if c_now.is_finite() and c_24h.is_finite() and c_24h > Decimal("0"):
+                btc_24h = ((c_now - c_24h) / c_24h * Decimal("100")).quantize(Decimal("0.01"))
         counts: dict[str, int] = {
             "spike_and_climax": 0,
             "radar_t2_runner": 0,
             "post_eviction_requalification": 0,
+            "direct_me_withhold": 0,
+            "direct_btc_weak_withhold": 0,
+            "bel_high_va6_staged_coil": 0,
         }
         if stage2_regime_tail_shadow:
             counts["stage2_regime_tail_seat"] = 0
-            challenger = stage2_regime_tail_shadow.get("regime_challenger")
+            recent_cap6 = self._recent_cap6_tail_symbols(now=ref_now)
+            tail_payload = apply_cap6_cooldown(stage2_regime_tail_shadow, recent_cap6)
+            challenger = tail_payload.get("regime_challenger")
             challenger_sym = (
                 str(challenger.get("symbol") or "*")
                 if isinstance(challenger, Mapping)
@@ -212,8 +269,8 @@ class ShadowExperimentsService:
                 scan_id=scan_id,
                 symbol=challenger_sym,
                 origin_lane="STAGE2_OVERFLOW",
-                setup_label=str(stage2_regime_tail_shadow.get("btc_regime") or "BTC_NEUTRAL"),
-                payload=dict(stage2_regime_tail_shadow),
+                setup_label=str(tail_payload.get("btc_regime") or "BTC_NEUTRAL"),
+                payload=tail_payload,
                 recorded_at=ref_now,
             ):
                 counts["stage2_regime_tail_seat"] += 1
@@ -274,18 +331,27 @@ class ShadowExperimentsService:
                     if ep_match is not None
                     else str(sig_map.get("episode_id") or f"{scan_id}:{sym}:{batch_lane}")
                 )
-                # Preserve immutable origin_lane (`ON_RADAR` | `WATCHLIST_COIL`) separately from `route_stage`
-                is_g2 = ep_match is not None and ep_match.radar_activation is not None
+                # Preserve immutable origin_lane (`ON_RADAR` | `WATCHLIST_COIL`) separately from `route_stage`.
+                # Only count verified G2 graduations as `G2_GRADUATED`; non-G2 promotions from an open
+                # Watchlist episode (e.g. `t10_direct_admission`) stay distinct as `DIRECT_FROM_WATCHLIST`.
+                has_activation = ep_match is not None and ep_match.radar_activation is not None
+                is_g2 = bool(
+                    has_verified_g2_graduation(cand)
+                    or (has_activation and ep_match is not None and ep_match.is_verified_g2_graduation)
+                )
                 origin_lane = (
                     ep_match.effective_origin_lane
                     if ep_match is not None and ep_match.effective_origin_lane in ("ON_RADAR", "WATCHLIST_COIL")
                     else batch_lane
                 )
-                route_stage = (
-                    "G2_GRADUATED"
-                    if is_g2
-                    else ("DIRECT_RADAR" if batch_lane == "ON_RADAR" else "WATCHLIST_COIL")
-                )
+                if is_g2:
+                    route_stage = "G2_GRADUATED"
+                elif has_activation and batch_lane == "ON_RADAR":
+                    route_stage = "DIRECT_FROM_WATCHLIST"
+                elif batch_lane == "ON_RADAR":
+                    route_stage = "DIRECT_RADAR"
+                else:
+                    route_stage = "WATCHLIST_COIL"
 
                 diag = compute_spike_and_climax_diagnostics(
                     stage1_candles_1h.get(sym) or (),
@@ -338,6 +404,7 @@ class ShadowExperimentsService:
                             "publication_enabled": False,
                             "origin_lane": origin_lane,
                             "route_stage": route_stage,
+                            "g2_verified": is_g2,
                             "enrollment_scan_id": scan_id,
                             "published_at": act_at,
                             "bracket": bracket,
@@ -346,6 +413,77 @@ class ShadowExperimentsService:
                         recorded_at=ref_now,
                     ):
                         counts["radar_t2_runner"] += 1
+
+                    # Separate Direct Radar withholding shadows (one immutable enrollment per activation).
+                    if not is_g2:
+                        common_direct = {
+                            "publication_enabled": False,
+                            "zero_live_admission_impact": True,
+                            "publication_source": "core",
+                            "origin_lane": origin_lane,
+                            "route_stage": route_stage,
+                            "setup_label": setup,
+                            "execution_mode": str(cand.get("execution_mode") or ""),
+                            "enrollment_scan_id": scan_id,
+                            "published_at": act_at,
+                            "btc_6h_return_pct": float(btc_6h) if btc_6h is not None else None,
+                            "btc_24h_return_pct": float(btc_24h) if btc_24h is not None else None,
+                            "btc_regime": btc_regime,
+                            "bracket": bracket,
+                            "leadership_flow": cand.get("leadership_flow"),
+                        }
+                        if self.record_receipt(
+                            experiment="direct_me_withhold",
+                            episode_id=activation_ep_id,
+                            scan_id=T2_ENROLLMENT_KEY,
+                            symbol=sym,
+                            origin_lane=origin_lane,
+                            setup_label=setup,
+                            payload={
+                                **common_direct,
+                                "would_withhold": setup == SetupLabel.MOMENTUM_EMERGING_LONG.value,
+                            },
+                            recorded_at=ref_now,
+                        ):
+                            counts["direct_me_withhold"] += 1
+                        if self.record_receipt(
+                            experiment="direct_btc_weak_withhold",
+                            episode_id=activation_ep_id,
+                            scan_id=T2_ENROLLMENT_KEY,
+                            symbol=sym,
+                            origin_lane=origin_lane,
+                            setup_label=setup,
+                            payload={
+                                **common_direct,
+                                "threshold_pct": -1.0,
+                                "would_withhold": bool(
+                                    btc_6h is not None and btc_6h <= Decimal("-1.0")
+                                ),
+                            },
+                            recorded_at=ref_now,
+                        ):
+                            counts["direct_btc_weak_withhold"] += 1
+
+        seen_bel: set[str] = set()
+        for dropped in dropped_watchlist_coils:
+            sym = str(dropped.get("symbol", "")).upper().strip()
+            if not sym or sym in seen_bel:
+                continue
+            bel_payload = build_bel_high_va6_staged_coil_shadow(dropped)
+            if bel_payload is None:
+                continue
+            seen_bel.add(sym)
+            if self.record_receipt(
+                experiment="bel_high_va6_staged_coil",
+                episode_id=f"bel_coil:{scan_id}:{sym}",
+                scan_id=scan_id,
+                symbol=sym,
+                origin_lane="WATCHLIST_COIL",
+                setup_label=str(dropped.get("setup_label") or "UNKNOWN"),
+                payload=bel_payload,
+                recorded_at=ref_now,
+            ):
+                counts["bel_high_va6_staged_coil"] += 1
 
         blocked_map = blocked_radar_pairs or {}
         seen_req: set[str] = set()
@@ -649,9 +787,25 @@ class ShadowExperimentsService:
             "scans": 0,
             "saturated_scans": 0,
             "challenger_nominated": 0,
+            "cap6_nominated": 0,
+            "cap6_replaces_uncapped_count": 0,
+            "cap6_cooldown_skipped_sum": 0,
             "tail_qualified_live_count": 0,
             "by_regime": {},
         }
+        direct_me_stats: dict[str, int] = {"enrolled": 0, "would_withhold": 0, "would_keep": 0}
+        direct_btc_stats: dict[str, int] = {
+            "enrolled": 0,
+            "would_withhold": 0,
+            "would_keep": 0,
+            "unmeasured_btc": 0,
+        }
+        bel_coil_stats: dict[str, Any] = {
+            "total_blocked": 0,
+            "would_exempt_accumulation": 0,
+            "unique_symbols": 0,
+        }
+        bel_unique_syms: set[str] = set()
         recent: list[dict[str, Any]] = []
 
         def _blank_spike_bucket() -> dict[str, Any]:
@@ -734,17 +888,46 @@ class ShadowExperimentsService:
                 first_cross_stats["probed"] += 1
                 st = str(payload.get("status") or "unknown")
                 first_cross_stats[f"status:{st}"] += 1
+                src = str(payload.get("source_path") or "spare_slot_probe")
+                first_cross_stats[f"source:{src}"] += 1
             elif exp == "stage2_regime_tail_seat":
                 stage2_tail_stats["scans"] += 1
                 if payload.get("saturated"):
                     stage2_tail_stats["saturated_scans"] += 1
                 if payload.get("regime_challenger"):
                     stage2_tail_stats["challenger_nominated"] += 1
+                cap6_obj = payload.get("regime_challenger_cap6")
+                if isinstance(cap6_obj, dict) and cap6_obj.get("symbol"):
+                    stage2_tail_stats["cap6_nominated"] += 1
+                    if cap6_obj.get("replaces_uncapped_pick"):
+                        stage2_tail_stats["cap6_replaces_uncapped_count"] += 1
+                stage2_tail_stats["cap6_cooldown_skipped_sum"] += int(
+                    payload.get("cap6_cooldown_skipped_count") or 0
+                )
                 tail_obj = payload.get("discretionary_tail")
                 if isinstance(tail_obj, dict) and tail_obj.get("qualified_live"):
                     stage2_tail_stats["tail_qualified_live_count"] += 1
                 reg = str(payload.get("btc_regime") or "UNKNOWN")
                 stage2_tail_stats["by_regime"][reg] = int(stage2_tail_stats["by_regime"].get(reg, 0)) + 1
+            elif exp == "direct_me_withhold":
+                direct_me_stats["enrolled"] += 1
+                if payload.get("would_withhold"):
+                    direct_me_stats["would_withhold"] += 1
+                else:
+                    direct_me_stats["would_keep"] += 1
+            elif exp == "direct_btc_weak_withhold":
+                direct_btc_stats["enrolled"] += 1
+                if payload.get("btc_6h_return_pct") is None:
+                    direct_btc_stats["unmeasured_btc"] += 1
+                elif payload.get("would_withhold"):
+                    direct_btc_stats["would_withhold"] += 1
+                else:
+                    direct_btc_stats["would_keep"] += 1
+            elif exp == "bel_high_va6_staged_coil":
+                bel_coil_stats["total_blocked"] += 1
+                if payload.get("would_exempt_accumulation"):
+                    bel_coil_stats["would_exempt_accumulation"] += 1
+                bel_unique_syms.add(str(row["symbol"]))
 
             if len(recent) < limit:
                 recent.append(
@@ -767,6 +950,7 @@ class ShadowExperimentsService:
                         bucket["spike_guard_triggered"] / bucket["measured"] * 100.0, 1
                     )
 
+        bel_coil_stats["unique_symbols"] = len(bel_unique_syms)
         return {
             "schema_version": SHADOW_EXPERIMENTS_SCHEMA_VERSION,
             "generated_at": ref_now.isoformat(),
@@ -792,5 +976,8 @@ class ShadowExperimentsService:
             "post_eviction_requalification_shadow": dict(requal_stats),
             "g2_first_cross_probe_shadow": dict(first_cross_stats),
             "stage2_regime_tail_seat_shadow": stage2_tail_stats,
+            "direct_me_withhold_shadow": direct_me_stats,
+            "direct_btc_weak_withhold_shadow": direct_btc_stats,
+            "bel_high_va6_staged_coil_shadow": bel_coil_stats,
             "recent_receipts": recent,
         }
