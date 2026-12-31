@@ -15,6 +15,7 @@ from algotrader.adapters.binance.spot import BinanceSpotAdapter
 from algotrader.adapters.external.macro_provider import MacroSentimentProvider
 from algotrader.application.scan_recording import capture_scan
 from algotrader.config import Settings
+from algotrader.domain.auto_watchlist import extract_scan_long_gate_audit
 from algotrader.domain.crypto_screener_models import CryptoOpportunity, ScreenerMode
 from algotrader.domain.models import Candle, Direction, Quote
 from algotrader.domain.scan_observations import ScanReceipt
@@ -33,6 +34,7 @@ class ScreeningRun:
     stage1_candles_1h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage1_candles_4h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage2_regime_tail_shadow: dict[str, Any] | None = None
+    scan_long_gate_audit: dict[str, dict[str, Any]] = field(default_factory=dict)
     capture_started_at: datetime | None = None
     capture_completed_at: datetime | None = None
 
@@ -113,6 +115,10 @@ class Runtime:
                     k: v for k, v in dec.items() if k not in ("symbol", "stage", "reason")
                 }
                 break
+        scan_long_gate_audit = extract_scan_long_gate_audit(
+            captured.record.decisions,
+            captured.opportunities,
+        )
         return ScreeningRun(
             captured.opportunities,
             dict(captured.record.counts),
@@ -121,6 +127,7 @@ class Runtime:
             stage1_candles_1h=stage1_candles_1h,
             stage1_candles_4h=stage1_candles_4h,
             stage2_regime_tail_shadow=stage2_regime_tail_shadow,
+            scan_long_gate_audit=scan_long_gate_audit,
             capture_started_at=captured.record.started_at,
             capture_completed_at=captured.record.completed_at,
         )

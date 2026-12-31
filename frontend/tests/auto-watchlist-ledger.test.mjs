@@ -6,8 +6,11 @@ import {
   filterResolvedEpisodes,
   formatWatchlistGateBadge,
   isArmedOrRadarWatchEpisode,
+  isFocusWatchlistEpisode,
+  isLaggardWatchEpisode,
   isTransientUnknownTelemetryEpisode,
   isUntriggeredWatchlistCancellation,
+  partitionWatchlistFocus,
   resolveOutcomeDisplay,
   resolveRadarLineage,
 } from "../app/lib/autoWatchLedger.ts";
@@ -246,5 +249,61 @@ test("excludes transient unknown-telemetry grace episodes from Armed Watchlist a
     filterActiveWatchEpisodes([nightGrace, promArmed], "MONITORING").map((e) => e.symbol),
     ["NIGHTUSDT"],
   );
+});
+
+test("partitionWatchlistFocus splits near-trigger non-LAGGARD Focus cards from Base Watch & Laggards", () => {
+  const armedFixtures = [
+    {
+      symbol: "LDOUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER", low_post_trigger_payoff: true },
+      leadership_flow: { tier: "STRONG", score: 61.9 },
+    },
+    {
+      symbol: "ALGOUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "AWAITING_PULLBACK", low_post_trigger_payoff: true },
+      leadership_flow: { tier: "LEADER", score: 81.1 },
+    },
+    {
+      symbol: "UNSCOREDUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER" },
+      leadership_flow: null,
+    },
+    {
+      symbol: "TRXUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER" },
+      leadership_flow: { tier: "LAGGARD", score: 34.7 },
+    },
+    {
+      symbol: "LOWSCOREUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER" },
+      leadership_flow: { tier: "NEUTRAL", score: 44.2 },
+    },
+    {
+      symbol: "AAVEUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "BUILDING_BASE" },
+      leadership_flow: { tier: "STRONG", score: 66.8 },
+    },
+  ];
+
+  assert.equal(isLaggardWatchEpisode(armedFixtures[0]), false);
+  assert.equal(isLaggardWatchEpisode(armedFixtures[3]), true);
+  assert.equal(isLaggardWatchEpisode(armedFixtures[4]), true);
+
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[0]), true);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[1]), true);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[2]), true);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[3]), false);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[4]), false);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[5]), false);
+
+  const { focus, secondary } = partitionWatchlistFocus(armedFixtures);
+  assert.deepEqual(focus.map((e) => e.symbol), ["LDOUSDT", "ALGOUSDT", "UNSCOREDUSDT"]);
+  assert.deepEqual(secondary.map((e) => e.symbol), ["TRXUSDT", "LOWSCOREUSDT", "AAVEUSDT"]);
 });
 

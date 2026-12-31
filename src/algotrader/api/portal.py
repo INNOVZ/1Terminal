@@ -1490,6 +1490,15 @@ async def _do_crypto_screen_locked(
                     ),
                     timeout=10.0,
                 )
+            scan_gate_audit = getattr(run, "scan_long_gate_audit", None) or None
+            if scan_gate_audit:
+                await asyncio.to_thread(
+                    auto_watch.apply_scan_gate_reverification,
+                    scan_gate_audit,
+                    scan_id=run.receipt.scan_id,
+                    now=ledger_now,
+                    quotes=stage0_quotes,
+                )
             auto_watch_synced = True
             if shadow_out is not None:
                 shadow_out.update(

@@ -4,6 +4,7 @@ import {
   formatWatchlistGateBadge,
   isArmedOrRadarWatchEpisode,
   isTransientUnknownTelemetryEpisode,
+  partitionWatchlistFocus,
 } from "../lib/autoWatchLedger";
 import {
   pbuBreakdownLevel,
@@ -24,7 +25,7 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useMemo, useCallback, useEffect, useRef, memo } from "react";
-import { Search, ShieldCheck, TrendingUp, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Search, ShieldCheck, TrendingUp, X } from "lucide-react";
 import {
   oppNavId,
   pbuActiveNavId,
@@ -1397,6 +1398,7 @@ function CandidateSidebar({
   const quoteNow = Math.max(quoteTickNow, radarQuotesClock ?? 0);
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
+  const [showSecondaryWatchlist, setShowSecondaryWatchlist] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollNavIdRef = useRef<string | null>(null);
@@ -1493,7 +1495,8 @@ function CandidateSidebar({
   }, [opportunities, normalizedQuery, isSearching, filter]);
 
   // Filtered Watchlist episodes:
-  // - In the Watchlist tab, show Armed G2 coils only (Monitoring-Only is omitted from the Watchlist UI).
+  // - In the Watchlist tab, show Armed G2 coils split into Focus (near-trigger, non-LAGGARD)
+  //   and a collapsible Base Watch & Laggards drawer (Scout monitors all Armed coils regardless).
   // - While searching, search across all disjointWatchlist episodes so any symbol remains findable.
   const filteredWatchlist = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST") return [];
@@ -1502,6 +1505,29 @@ function CandidateSidebar({
       normalizedQuery ? ep.symbol.toLowerCase().includes(normalizedQuery) : true,
     );
   }, [disjointWatchlist, armedWatchlist, normalizedQuery, isSearching, filter]);
+
+  const { focus: focusWatchlist, secondary: secondaryWatchlist } = useMemo(
+    () => (isSearching ? { focus: filteredWatchlist, secondary: [] } : partitionWatchlistFocus(filteredWatchlist)),
+    [filteredWatchlist, isSearching],
+  );
+
+  const selectedInSecondaryWatchlist = useMemo(
+    () =>
+      !isSearching
+      && !selectedPbuId
+      && !selectedPbuStageSymbol
+      && !selectedSt2Id
+      && secondaryWatchlist.some((ep) => ep.symbol.toUpperCase() === activeSymbol.toUpperCase()),
+    [isSearching, selectedPbuId, selectedPbuStageSymbol, selectedSt2Id, secondaryWatchlist, activeSymbol],
+  );
+
+  const secondaryWatchlistExpanded =
+    showSecondaryWatchlist || focusWatchlist.length === 0 || selectedInSecondaryWatchlist;
+
+  const visibleWatchlist = useMemo(
+    () => (secondaryWatchlistExpanded ? [...focusWatchlist, ...secondaryWatchlist] : focusWatchlist),
+    [focusWatchlist, secondaryWatchlist, secondaryWatchlistExpanded],
+  );
 
   const filteredPbuCards = useMemo(() => {
     if (!isSearching && filter !== "WATCHLIST") return [];
@@ -1584,7 +1610,7 @@ function CandidateSidebar({
       });
     }
 
-    for (const ep of filteredWatchlist) {
+    for (const ep of visibleWatchlist) {
       items.push({
         id: watchlistNavId(ep.episode_id),
         isSelected: !hasSpecialSelection && ep.symbol.toUpperCase() === activeUpper,
@@ -1634,7 +1660,7 @@ function CandidateSidebar({
     selectedSt2Id,
     filteredOpps,
     filteredSt2Cards,
-    filteredWatchlist,
+    visibleWatchlist,
     filteredPbuCards,
     filteredUniverse,
     onSelect,
@@ -2343,7 +2369,60 @@ function CandidateSidebar({
                 ) : (
                   <>
                     {renderSt2Cards()}
-                    {filteredWatchlist.map(renderWatchlistEpisodeCard)}
+                    {focusWatchlist.length > 0 && secondaryWatchlist.length > 0 && (
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          fontSize: "9.5px",
+                          fontWeight: 800,
+                          letterSpacing: "0.06em",
+                          color: "#10b981",
+                          margin: "2px 2px 6px",
+                        }}
+                      >
+                        <span>FOCUS WATCHLIST ({focusWatchlist.length})</span>
+                        <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>
+                          Near trigger · Non-laggard
+                        </span>
+                      </div>
+                    )}
+                    {focusWatchlist.map(renderWatchlistEpisodeCard)}
+                    {secondaryWatchlist.length > 0 && (
+                      <div style={{ marginTop: focusWatchlist.length > 0 ? "10px" : "0" }}>
+                        <button
+                          type="button"
+                          onClick={() => setShowSecondaryWatchlist((prev) => !prev)}
+                          aria-expanded={secondaryWatchlistExpanded}
+                          style={{
+                            width: "100%",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "6px",
+                            padding: "7px 10px",
+                            marginBottom: secondaryWatchlistExpanded ? "8px" : "6px",
+                            borderRadius: "8px",
+                            background: "rgba(148, 163, 184, 0.08)",
+                            border: "1px solid rgba(148, 163, 184, 0.22)",
+                            color: "#cbd5e1",
+                            fontSize: "10px",
+                            fontWeight: 700,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                            {secondaryWatchlistExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            Base Watch &amp; Laggards ({secondaryWatchlist.length})
+                          </span>
+                          <span style={{ fontSize: "9px", color: "var(--text-muted)", fontWeight: 600 }}>
+                            Scout active · auto-promotes near trigger
+                          </span>
+                        </button>
+                        {secondaryWatchlistExpanded && secondaryWatchlist.map(renderWatchlistEpisodeCard)}
+                      </div>
+                    )}
                     {renderPbuCards()}
                   </>
                 )}

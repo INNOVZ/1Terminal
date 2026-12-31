@@ -34,6 +34,7 @@ from enum import StrEnum
 from typing import Any
 
 from algotrader.domain.gate_contract import (
+    BELOW_POC_LONG_ARCHETYPES,
     evaluate_long_trend_baseline,
     is_soft_only_checklist_failure,
 )
@@ -227,6 +228,8 @@ class AutoWatchEpisode:
     invalidation_followthrough: dict[str, Any] | None = None
     origin_lane: str | None = None
     leadership_flow: dict[str, Any] | None = None
+    scan_gate_fail_streak: int = 0
+    last_gate_audit_scan_id: str | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -590,6 +593,14 @@ class AutoWatchEpisode:
                 {"leadership_flow": dict(self.leadership_flow)}
                 if self.leadership_flow is not None else {}
             ),
+            **(
+                {"scan_gate_fail_streak": int(self.scan_gate_fail_streak)}
+                if self.scan_gate_fail_streak > 0 else {}
+            ),
+            **(
+                {"last_gate_audit_scan_id": self.last_gate_audit_scan_id}
+                if self.last_gate_audit_scan_id is not None else {}
+            ),
         }
 
     def as_dict(
@@ -779,6 +790,14 @@ class AutoWatchEpisode:
             **(
                 {"leadership_flow": dict(self.leadership_flow)}
                 if self.leadership_flow is not None else {}
+            ),
+            **(
+                {"scan_gate_fail_streak": int(self.scan_gate_fail_streak)}
+                if self.scan_gate_fail_streak > 0 else {}
+            ),
+            **(
+                {"last_gate_audit_scan_id": self.last_gate_audit_scan_id}
+                if self.last_gate_audit_scan_id is not None else {}
             ),
         }
 
@@ -1315,6 +1334,70 @@ def _check_watchlist_structural_invalidation(
         if tested_breakout and (live_rejected or closed_bar_rejected):
             return "failed_breakout_rejection", episode.checklist
 
+    # Value Area / Deep POC structural gate (mirrors radar_lifecycle Value Acceptance
+    # without evicting tight POC wiggles): requires 2 consecutive closed 1H bars AND
+    # current effective_price confirmation. Verified 0/43 T1 winner loss on 14d replay.
+    if (
+        episode.setup_label != "RECOVERY_RECLAIM_LONG"
+        and len(post_bars) >= 2
+        and episode.signal_price > Decimal("0")
+    ):
+        c_prev2 = post_bars[-2].close
+        c_prev1 = post_bars[-1].close
+        val_px = episode.val_price
+        poc_px = episode.poc_price
+        below_poc_ok = episode.setup_label.upper() in BELOW_POC_LONG_ARCHETYPES or (
+            poc_px is not None
+            and poc_px > Decimal("0")
+            and episode.signal_price < poc_px * Decimal("0.990")
+        )
+        val_hard_lost = (
+            val_px is not None
+            and val_px > Decimal("0")
+            and c_prev2 < val_px * Decimal("0.990")
+            and c_prev1 < val_px * Decimal("0.990")
+            and effective_price < val_px * Decimal("0.990")
+        )
+        poc_deep_lost = (
+            not below_poc_ok
+            and poc_px is not None
+            and poc_px > Decimal("0")
+            and c_prev2 < poc_px * Decimal("0.975")
+            and c_prev1 < poc_px * Decimal("0.975")
+            and effective_price < poc_px * Decimal("0.975")
+            and directional_return_pct(
+                direction=episode.direction, reference_price=episode.signal_price, price=c_prev2
+            ) <= Decimal("-1.5")
+            and directional_return_pct(
+                direction=episode.direction, reference_price=episode.signal_price, price=c_prev1
+            ) <= Decimal("-1.5")
+            and directional_return_pct(
+                direction=episode.direction, reference_price=episode.signal_price, price=effective_price
+            ) <= Decimal("-1.5")
+        )
+        if val_hard_lost or poc_deep_lost:
+            val_detail = (
+                f"Lost 30d VAL (${float(val_px):.4f}) on 2 consecutive 1H closes — Watchlist invalidated"
+                if val_hard_lost and val_px is not None
+                else f"Lost 30d POC (${float(poc_px):.4f}) >2.5% while underwater on 2 consecutive 1H closes — Watchlist invalidated"
+                if poc_px is not None
+                else "Lost Value Acceptance on 2 consecutive 1H closes — Watchlist invalidated"
+            )
+            updated_val_chk = tuple(
+                (
+                    {
+                        **item,
+                        "passed": False,
+                        "status": "failed",
+                        "detail": val_detail,
+                    }
+                    if item.get("title") == "Value Acceptance"
+                    else item
+                )
+                for item in monitoring_checklist
+            )
+            return "watchlist_value_area_lost", updated_val_chk
+
     # ALFA v3.8.1 (Phase 2): Tightened Watchlist dead-coil bleeder pruning — strictly scoped
     # to UN-TRIGGERED staging coils so episodes with an observed trigger (breakout or retest
     # entry in retest-eligible modes) resolve through their stop/target/structural barriers.
@@ -1333,20 +1416,189 @@ def _check_watchlist_structural_invalidation(
             reference_price=episode.signal_price,
             price=effective_price,
         )
-        fast_dead_bleed = (
-            age_hours >= 4.0
-            and cur_ret <= Decimal("-4.0")
-            and (peak_mfe_pct is None or peak_mfe_pct < Decimal("1.0"))
-        )
+        # Verified 0/43 T1 winner loss on 14d replay: closing the peak_mfe < 1% loophole
+        # prevents broken untriggered bases from lingering until 48h after a brief early tick.
+        fast_dead_bleed = age_hours >= 4.0 and cur_ret <= Decimal("-4.0")
         deep_unrecovered_bleed = (
             age_hours >= 6.0
             and cur_ret <= Decimal("-6.0")
             and (peak_mfe_pct is None or peak_mfe_pct < Decimal("3.0"))
         )
-        if fast_dead_bleed or deep_unrecovered_bleed:
+        has_2h_bars = len(post_bars) >= 2
+        prev2_ret = (
+            directional_return_pct(
+                direction=episode.direction,
+                reference_price=episode.signal_price,
+                price=post_bars[-2].close,
+            )
+            if has_2h_bars
+            else None
+        )
+        prev1_ret = (
+            directional_return_pct(
+                direction=episode.direction,
+                reference_price=episode.signal_price,
+                price=post_bars[-1].close,
+            )
+            if has_2h_bars
+            else None
+        )
+        aged_bleed_12h = (
+            age_hours >= 12.0
+            and cur_ret <= Decimal("-3.0")
+            and prev2_ret is not None
+            and prev1_ret is not None
+            and prev2_ret <= Decimal("-3.0")
+            and prev1_ret <= Decimal("-3.0")
+        )
+        stale_bleed_18h = (
+            age_hours >= 18.0
+            and cur_ret <= Decimal("-1.5")
+            and prev2_ret is not None
+            and prev1_ret is not None
+            and prev2_ret <= Decimal("-1.5")
+            and prev1_ret <= Decimal("-1.5")
+        )
+        if fast_dead_bleed or deep_unrecovered_bleed or aged_bleed_12h or stale_bleed_18h:
             return "watchlist_dead_coil_drawdown", episode.checklist
 
+    # Stale unbroken coil decay (>= 24h without touching breakout trigger, still bleeding
+    # <= -2.5% across 2 consecutive closed 1H bars + live price): catches stalled retest
+    # bleeders before 48h with 0/43 T1 winner loss and 0/6 winning-graduation loss.
+    if (
+        not (breakout_touched or episode.breakout_touched)
+        and now is not None
+        and episode.signal_price > Decimal("0")
+        and len(post_bars) >= 2
+    ):
+        age_hours = (now.astimezone(UTC) - episode.published_at.astimezone(UTC)).total_seconds() / 3600.0
+        if age_hours >= 24.0:
+            cur_ret = directional_return_pct(
+                direction=episode.direction,
+                reference_price=episode.signal_price,
+                price=effective_price,
+            )
+            prev2_ret = directional_return_pct(
+                direction=episode.direction,
+                reference_price=episode.signal_price,
+                price=post_bars[-2].close,
+            )
+            prev1_ret = directional_return_pct(
+                direction=episode.direction,
+                reference_price=episode.signal_price,
+                price=post_bars[-1].close,
+            )
+            if (
+                cur_ret <= Decimal("-2.5")
+                and prev2_ret <= Decimal("-2.5")
+                and prev1_ret <= Decimal("-2.5")
+            ):
+                return "watchlist_stale_unbroken_coil", episode.checklist
+
     return None, monitoring_checklist
+
+
+_SCAN_HARD_LONG_GATES: tuple[str, ...] = ("L1", "L3", "L4", "L5")
+_SCAN_HARD_LONG_REJECTIONS: frozenset[str] = frozenset(
+    {
+        "below_value_area_low",
+        "acute_oi_unwinding",
+        "bearish_rsi_divergence_below_support",
+        "bearish_macd_divergence_below_support",
+    }
+)
+_SCAN_GATE_TO_CHECKLIST_TITLE: dict[str, str] = {
+    "L1": "Trend Baseline",
+    "L3": "Value Acceptance",
+    "L4": "Volatility Compression",
+    "L5": "Volatility Compression",
+    "below_value_area_low": "Value Acceptance",
+    "acute_oi_unwinding": "Smart Money Absorption",
+    "bearish_rsi_divergence_below_support": "Trend Baseline",
+    "bearish_macd_divergence_below_support": "Trend Baseline",
+}
+
+
+def extract_scan_long_gate_audit(
+    decisions: Sequence[Mapping[str, Any]],
+    opportunities: Sequence[Any],
+) -> dict[str, dict[str, Any]]:
+    """Summarize each scanned symbol's hard structural LONG gate health from a Core scan.
+
+    Strictly zero extra exchange calls; distinguishes real structural gate breaks (`L1`,
+    `L3`, `L4`, `L5`, `below_value_area_low`, `acute_oi_unwinding`, bearish divergence,
+    liquidity failure) from soft `L6` dips, `L2` upside extension, `no_long_archetype`,
+    and unavailable/rotated-out symbols (`selection_limit`, fetch/enrichment errors).
+    """
+    passed_longs: set[str] = set()
+    for opp in opportunities:
+        if isinstance(opp, Mapping):
+            direction = str(opp.get("direction", "")).lower()
+            sym = str(opp.get("symbol", "")).upper().strip()
+        else:
+            direction = str(getattr(getattr(opp, "direction", ""), "value", getattr(opp, "direction", ""))).lower()
+            inst = getattr(opp, "instrument", None)
+            sym = str(getattr(getattr(inst, "id", None), "symbol", "")).upper().strip()
+        if direction == "long" and sym:
+            passed_longs.add(sym)
+
+    events_by_sym: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for dec in decisions:
+        if not isinstance(dec, Mapping):
+            continue
+        sym = str(dec.get("symbol", "")).upper().strip()
+        if sym and sym != "*":
+            events_by_sym[sym].append(dec)
+
+    audit: dict[str, dict[str, Any]] = {}
+    for sym in passed_longs | set(events_by_sym):
+        if sym in passed_longs:
+            audit[sym] = {"status": "passed", "reasons": []}
+            continue
+        evs = events_by_sym.get(sym, ())
+        gate_evs = [e for e in evs if e.get("stage") == "accumulation_gates"]
+        enr_gates = [e for e in gate_evs if e.get("enriched") is True]
+        chosen_gate = enr_gates[-1] if enr_gates else (gate_evs[-1] if gate_evs else None)
+        hard_reasons: list[str] = []
+        if chosen_gate is not None:
+            gates_map = chosen_gate.get("gates")
+            if isinstance(gates_map, Mapping):
+                hard_reasons.extend(
+                    g for g in _SCAN_HARD_LONG_GATES if gates_map.get(g) is False
+                )
+        for ev in evs:
+            stage = ev.get("stage")
+            reason = str(ev.get("reason", ""))
+            if stage == "accumulation_rejection" and reason in _SCAN_HARD_LONG_REJECTIONS:
+                if reason not in hard_reasons:
+                    hard_reasons.append(reason)
+            elif stage == "liquidity" and reason and reason != "eligible":
+                liq_tag = f"liquidity:{reason}"
+                if liq_tag not in hard_reasons:
+                    hard_reasons.append(liq_tag)
+        if hard_reasons:
+            audit[sym] = {"status": "hard_gate_failed", "reasons": hard_reasons}
+            continue
+        is_unavailable = any(
+            (e.get("stage") == "selection" and e.get("reason") == "selection_limit")
+            or (e.get("stage") == "stage1" and e.get("reason") == "fetch_or_evaluation_failure")
+            or (
+                e.get("stage") == "stage2"
+                and e.get("reason")
+                in (
+                    "derivatives_unavailable",
+                    "enrichment_inputs_unavailable",
+                    "derivatives_stale_or_degraded",
+                    "enrichment_failed",
+                )
+            )
+            for e in evs
+        )
+        if is_unavailable:
+            audit[sym] = {"status": "unavailable", "reasons": []}
+        else:
+            audit[sym] = {"status": "soft_or_neutral", "reasons": []}
+    return audit
 
 
 def closed_watchlist_candle_grid(

@@ -26,7 +26,12 @@ export interface ActiveWatchEpisodeLike {
   watchlist_readiness?: {
     watch_stage?: string | null;
     readiness_blocker?: string | null;
+    attention?: string | null;
     low_post_trigger_payoff?: boolean | null;
+  } | null;
+  leadership_flow?: {
+    tier?: string | null;
+    score?: number | null;
   } | null;
 }
 
@@ -90,6 +95,59 @@ export function filterActiveWatchEpisodes<T extends ActiveWatchEpisodeLike>(
     return list.filter((ep) => !isArmedOrRadarWatchEpisode(ep));
   }
   return list.filter((ep) => isArmedOrRadarWatchEpisode(ep));
+}
+
+const FOCUS_WATCH_ATTENTIONS = new Set(["NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK"]);
+
+export function isLaggardWatchEpisode(ep: ActiveWatchEpisodeLike): boolean {
+  const lf = ep.leadership_flow;
+  if (!lf) {
+    return false;
+  }
+  if (typeof lf.tier === "string" && lf.tier.toUpperCase().trim() === "LAGGARD") {
+    return true;
+  }
+  return typeof lf.score === "number" && Number.isFinite(lf.score) && lf.score < 45;
+}
+
+/**
+ * Pure UI focus classifier for Armed Watchlist cards (zero backend/Scout mutation):
+ * Surfaces actionable near-trigger / pullback-watch non-LAGGARD coils in the primary
+ * Focus list while routing far `BUILDING_BASE` coils and `LAGGARD (<45)` coils into a
+ * collapsible secondary drawer (`Base Watch & Laggards`). Any base coil climbing within
+ * 2.5% of its breakout trigger automatically transitions into `NEAR_VIABLE_TRIGGER`
+ * and promotes itself into Focus before triggering.
+ */
+export function isFocusWatchlistEpisode(ep: ActiveWatchEpisodeLike): boolean {
+  if (!isArmedOrRadarWatchEpisode(ep)) {
+    return false;
+  }
+  if (ep.radar_presence === "ON_RADAR") {
+    return true;
+  }
+  if (isLaggardWatchEpisode(ep)) {
+    return false;
+  }
+  const att = ep.watchlist_readiness?.attention;
+  if (!att) {
+    return true;
+  }
+  return FOCUS_WATCH_ATTENTIONS.has(att);
+}
+
+export function partitionWatchlistFocus<T extends ActiveWatchEpisodeLike>(
+  armedList: readonly T[],
+): { focus: T[]; secondary: T[] } {
+  const focus: T[] = [];
+  const secondary: T[] = [];
+  for (const ep of armedList) {
+    if (isFocusWatchlistEpisode(ep)) {
+      focus.push(ep);
+    } else {
+      secondary.push(ep);
+    }
+  }
+  return { focus, secondary };
 }
 
 export interface ResolvedEpisodeLike {
