@@ -320,6 +320,7 @@ class AutoWatchlistService:
         leadership_flow: dict[str, Any] | None = None
         scan_gate_fail_streak = 0
         last_gate_audit_scan_id: str | None = None
+        last_gate_audit_observed_at: datetime | None = None
         if isinstance(meas, dict) and meas.get("version") == MEASUREMENT_SCHEMA_VERSION:
             has_obs = bool(meas.get("has_observations", False))
             cov_complete = bool(meas.get("coverage_complete", False))
@@ -346,6 +347,7 @@ class AutoWatchlistService:
             raw_audit_sid = meas.get("last_gate_audit_scan_id")
             if isinstance(raw_audit_sid, str) and raw_audit_sid:
                 last_gate_audit_scan_id = raw_audit_sid
+            last_gate_audit_observed_at = _opt_dt(meas.get("last_gate_audit_observed_at"))
         else:
             # Legacy row without verified measurement metadata
             has_obs = False
@@ -443,6 +445,7 @@ class AutoWatchlistService:
             leadership_flow=leadership_flow,
             scan_gate_fail_streak=scan_gate_fail_streak,
             last_gate_audit_scan_id=last_gate_audit_scan_id,
+            last_gate_audit_observed_at=last_gate_audit_observed_at,
         )
 
     def _upsert_episode_locked(self, conn: sqlite3.Connection, ep: AutoWatchEpisode) -> None:
@@ -1434,15 +1437,16 @@ class AutoWatchlistService:
         quotes: Mapping[str, Quote] | None = None,
         min_consecutive_failures: int = 2,
         underwater_threshold_pct: Decimal = Decimal("-1.5"),
+        max_quote_age_seconds: float = 300.0,
     ) -> int:
         """Evict active Watchlist LONG coils that persistently fail Core hard structural gates.
 
         Zero extra exchange calls: consumes the completed hourly scan's decision summary.
-        Preserves soft `L6` dips, `L2` upside extensions, `no_long_archetype`, rotated-out
-        or unavailable symbols, broken-out episodes, and green/flat coils — verified
-        0/43 T1 winner loss and 0/6 winning-graduation loss on 14d + 52h replays.
+        Strictly requires a fresh, valid, un-reused book `Quote` within `max_quote_age_seconds`
+        of `now` before counting any strike or evicting (never falls back to `last_checked_at`),
+        and records decision time (`resolved_at`) separately from quote time (`endpoint_observed_at`).
         """
-        if not scan_long_gate_audit:
+        if not scan_long_gate_audit or not quotes:
             return 0
         ref_now = (now or datetime.now(UTC)).astimezone(UTC)
         evicted = 0
@@ -1469,36 +1473,38 @@ class AutoWatchlistService:
                 if status == "unavailable":
                     continue
 
-                obs_px: Decimal | None = ep.last_observed_price or (
-                    ep.last_price if ep.last_price > Decimal("0") else None
-                )
-                obs_at: datetime | None = ep.last_checked_at
-                if quotes is not None:
-                    q = quotes.get(ep.symbol)
-                    if (
-                        q is not None
-                        and q.last.is_finite()
-                        and q.last > Decimal("0")
-                        and q.observed_at is not None
-                    ):
-                        q_at = q.observed_at.astimezone(UTC)
-                        if ep.published_at <= q_at <= ref_now + timedelta(seconds=30):
-                            obs_px = q.last
-                            obs_at = q_at
-                cur_ret = (
-                    directional_return_pct(
-                        direction=ep.direction,
-                        reference_price=ep.signal_price,
-                        price=obs_px,
+                # Strictly require an explicit fresh, valid book quote for this symbol;
+                # never fall back to cached `last_observed_price` / `last_checked_at`.
+                q = quotes.get(ep.symbol)
+                if (
+                    q is None
+                    or not q.is_valid_book
+                    or not q.last.is_finite()
+                    or q.last <= Decimal("0")
+                    or not q.is_fresh_at(
+                        ref_now,
+                        max_age_seconds=max_quote_age_seconds,
+                        max_future_seconds=5.0,
                     )
-                    if obs_px is not None and obs_px > Decimal("0") and ep.signal_price > Decimal("0")
-                    else ep.current_return_pct
+                ):
+                    continue
+                obs_at = (q.book_observed_at or q.exchange_observed_at or q.observed_at).astimezone(UTC)
+                if obs_at < ep.published_at or ep.signal_price <= Decimal("0"):
+                    continue
+                if ep.last_gate_audit_observed_at is not None and obs_at <= ep.last_gate_audit_observed_at:
+                    # Same quote observation already audited -> never count twice!
+                    continue
+                obs_px = q.last
+
+                cur_ret = directional_return_pct(
+                    direction=ep.direction,
+                    reference_price=ep.signal_price,
+                    price=obs_px,
                 )
 
                 if (
                     status == "hard_gate_failed"
                     and not ep.breakout_touched
-                    and cur_ret is not None
                     and cur_ret <= underwater_threshold_pct
                 ):
                     next_streak = ep.scan_gate_fail_streak + 1
@@ -1533,19 +1539,20 @@ class AutoWatchlistService:
                             radar_status_label="HARD INVALIDATED",
                             eviction_reason=inv_reason,
                             checklist=updated_chk,
-                            last_price=obs_px if obs_px is not None else ep.last_price,
-                            last_observed_price=obs_px if obs_px is not None else ep.last_observed_price,
+                            last_price=obs_px,
+                            last_observed_price=obs_px,
                             last_checked_at=ref_now,
                             current_return_pct=cur_ret,
-                            has_observations=ep.has_observations or obs_px is not None,
-                            endpoint_observed_at=obs_at or ref_now,
+                            has_observations=True,
+                            endpoint_observed_at=obs_at,
                             measurement_status="invalidation_mark",
-                            resolved_at=obs_at or ref_now,
+                            resolved_at=ref_now,
                             resolved_price=obs_px,
                             resolved_return_pct=cur_ret,
                             resolution_reason=inv_reason,
                             scan_gate_fail_streak=next_streak,
                             last_gate_audit_scan_id=scan_id,
+                            last_gate_audit_observed_at=obs_at,
                         )
                         self._upsert_episode_locked(conn, updated)
                         evicted += 1
@@ -1556,6 +1563,7 @@ class AutoWatchlistService:
                                 ep,
                                 scan_gate_fail_streak=next_streak,
                                 last_gate_audit_scan_id=scan_id,
+                                last_gate_audit_observed_at=obs_at,
                             ),
                         )
                 elif ep.scan_gate_fail_streak != 0 or (scan_id and ep.last_gate_audit_scan_id != scan_id):
@@ -1565,6 +1573,7 @@ class AutoWatchlistService:
                             ep,
                             scan_gate_fail_streak=0,
                             last_gate_audit_scan_id=scan_id,
+                            last_gate_audit_observed_at=obs_at,
                         ),
                     )
         return evicted
@@ -1979,9 +1988,9 @@ class AutoWatchlistService:
             lf = item.get("leadership_flow")
             if not isinstance(lf, Mapping):
                 return False
-            # Align with the active Watchlist window (48h) so LAGGARD-badged episodes do not
-            # pop back above STRONG/LEADER cards after 6h when leadership_flow is not re-scored.
-            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=float(self._window_hours)):
+            # Enforce the same strict 6.0h freshness window as `_fresh_lf_score` and the
+            # frontend Focus classifier so stale enrollment flow scores never demote cards.
+            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=6.0):
                 return False
             tier = str(lf.get("tier") or "").upper().strip()
             if tier == "LAGGARD":

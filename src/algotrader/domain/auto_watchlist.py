@@ -230,6 +230,7 @@ class AutoWatchEpisode:
     leadership_flow: dict[str, Any] | None = None
     scan_gate_fail_streak: int = 0
     last_gate_audit_scan_id: str | None = None
+    last_gate_audit_observed_at: datetime | None = None
 
     @property
     def is_live_tracked(self) -> bool:
@@ -601,6 +602,10 @@ class AutoWatchEpisode:
                 {"last_gate_audit_scan_id": self.last_gate_audit_scan_id}
                 if self.last_gate_audit_scan_id is not None else {}
             ),
+            **(
+                {"last_gate_audit_observed_at": self.last_gate_audit_observed_at.isoformat()}
+                if self.last_gate_audit_observed_at is not None else {}
+            ),
         }
 
     def as_dict(
@@ -798,6 +803,10 @@ class AutoWatchEpisode:
             **(
                 {"last_gate_audit_scan_id": self.last_gate_audit_scan_id}
                 if self.last_gate_audit_scan_id is not None else {}
+            ),
+            **(
+                {"last_gate_audit_observed_at": self.last_gate_audit_observed_at.isoformat()}
+                if self.last_gate_audit_observed_at is not None else {}
             ),
         }
 

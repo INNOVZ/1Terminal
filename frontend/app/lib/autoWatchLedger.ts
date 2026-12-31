@@ -32,6 +32,7 @@ export interface ActiveWatchEpisodeLike {
   leadership_flow?: {
     tier?: string | null;
     score?: number | null;
+    computed_at?: string | null;
   } | null;
 }
 
@@ -99,9 +100,41 @@ export function filterActiveWatchEpisodes<T extends ActiveWatchEpisodeLike>(
 
 const FOCUS_WATCH_ATTENTIONS = new Set(["NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK"]);
 
-export function isLaggardWatchEpisode(ep: ActiveWatchEpisodeLike): boolean {
+export const LEADERSHIP_FLOW_MAX_AGE_HOURS = 6.0;
+const ISO_TZ_RE = /(?:Z|[+-]\d{2}:\d{2})$/i;
+
+/**
+ * Exact client-side mirror of `algotrader.domain.leadership_flow.is_leadership_flow_fresh`.
+ * Returns true ONLY when `computed_at` is an explicit timezone-aware ISO timestamp within
+ * `[-60s, maxAgeHours * 3600s]` of `nowMs`. Never treats stale/unverified scores as fresh.
+ */
+export function isLeadershipFlowFresh(
+  lf: { computed_at?: string | null } | null | undefined,
+  nowMs: number = Date.now(),
+  maxAgeHours: number = LEADERSHIP_FLOW_MAX_AGE_HOURS,
+): boolean {
+  if (!lf || typeof lf.computed_at !== "string") {
+    return false;
+  }
+  const raw = lf.computed_at.trim();
+  if (!raw || !ISO_TZ_RE.test(raw)) {
+    return false;
+  }
+  const computedMs = Date.parse(raw);
+  if (!Number.isFinite(computedMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  const ageSec = (nowMs - computedMs) / 1000;
+  return ageSec >= -60 && ageSec <= maxAgeHours * 3600;
+}
+
+export function isLaggardWatchEpisode(
+  ep: ActiveWatchEpisodeLike,
+  nowMs: number = Date.now(),
+  maxAgeHours: number = LEADERSHIP_FLOW_MAX_AGE_HOURS,
+): boolean {
   const lf = ep.leadership_flow;
-  if (!lf) {
+  if (!lf || !isLeadershipFlowFresh(lf, nowMs, maxAgeHours)) {
     return false;
   }
   if (typeof lf.tier === "string" && lf.tier.toUpperCase().trim() === "LAGGARD") {
@@ -113,19 +146,22 @@ export function isLaggardWatchEpisode(ep: ActiveWatchEpisodeLike): boolean {
 /**
  * Pure UI focus classifier for Armed Watchlist cards (zero backend/Scout mutation):
  * Surfaces actionable near-trigger / pullback-watch non-LAGGARD coils in the primary
- * Focus list while routing far `BUILDING_BASE` coils and `LAGGARD (<45)` coils into a
- * collapsible secondary drawer (`Base Watch & Laggards`). Any base coil climbing within
- * 2.5% of its breakout trigger automatically transitions into `NEAR_VIABLE_TRIGGER`
- * and promotes itself into Focus before triggering.
+ * Focus list while routing far `BUILDING_BASE` coils and fresh (`<= 6h`) `LAGGARD (<45)`
+ * coils into the secondary `Base Watch & Laggards` drawer. Stale (>6h) flow labels never
+ * demote an otherwise near-trigger coil out of Focus.
  */
-export function isFocusWatchlistEpisode(ep: ActiveWatchEpisodeLike): boolean {
+export function isFocusWatchlistEpisode(
+  ep: ActiveWatchEpisodeLike,
+  nowMs: number = Date.now(),
+  maxAgeHours: number = LEADERSHIP_FLOW_MAX_AGE_HOURS,
+): boolean {
   if (!isArmedOrRadarWatchEpisode(ep)) {
     return false;
   }
   if (ep.radar_presence === "ON_RADAR") {
     return true;
   }
-  if (isLaggardWatchEpisode(ep)) {
+  if (isLaggardWatchEpisode(ep, nowMs, maxAgeHours)) {
     return false;
   }
   const att = ep.watchlist_readiness?.attention;
@@ -137,11 +173,13 @@ export function isFocusWatchlistEpisode(ep: ActiveWatchEpisodeLike): boolean {
 
 export function partitionWatchlistFocus<T extends ActiveWatchEpisodeLike>(
   armedList: readonly T[],
+  nowMs: number = Date.now(),
+  maxAgeHours: number = LEADERSHIP_FLOW_MAX_AGE_HOURS,
 ): { focus: T[]; secondary: T[] } {
   const focus: T[] = [];
   const secondary: T[] = [];
   for (const ep of armedList) {
-    if (isFocusWatchlistEpisode(ep)) {
+    if (isFocusWatchlistEpisode(ep, nowMs, maxAgeHours)) {
       focus.push(ep);
     } else {
       secondary.push(ep);

@@ -971,9 +971,10 @@ def test_dec31_live_upgrades_wire_provenance_and_watchlist_laggard_sort(tmp_path
     resp = svc.build_response(days=7, now=NOW, scout_quotes=scout_quotes)
     syms = [r["symbol"] for r in resp["active"]]
     assert len(syms) == 5  # Zero Watchlist cards dropped!
-    # Both fresh (30m) and mid-window (12h) LAGGARDs stay cleanly demoted below NEUTRAL/LEADER!
-    assert set(syms[-2:]) == {"TAGUSDT", "MEWUSDT"}
-    assert set(syms[:3]) == {"OLDLAGUSDT", "ALGOUSDT", "CAKEUSDT"}
+    # Strict 6.0h freshness parity: ONLY fresh (30m) LAGGARD is demoted below NEUTRAL/LEADER;
+    # stale 12h & 60h LAGGARD scores expire out of demotion!
+    assert syms[-1] == "TAGUSDT"
+    assert set(syms[:4]) == {"MEWUSDT", "OLDLAGUSDT", "ALGOUSDT", "CAKEUSDT"}
 
 
 def test_dec31_live_upgrades_settings_and_cap6_promoted_summary(tmp_path: Path) -> None:

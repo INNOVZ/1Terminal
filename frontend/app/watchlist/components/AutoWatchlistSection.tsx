@@ -17,6 +17,7 @@ import { bookEventQuote, timestamp, type RadarQuote } from "../../lib/radarInsig
 import {
   filterActiveWatchEpisodes,
   filterResolvedEpisodes,
+  isLeadershipFlowFresh,
   isUntriggeredWatchlistCancellation,
   resolveOutcomeDisplay,
   resolveRadarLineage,
@@ -854,7 +855,7 @@ export default function AutoWatchlistSection({
                       </div>
                       <div style={{ fontSize: "10.5px", color: C.muted, marginTop: "4px" }}>
                         {ep.setup_label} · Score <strong style={{ color: C.white }}>{ep.score.toFixed(1)}</strong>
-                        {ep.leadership_flow && (
+                        {ep.leadership_flow && isLeadershipFlowFresh(ep.leadership_flow, nowMs) && (
                           <>
                             {" · "}
                             <strong

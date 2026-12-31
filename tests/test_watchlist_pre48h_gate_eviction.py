@@ -324,9 +324,9 @@ def test_extract_scan_long_gate_audit_and_service_reverification(tmp_path) -> No
 
     # Scan 2: BUSDT streak -> 2 -> EVICTED before 48h! LDOUSDT (soft L6) & GREENUSDT (+1.5%) survive!
     quotes_2 = {
-        "BUSDT": _quote("BUSDT", "97.9", T0),
-        "LDOUSDT": _quote("LDOUSDT", "97.9", T0),
-        "GREENUSDT": _quote("GREENUSDT", "101.8", T0),
+        "BUSDT": _quote("BUSDT", "97.9", T0 - timedelta(seconds=30)),
+        "LDOUSDT": _quote("LDOUSDT", "97.9", T0 - timedelta(seconds=30)),
+        "GREENUSDT": _quote("GREENUSDT", "101.8", T0 - timedelta(seconds=30)),
     }
     evicted = svc.apply_scan_gate_reverification(audit_all, scan_id="scan-2", now=T0, quotes=quotes_2)
     assert evicted == 1
@@ -334,11 +334,111 @@ def test_extract_scan_long_gate_audit_and_service_reverification(tmp_path) -> No
     assert eps_after_2["BUSDT"].status is AutoWatchStatus.HARD_INVALIDATED
     assert eps_after_2["BUSDT"].resolution_reason == "watchlist_scan_gate_failed:L1"
     assert eps_after_2["BUSDT"].invalidation_category == "structural"
+    # Decision clock (resolved_at) is strictly recorded separately from quote observation time!
+    assert eps_after_2["BUSDT"].resolved_at == T0
+    assert eps_after_2["BUSDT"].endpoint_observed_at == T0 - timedelta(seconds=30)
     tb_item = next(c for c in eps_after_2["BUSDT"].checklist if c["title"] == "Trend Baseline")
     assert tb_item["passed"] is False
     assert eps_after_2["LDOUSDT"].status is AutoWatchStatus.WATCHLIST
     assert eps_after_2["GREENUSDT"].status is AutoWatchStatus.WATCHLIST
     assert eps_after_2["GREENUSDT"].scan_gate_fail_streak == 0
+
+
+def test_scan_gate_reverification_rejects_stale_and_reused_quotes_and_separates_decision_clock(
+    tmp_path,
+) -> None:
+    """Regression for stale-eviction reproduction:
+    1. A stale 3h-old quote MUST NOT increment failure streak or evict on repeated audits.
+    2. Reusing the exact same fresh quote timestamp across two audits MUST NOT count twice.
+    3. Two distinct fresh quotes evict with resolved_at == audit decision time and
+       endpoint_observed_at == fresh quote observation time.
+    """
+    svc = AutoWatchlistService(tmp_path / "stale.sqlite3")
+    ep = _sample_coil(symbol="STALEUSDT", published_at=T0 - timedelta(hours=6))
+    with svc._lock, svc._get_connection() as conn:
+        svc._upsert_episode_locked(conn, ep)
+
+    def _quote(px: str, at: datetime) -> Quote:
+        p = D(px)
+        return Quote(
+            instrument_id=InstrumentId(venue=Venue.BINANCE_USDM, symbol="STALEUSDT"),
+            bid=p,
+            ask=p,
+            last=p,
+            quote_volume_24h=D("1000000"),
+            observed_at=at,
+        )
+
+    audit = {"STALEUSDT": {"status": "hard_gate_failed", "reasons": ["L1"]}}
+
+    # 1. Exact reproduction of stale-eviction.py: 07:00 quote at 10:00 and 11:00 -> 0 strikes, 0 evictions!
+    stale_book = _quote("98.0", T0 - timedelta(hours=3))
+    for i in (0, 1):
+        at = T0 + timedelta(hours=i)
+        n = svc.apply_scan_gate_reverification(
+            audit, scan_id=f"stale-{i}", now=at, quotes={"STALEUSDT": stale_book}
+        )
+        cur = svc.list_episodes(now=at)[0]
+        assert n == 0
+        assert cur.status is AutoWatchStatus.WATCHLIST
+        assert cur.scan_gate_fail_streak == 0
+        assert cur.resolved_at is None
+
+    # 2. Same fresh quote timestamp reused across two audits 30s apart -> counts as ONLY 1 strike!
+    q1_at = T0 + timedelta(hours=2) - timedelta(seconds=20)
+    fresh_1 = _quote("98.0", q1_at)
+    assert svc.apply_scan_gate_reverification(
+        audit, scan_id="fresh-1a", now=T0 + timedelta(hours=2), quotes={"STALEUSDT": fresh_1}
+    ) == 0
+    assert svc.apply_scan_gate_reverification(
+        audit, scan_id="fresh-1b", now=T0 + timedelta(hours=2, seconds=30), quotes={"STALEUSDT": fresh_1}
+    ) == 0
+    mid = svc.list_episodes(now=T0 + timedelta(hours=2, seconds=30))[0]
+    assert mid.status is AutoWatchStatus.WATCHLIST
+    assert mid.scan_gate_fail_streak == 1
+    assert mid.last_gate_audit_observed_at == q1_at
+
+    # 3. Second distinct fresh quote at next hourly audit -> evicts with separate decision & quote clocks!
+    decision_at = T0 + timedelta(hours=3)
+    q2_at = decision_at - timedelta(seconds=45)
+    fresh_2 = _quote("97.8", q2_at)
+    assert svc.apply_scan_gate_reverification(
+        audit, scan_id="fresh-2", now=decision_at, quotes={"STALEUSDT": fresh_2}
+    ) == 1
+    final = svc.list_episodes(now=decision_at)[0]
+    assert final.status is AutoWatchStatus.HARD_INVALIDATED
+    assert final.resolution_reason == "watchlist_scan_gate_failed:L1"
+    assert final.resolved_at == decision_at
+    assert final.endpoint_observed_at == q2_at
+    assert final.resolved_at != final.endpoint_observed_at
+
+    # 4. No-quote fallback (probe.py regression): refresh advances last_checked_at with zero new
+    #    observations -> MUST NOT count strikes or evict when quotes is None!
+    ep_noq = replace(
+        _sample_coil(symbol="NOQUOTEUSDT", published_at=T0 - timedelta(hours=6)),
+        last_observed_price=D("98.0"),
+        last_price=D("98.0"),
+        last_checked_at=T0 - timedelta(hours=3),
+        has_observations=True,
+    )
+    for i in (0, 1):
+        at = T0 + timedelta(hours=i)
+        ep_noq = evaluate_auto_watch_episode(ep_noq, candles=(), live_price=None, now=at)
+        with svc._lock, svc._get_connection() as conn:
+            svc._upsert_episode_locked(conn, ep_noq)
+        n_noq = svc.apply_scan_gate_reverification(
+            {"NOQUOTEUSDT": {"status": "hard_gate_failed", "reasons": ["L1"]}},
+            scan_id=f"noq-{i}",
+            now=at,
+            quotes=None,
+        )
+        cur_noq = next(e for e in svc.list_episodes(now=at) if e.symbol == "NOQUOTEUSDT")
+        assert n_noq == 0
+        assert cur_noq.status is AutoWatchStatus.WATCHLIST
+        assert cur_noq.scan_gate_fail_streak == 0
+        assert cur_noq.endpoint_observed_at is None
+        assert cur_noq.resolved_at is None
+        ep_noq = cur_noq
 
 
 def test_evaluate_auto_watch_episode_evicts_on_value_area_loss_end_to_end() -> None:

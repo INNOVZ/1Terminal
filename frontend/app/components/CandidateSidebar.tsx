@@ -3,6 +3,7 @@
 import {
   formatWatchlistGateBadge,
   isArmedOrRadarWatchEpisode,
+  isLeadershipFlowFresh,
   isTransientUnknownTelemetryEpisode,
   partitionWatchlistFocus,
 } from "../lib/autoWatchLedger";
@@ -503,7 +504,7 @@ const CandidateCard = memo(function CandidateCard({
         </div>
         <span
           title={
-            opp.leadership_flow
+            opp.leadership_flow && isLeadershipFlowFresh(opp.leadership_flow, quoteNow)
               ? `Market-Leadership + Smart-Money Flow ${opp.leadership_flow.score.toFixed(1)} (${opp.leadership_flow.tier})${opp.leadership_flow.rs6_pp != null ? ` · RS6 ${opp.leadership_flow.rs6_pp >= 0 ? "+" : ""}${opp.leadership_flow.rs6_pp.toFixed(1)}pp` : ""} · VA1 ${opp.leadership_flow.va1.toFixed(1)}× · VA6 ${opp.leadership_flow.va6.toFixed(1)}× · Static coil ${Number(opp.score).toFixed(1)}`
               : `Composite setup score ${Number(opp.score).toFixed(1)}`
           }
@@ -512,9 +513,9 @@ const CandidateCard = memo(function CandidateCard({
             fontSize: "12px",
             fontWeight: 700,
             color:
-              (opp.leadership_flow ? opp.leadership_flow.score : Number(opp.score)) >= 75
+              (opp.leadership_flow && isLeadershipFlowFresh(opp.leadership_flow, quoteNow) ? opp.leadership_flow.score : Number(opp.score)) >= 75
                 ? "var(--accent-emerald)"
-                : (opp.leadership_flow ? opp.leadership_flow.score : Number(opp.score)) >= 60
+                : (opp.leadership_flow && isLeadershipFlowFresh(opp.leadership_flow, quoteNow) ? opp.leadership_flow.score : Number(opp.score)) >= 60
                   ? "#38bdf8"
                   : "#f49d0d",
             background: "rgba(255, 255, 255, 0.05)",
@@ -522,7 +523,7 @@ const CandidateCard = memo(function CandidateCard({
             borderRadius: "6px",
           }}
         >
-          {opp.leadership_flow ? `F${opp.leadership_flow.score.toFixed(0)}` : Number(opp.score).toFixed(1)}
+          {opp.leadership_flow && isLeadershipFlowFresh(opp.leadership_flow, quoteNow) ? `F${opp.leadership_flow.score.toFixed(0)}` : Number(opp.score).toFixed(1)}
         </span>
       </div>
 
@@ -576,8 +577,8 @@ const CandidateCard = memo(function CandidateCard({
         </div>
       </div>
 
-      {/* Key Metrics row: 7d OI + DYOR */}
-      {opp.leadership_flow && (
+      {/* Key Metrics row: 7d OI + DYOR (strictly gated on <= 6h fresh leadership_flow) */}
+      {opp.leadership_flow && isLeadershipFlowFresh(opp.leadership_flow, quoteNow) && (
         <div
           style={{
             display: "flex",
@@ -1391,10 +1392,11 @@ function CandidateSidebar({
   const router = useRouter();
   const [quoteTickNow, setQuoteTickNow] = useState(() => Date.now());
   useEffect(() => {
-    if (opportunities.length === 0) return;
-    const timer = setInterval(() => setQuoteTickNow(Date.now()), 2000);
+    if (opportunities.length === 0 && watchlistEpisodes.length === 0) return;
+    const intervalMs = opportunities.length > 0 ? 2000 : 30000;
+    const timer = setInterval(() => setQuoteTickNow(Date.now()), intervalMs);
     return () => clearInterval(timer);
-  }, [opportunities.length]);
+  }, [opportunities.length, watchlistEpisodes.length]);
   const quoteNow = Math.max(quoteTickNow, radarQuotesClock ?? 0);
   const [search, setSearch] = useState("");
   const [manualFilter, setManualFilter] = useState<SidebarFilter | null>(null);
@@ -1507,8 +1509,12 @@ function CandidateSidebar({
   }, [disjointWatchlist, armedWatchlist, normalizedQuery, isSearching, filter]);
 
   const { focus: focusWatchlist, secondary: secondaryWatchlist } = useMemo(
-    () => (isSearching ? { focus: filteredWatchlist, secondary: [] } : partitionWatchlistFocus(filteredWatchlist)),
-    [filteredWatchlist, isSearching],
+    () => (
+      isSearching
+        ? { focus: filteredWatchlist, secondary: [] }
+        : partitionWatchlistFocus(filteredWatchlist, quoteNow)
+    ),
+    [filteredWatchlist, isSearching, quoteNow],
   );
 
   const selectedInSecondaryWatchlist = useMemo(
@@ -1991,7 +1997,7 @@ function CandidateSidebar({
           </span>
         </div>
 
-        {ep.leadership_flow && (
+        {ep.leadership_flow && isLeadershipFlowFresh(ep.leadership_flow, quoteNow) && (
           <div
             style={{
               display: "flex",

@@ -8,6 +8,7 @@ import {
   isArmedOrRadarWatchEpisode,
   isFocusWatchlistEpisode,
   isLaggardWatchEpisode,
+  isLeadershipFlowFresh,
   isTransientUnknownTelemetryEpisode,
   isUntriggeredWatchlistCancellation,
   partitionWatchlistFocus,
@@ -251,19 +252,38 @@ test("excludes transient unknown-telemetry grace episodes from Armed Watchlist a
   );
 });
 
-test("partitionWatchlistFocus splits near-trigger non-LAGGARD Focus cards from Base Watch & Laggards", () => {
+test("partitionWatchlistFocus enforces 6h flow freshness parity so stale LAGGARD labels never demote Focus cards", () => {
+  const nowMs = Date.parse("2026-12-31T10:15:00Z");
+  const fresh30m = "2026-12-31T09:45:00+00:00";
+  const stale7h = "2026-12-31T03:00:00+00:00";
+  const stale40h = "2026-12-29T18:00:00+00:00";
+
+  // Verify freshness helper matches backend 6.0h window + timezone requirement
+  assert.equal(isLeadershipFlowFresh({ computed_at: fresh30m }, nowMs), true);
+  assert.equal(isLeadershipFlowFresh({ computed_at: stale7h }, nowMs), false);
+  assert.equal(isLeadershipFlowFresh({ computed_at: stale40h }, nowMs), false);
+  assert.equal(isLeadershipFlowFresh({ computed_at: "2026-12-31T09:45:00" }, nowMs), false); // naive timestamp
+  assert.equal(isLeadershipFlowFresh({ computed_at: "2026-12-31T10:20:00Z" }, nowMs), false); // >60s future
+  assert.equal(isLeadershipFlowFresh(null, nowMs), false);
+
   const armedFixtures = [
     {
       symbol: "LDOUSDT",
       radar_presence: "EVICTED_FROM_RADAR",
       watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER", low_post_trigger_payoff: true },
-      leadership_flow: { tier: "STRONG", score: 61.9 },
+      leadership_flow: { tier: "STRONG", score: 61.9, computed_at: fresh30m },
     },
     {
       symbol: "ALGOUSDT",
       radar_presence: "EVICTED_FROM_RADAR",
       watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "AWAITING_PULLBACK", low_post_trigger_payoff: true },
-      leadership_flow: { tier: "LEADER", score: 81.1 },
+      leadership_flow: { tier: "LEADER", score: 81.1, computed_at: stale40h },
+    },
+    {
+      symbol: "SOLUSDT",
+      radar_presence: "EVICTED_FROM_RADAR",
+      watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER", low_post_trigger_payoff: false },
+      leadership_flow: { tier: "LAGGARD", score: 44.5, computed_at: stale7h },
     },
     {
       symbol: "UNSCOREDUSDT",
@@ -272,38 +292,41 @@ test("partitionWatchlistFocus splits near-trigger non-LAGGARD Focus cards from B
       leadership_flow: null,
     },
     {
-      symbol: "TRXUSDT",
+      symbol: "DEEPUSDT",
       radar_presence: "EVICTED_FROM_RADAR",
       watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER" },
-      leadership_flow: { tier: "LAGGARD", score: 34.7 },
+      leadership_flow: { tier: "LAGGARD", score: 38.2, computed_at: fresh30m },
     },
     {
       symbol: "LOWSCOREUSDT",
       radar_presence: "EVICTED_FROM_RADAR",
       watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "NEAR_VIABLE_TRIGGER" },
-      leadership_flow: { tier: "NEUTRAL", score: 44.2 },
+      leadership_flow: { tier: "NEUTRAL", score: 44.2, computed_at: fresh30m },
     },
     {
       symbol: "AAVEUSDT",
       radar_presence: "EVICTED_FROM_RADAR",
       watchlist_readiness: { watch_stage: "ARMED_G2_CONFIRMATION", attention: "BUILDING_BASE" },
-      leadership_flow: { tier: "STRONG", score: 66.8 },
+      leadership_flow: { tier: "STRONG", score: 66.8, computed_at: fresh30m },
     },
   ];
 
-  assert.equal(isLaggardWatchEpisode(armedFixtures[0]), false);
-  assert.equal(isLaggardWatchEpisode(armedFixtures[3]), true);
-  assert.equal(isLaggardWatchEpisode(armedFixtures[4]), true);
+  // Stale 7h LAGGARD (SOLUSDT) must NOT be classified as active LAGGARD; fresh <6h LAGGARDs are!
+  assert.equal(isLaggardWatchEpisode(armedFixtures[0], nowMs), false);
+  assert.equal(isLaggardWatchEpisode(armedFixtures[2], nowMs), false);
+  assert.equal(isLaggardWatchEpisode(armedFixtures[4], nowMs), true);
+  assert.equal(isLaggardWatchEpisode(armedFixtures[5], nowMs), true);
 
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[0]), true);
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[1]), true);
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[2]), true);
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[3]), false);
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[4]), false);
-  assert.equal(isFocusWatchlistEpisode(armedFixtures[5]), false);
+  // Stale 40h LEADER (ALGOUSDT) stays in Focus by attention, while its badge is suppressed by isLeadershipFlowFresh=false!
+  assert.equal(isLeadershipFlowFresh(armedFixtures[1].leadership_flow, nowMs), false);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[1], nowMs), true);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[2], nowMs), true);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[4], nowMs), false);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[5], nowMs), false);
+  assert.equal(isFocusWatchlistEpisode(armedFixtures[6], nowMs), false);
 
-  const { focus, secondary } = partitionWatchlistFocus(armedFixtures);
-  assert.deepEqual(focus.map((e) => e.symbol), ["LDOUSDT", "ALGOUSDT", "UNSCOREDUSDT"]);
-  assert.deepEqual(secondary.map((e) => e.symbol), ["TRXUSDT", "LOWSCOREUSDT", "AAVEUSDT"]);
+  const { focus, secondary } = partitionWatchlistFocus(armedFixtures, nowMs);
+  assert.deepEqual(focus.map((e) => e.symbol), ["LDOUSDT", "ALGOUSDT", "SOLUSDT", "UNSCOREDUSDT"]);
+  assert.deepEqual(secondary.map((e) => e.symbol), ["DEEPUSDT", "LOWSCOREUSDT", "AAVEUSDT"]);
 });
 
