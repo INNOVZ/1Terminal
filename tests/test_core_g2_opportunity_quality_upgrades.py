@@ -941,28 +941,38 @@ def test_dec31_live_upgrades_wire_provenance_and_watchlist_laggard_sort(tmp_path
             "computed_at": (NOW - timedelta(minutes=30)).isoformat(),
         },
     )
-    ep_stale_lag = replace(
-        _episode("OLDLAGUSDT", episode_id="ep-oldlag", score="95.0", last_price="99.9"),
+    ep_aged_lag = replace(
+        _episode("MEWUSDT", episode_id="ep-mew", score="96.0", last_price="99.8"),
         leadership_flow={
-            "score": 30.0,
+            "score": 40.8,
             "tier": "LAGGARD",
             "computed_at": (NOW - timedelta(hours=12)).isoformat(),
         },
     )
+    ep_expired_lag = replace(
+        _episode("OLDLAGUSDT", episode_id="ep-oldlag", score="95.0", last_price="99.9"),
+        leadership_flow={
+            "score": 30.0,
+            "tier": "LAGGARD",
+            "computed_at": (NOW - timedelta(hours=60)).isoformat(),
+        },
+    )
     with svc._lock, svc._get_connection() as conn:
-        for ep in (ep_lag, ep_neu, ep_lead, ep_stale_lag):
+        for ep in (ep_lag, ep_aged_lag, ep_neu, ep_lead, ep_expired_lag):
             svc._upsert_episode_locked(conn, ep)
 
     scout_quotes = {
         "ep-tag": _quote("TAGUSDT", bid="99.8", ask="99.9", vol="5000000", age_seconds=120),
+        "ep-mew": _quote("MEWUSDT", bid="99.75", ask="99.85", vol="5000000", age_seconds=120),
         "ep-cake": _quote("CAKEUSDT", bid="99.4", ask="99.5", vol="5000000", age_seconds=120),
         "ep-algo": _quote("ALGOUSDT", bid="99.6", ask="99.7", vol="5000000", age_seconds=120),
         "ep-oldlag": _quote("OLDLAGUSDT", bid="99.8", ask="99.9", vol="5000000", age_seconds=120),
     }
     resp = svc.build_response(days=7, now=NOW, scout_quotes=scout_quotes)
     syms = [r["symbol"] for r in resp["active"]]
-    assert len(syms) == 4  # Zero Watchlist cards dropped!
-    assert syms[-1] == "TAGUSDT"  # Fresh LAGGARD demoted to bottom of NEAR_VIABLE_TRIGGER!
+    assert len(syms) == 5  # Zero Watchlist cards dropped!
+    # Both fresh (30m) and mid-window (12h) LAGGARDs stay cleanly demoted below NEUTRAL/LEADER!
+    assert set(syms[-2:]) == {"TAGUSDT", "MEWUSDT"}
     assert set(syms[:3]) == {"OLDLAGUSDT", "ALGOUSDT", "CAKEUSDT"}
 
 

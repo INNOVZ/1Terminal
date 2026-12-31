@@ -1820,11 +1820,13 @@ class AutoWatchlistService:
                 return None
             return extract_leadership_flow_score(lf)
 
-        def _is_fresh_lf_laggard(item: dict[str, Any]) -> bool:
+        def _is_active_lf_laggard(item: dict[str, Any]) -> bool:
             lf = item.get("leadership_flow")
             if not isinstance(lf, Mapping):
                 return False
-            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=6.0):
+            # Align with the active Watchlist window (48h) so LAGGARD-badged episodes do not
+            # pop back above STRONG/LEADER cards after 6h when leadership_flow is not re-scored.
+            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=float(self._window_hours)):
                 return False
             tier = str(lf.get("tier") or "").upper().strip()
             if tier == "LAGGARD":
@@ -1841,7 +1843,7 @@ class AutoWatchlistService:
             att_rank = ATTENTION_RANK.get(att, 9)
             # Sort low-flow LAGGARD (<45) cards below LEADER/STRONG/NEUTRAL within the same attention tier
             # without hiding or removing them from Watchlist or Scout eligibility.
-            lf_laggard_rank = 1 if _is_fresh_lf_laggard(item) else 0
+            lf_laggard_rank = 1 if _is_active_lf_laggard(item) else 0
             lf_score = _fresh_lf_score(item)
             has_lf = 0 if lf_score is not None else 1
             neg_lf = -lf_score if lf_score is not None else 0.0
