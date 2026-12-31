@@ -81,7 +81,7 @@ def _leader(
     hourly: list[Candle],
     four_hour: list[Candle],
     btc: list[Candle],
-    quote: Quote,
+    quote: Quote | None,
     derivatives: DerivativesSnapshot | None,
     decision: datetime,
     core_lane: str | None,
@@ -99,7 +99,7 @@ def _leader(
         rs6_floor=D("1") if base_v3 and rising_btc else BASE_RS6_FLOOR,
         compression_cap=D("0.25") if base_v3 else BASE_COMPRESSION_CAP,
         allow_macro_uptrend_bw_cap=allow_macro_uptrend_bw_cap,
-        quote_volume_24h=quote.quote_volume_24h,
+        quote_volume_24h=quote.quote_volume_24h if quote is not None else None,
     )
     if prequal is None:
         return None, prequal_reason
@@ -117,6 +117,16 @@ def _leader(
         return None, "crowded_funding"
     if oi1 < D("-0.02") or oi4 < D("-0.01"):
         return None, "oi_unwinding"
+    if (
+        quote is None
+        or not quote.is_valid_book
+        or quote.price_change_pct_24h is None
+        or not quote.price_change_pct_24h.is_finite()
+        or not quote.is_fresh_at(decision, max_age_seconds=60, max_future_seconds=0)
+    ):
+        return None, "quote_missing_or_stale"
+    if quote.quote_volume_24h < 500_000 or quote.spread_bps > 25:
+        return None, "liquidity_or_spread"
     turnover = [c.quote_volume for c in hourly[-24:]]
     if not all(v.is_finite() and v >= 0 for v in turnover) or sum(turnover[:18]) <= 0:
         return None, "turnover_baseline_unavailable"
@@ -262,14 +272,7 @@ class RankedST2Observer:
             if sym in top10:
                 decisions[sym] = "already_top10"
                 continue
-            if (
-                q is None or not q.is_valid_book or q.price_change_pct_24h is None
-                or not q.price_change_pct_24h.is_finite()
-                or not q.is_fresh_at(decision, max_age_seconds=60, max_future_seconds=0)
-            ):
-                decisions[sym] = "quote_missing_or_stale"
-                continue
-            if not sym.endswith("USDT") or q.quote_volume_24h < 500_000 or q.spread_bps > 25:
+            if not sym.endswith("USDT"):
                 decisions[sym] = "liquidity_or_spread"
                 continue
             h1_win = _closed_window(history.get((sym, "1h"), ()), at, HOUR, required=169, limit=169)

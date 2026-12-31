@@ -895,3 +895,54 @@ def test_st2_receipt_requires_operator_token(tmp_path: Path, monkeypatch: pytest
         assert receipt.status_code == 200
         assert receipt.json()["receipt_coverage"]["symbol_coverage"]["AAAUSDT"]["v2"] == "eligible"
         assert client.get(f"/api/screener/st2-shadow/receipt/{uuid4()}", headers=headers).status_code == 404
+
+
+def test_st2_quote_freshness_does_not_mask_ohlcv_or_derivatives_and_preserves_admission() -> None:
+    """Stale >60s Stage-0 quotes must not mask OHLCV or missing-derivatives diagnostics,
+    while strict 60s fresh-ask enforcement still withholds admission identically for v2 & Base-v3."""
+    # Case 1: Scan takes 75s -> Stage-0 quote is 75s old at completed_at.
+    # Symbol passes v2 OHLCV and has fresh derivatives, but quote is >60s stale -> still rejected!
+    rec_fresh_deriv = _record(AT)
+    stale_q_call = replace(
+        rec_fresh_deriv.inputs[0],
+        result=[replace(rec_fresh_deriv.inputs[0].result[0], observed_at=AT - timedelta(seconds=15))],
+    )
+    rec_stale_q = replace(
+        rec_fresh_deriv,
+        completed_at=AT + timedelta(seconds=75),
+        inputs=(stale_q_call, *rec_fresh_deriv.inputs[1:]),
+    )
+    rep_stale_q = RankedST2Observer(base_v3_enabled=True).observe(rec_stale_q)
+    assert rep_stale_q["symbol_decisions"] == {"AAAUSDT": "quote_missing_or_stale"}
+    assert rep_stale_q["eligible_count"] == 0
+    assert rep_stale_q["alerts"] == {}
+    assert rep_stale_q["base_v3"]["eligible_count"] == 0
+    assert rep_stale_q["base_v3"]["alerts"] == {}
+
+    # Case 2: Stale >60s Stage-0 quote + NO Stage-2 derivatives (unprobed) + valid v2 OHLCV
+    # -> reports derivatives_missing_or_stale instead of quote_missing_or_stale, zero alerts.
+    rec_no_deriv = replace(rec_stale_q, inputs=rec_stale_q.inputs[:-1])
+    rep_no_deriv = RankedST2Observer(base_v3_enabled=True).observe(rec_no_deriv)
+    assert rep_no_deriv["symbol_decisions"] == {"AAAUSDT": "derivatives_missing_or_stale"}
+    assert rep_no_deriv["eligible_count"] == 0
+    assert rep_no_deriv["alerts"] == {}
+    assert rep_no_deriv["base_v3"]["eligible_count"] == 0
+    assert rep_no_deriv["base_v3"]["alerts"] == {}
+
+    # Case 3: Stale >60s Stage-0 quote + NO Stage-2 derivatives + +9.0% 24h return
+    # -> v2 reports outside_return_band, Base-v3 override surfaces derivatives_missing_or_stale, zero alerts!
+    hourly = rec_no_deriv.inputs[1]
+    bars = list(hourly.result)
+    bars[-1] = replace(bars[-1], high=D("109.5"), close=D("109"))
+    rec_v3_only_unprobed = replace(
+        rec_no_deriv,
+        inputs=(rec_no_deriv.inputs[0], replace(hourly, result=bars), *rec_no_deriv.inputs[2:]),
+    )
+    rep_v3_unprobed = RankedST2Observer(base_v3_enabled=True).observe(rec_v3_only_unprobed)
+    assert rep_v3_unprobed["symbol_decisions"] == {"AAAUSDT": "outside_return_band"}
+    assert rep_v3_unprobed["base_v3"]["symbol_overrides"] == {"AAAUSDT": "derivatives_missing_or_stale"}
+    assert rep_v3_unprobed["eligible_count"] == 0
+    assert rep_v3_unprobed["alerts"] == {}
+    assert rep_v3_unprobed["base_v3"]["eligible_count"] == 0
+    assert rep_v3_unprobed["base_v3"]["alerts"] == {}
+
