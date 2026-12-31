@@ -71,6 +71,10 @@ def screening_configuration(settings: Settings) -> dict[str, Any]:
         config["early_recovery_enabled"] = True
     if settings.kinetic_ignition_v33_enabled:
         config["kinetic_ignition_v33_enabled"] = True
+    if settings.stage2_cap6_tail_seat_enabled:
+        config["stage2_cap6_tail_seat_enabled"] = True
+    if settings.momentum_emerging_direct_withhold_enabled:
+        config["momentum_emerging_direct_withhold_enabled"] = True
     if settings.t10_direct_admission_enabled:
         config["t10_direct_admission_enabled"] = True
     if settings.kinetic_local_base_enabled:
@@ -276,6 +280,7 @@ async def capture_scan(
     market: MarketDataPort, derivatives: DerivativesDataPort | None,
     macro: MacroContextSource, settings: Settings, arguments: dict[str, Any],
     *, feature_contract: str = "legacy", spot_market: MarketDataPort | None = None,
+    stage2_cap6_cooldown_symbols: frozenset[str] = frozenset(),
 ) -> CapturedScan:
     from algotrader.application.crypto_screener import CryptoOpportunityScreener
 
@@ -315,6 +320,7 @@ async def capture_scan(
         feature_contract=feature_contract,
         continuation_context=context,
         recovery_clock=_recovery_clock,
+        stage2_cap6_cooldown_symbols=stage2_cap6_cooldown_symbols,
     )
     result: list[CryptoOpportunity] = []
     failure: BaseException | None = None

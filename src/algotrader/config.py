@@ -82,8 +82,10 @@ class Settings(BaseSettings):
     screener_cron_enabled: bool = True
     screener_interval_hours: int = Field(default=1, ge=1, le=24)
     stage2_capacity_rollover_enabled: bool = True
+    stage2_cap6_tail_seat_enabled: bool = False
     early_recovery_enabled: bool = False
     kinetic_ignition_v33_enabled: bool = False
+    momentum_emerging_direct_withhold_enabled: bool = False
     t10_direct_admission_enabled: bool = False
     st2_v3_shadow_enabled: bool = False
     kinetic_local_base_enabled: bool = False
@@ -361,6 +363,8 @@ class Settings(BaseSettings):
             raise ValueError("kinetic local-base fast-track requires kinetic publication routing")
         if self.t10_direct_admission_enabled and not self.kinetic_ignition_v33_enabled:
             raise ValueError("t10 direct admission filter requires kinetic publication routing")
+        if self.momentum_emerging_direct_withhold_enabled and not self.kinetic_ignition_v33_enabled:
+            raise ValueError("momentum emerging direct withholding requires kinetic publication routing")
         if self.family_activation_enabled and not self.kinetic_ignition_v33_enabled:
             raise ValueError("family activation requires kinetic publication routing")
         if self.emerging_monitoring_enabled and not self.kinetic_ignition_v33_enabled:

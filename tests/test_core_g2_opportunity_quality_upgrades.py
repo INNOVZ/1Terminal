@@ -837,3 +837,326 @@ def test_option_a_bel_high_va6_staged_coil_shadow_preserves_live_filter(tmp_path
         "would_exempt_accumulation": 1,
         "unique_symbols": 2,
     }
+
+
+def test_dec31_live_upgrades_wire_provenance_and_watchlist_laggard_sort(tmp_path: Path) -> None:
+    """Upgrades 3 & 4: _wire_radar_activation exposes activation_route/g2_verified and Watchlist demotes fresh LAGGARDs."""
+    from dataclasses import replace
+
+    db_path = tmp_path / "state.sqlite3"
+    aw = AutoWatchlistService(db_path=db_path)
+    checklist = [
+        {"title": f"Gate {i}", "passed": True, "status": "passed", "detail": "ok"}
+        for i in range(1, 6)
+    ]
+
+    # 1. Verify _wire_radar_activation serializes activation_route & g2_verified on API dict
+    base_stage = {
+        "symbol": "BOMEUSDT",
+        "direction": "long",
+        "setup_label": "OI_ACCUMULATION_LONG",
+        "execution_mode": "CEILING_BREAKOUT",
+        "score": "90.0",
+        "tick_size": "0.0001",
+        "current_price": "0.0450",
+        "suggested_entry": "0.0450",
+        "breakout_trigger": "0.0455",
+        "suggested_stop": "0.0430",
+        "suggested_targets": ["0.0495", "0.0550", "0.0610"],
+        "checklist": checklist,
+    }
+    aw.enroll_pre_ignition_coil(base_stage, published_at=NOW - timedelta(hours=1), scan_id="s0")
+    g2_grad = aw.enroll_candidate(
+        {
+            **base_stage,
+            "execution_mode": "EXECUTABLE",
+            "current_price": "0.0460",
+            "coil_graduation_evidence": {"verified": True, "mode": "futures_hold"},
+            "radar_signal": {
+                "version": 1,
+                "episode_id": "radar-bome",
+                "published_at": NOW.isoformat(),
+                "price": "0.0460",
+                "quote_observed_at": NOW.isoformat(),
+            },
+        },
+        published_at=NOW,
+        scan_id="scout-bome",
+    )
+    assert g2_grad is not None
+    wire_g2 = g2_grad.as_dict(now=NOW)["radar_activation"]
+    assert wire_g2["activation_route"] == "G2_FUTURES_HOLD"
+    assert wire_g2["g2_verified"] is True
+
+    aw.enroll_pre_ignition_coil(
+        {**base_stage, "symbol": "TAKEUSDT"},
+        published_at=NOW - timedelta(hours=1),
+        scan_id="s0",
+    )
+    direct_prom = aw.enroll_candidate(
+        {
+            **base_stage,
+            "symbol": "TAKEUSDT",
+            "execution_mode": "RETEST_ACCUMULATION",
+            "current_price": "0.0460",
+            "radar_signal": {
+                "version": 1,
+                "episode_id": "radar-take",
+                "published_at": NOW.isoformat(),
+                "price": "0.0460",
+                "quote_observed_at": NOW.isoformat(),
+            },
+        },
+        published_at=NOW,
+        scan_id="scout-take",
+    )
+    assert direct_prom is not None
+    wire_direct = direct_prom.as_dict(now=NOW)["radar_activation"]
+    assert wire_direct["activation_route"] == "T10_DIRECT_FROM_WATCHLIST"
+    assert wire_direct["g2_verified"] is False
+
+    # 2. Watchlist sorts fresh LAGGARD (<45) below NEUTRAL/LEADER within same attention tier, zero drops
+    svc = AutoWatchlistService(db_path=tmp_path / "sort.sqlite3")
+    ep_lag = replace(
+        _episode("TAGUSDT", episode_id="ep-tag", score="99.0", last_price="99.8"),
+        leadership_flow={
+            "score": 32.8,
+            "tier": "LAGGARD",
+            "computed_at": (NOW - timedelta(minutes=30)).isoformat(),
+        },
+    )
+    ep_neu = replace(
+        _episode("CAKEUSDT", episode_id="ep-cake", score="88.0", last_price="99.5"),
+        leadership_flow={
+            "score": 56.8,
+            "tier": "NEUTRAL",
+            "computed_at": (NOW - timedelta(minutes=30)).isoformat(),
+        },
+    )
+    ep_lead = replace(
+        _episode("ALGOUSDT", episode_id="ep-algo", score="92.0", last_price="99.7"),
+        leadership_flow={
+            "score": 81.1,
+            "tier": "LEADER",
+            "computed_at": (NOW - timedelta(minutes=30)).isoformat(),
+        },
+    )
+    ep_stale_lag = replace(
+        _episode("OLDLAGUSDT", episode_id="ep-oldlag", score="95.0", last_price="99.9"),
+        leadership_flow={
+            "score": 30.0,
+            "tier": "LAGGARD",
+            "computed_at": (NOW - timedelta(hours=12)).isoformat(),
+        },
+    )
+    with svc._lock, svc._get_connection() as conn:
+        for ep in (ep_lag, ep_neu, ep_lead, ep_stale_lag):
+            svc._upsert_episode_locked(conn, ep)
+
+    scout_quotes = {
+        "ep-tag": _quote("TAGUSDT", bid="99.8", ask="99.9", vol="5000000", age_seconds=120),
+        "ep-cake": _quote("CAKEUSDT", bid="99.4", ask="99.5", vol="5000000", age_seconds=120),
+        "ep-algo": _quote("ALGOUSDT", bid="99.6", ask="99.7", vol="5000000", age_seconds=120),
+        "ep-oldlag": _quote("OLDLAGUSDT", bid="99.8", ask="99.9", vol="5000000", age_seconds=120),
+    }
+    resp = svc.build_response(days=7, now=NOW, scout_quotes=scout_quotes)
+    syms = [r["symbol"] for r in resp["active"]]
+    assert len(syms) == 4  # Zero Watchlist cards dropped!
+    assert syms[-1] == "TAGUSDT"  # Fresh LAGGARD demoted to bottom of NEAR_VIABLE_TRIGGER!
+    assert set(syms[:3]) == {"OLDLAGUSDT", "ALGOUSDT", "CAKEUSDT"}
+
+
+def test_dec31_live_upgrades_settings_and_cap6_promoted_summary(tmp_path: Path) -> None:
+    """Upgrades 1 & 2: Settings validation, recording config, and live cap6 shadow summary counters."""
+    import pytest
+
+    from algotrader.application.scan_recording import screening_configuration
+    from algotrader.config import Settings
+
+    with pytest.raises(ValueError, match="momentum emerging direct withholding"):
+        Settings(_env_file=None, kinetic_ignition_v33_enabled=False, momentum_emerging_direct_withhold_enabled=True)
+
+    s = Settings(
+        _env_file=None,
+        kinetic_ignition_v33_enabled=True,
+        stage2_cap6_tail_seat_enabled=True,
+        momentum_emerging_direct_withhold_enabled=True,
+    )
+    cfg = screening_configuration(s)
+    assert cfg["stage2_cap6_tail_seat_enabled"] is True
+    assert cfg["momentum_emerging_direct_withhold_enabled"] is True
+
+    # Verify ShadowExperimentsService preserves live-promoted cap6 pick without overwriting cooldown
+    svc = ShadowExperimentsService(db_path=tmp_path / "shadow.sqlite3")
+    promoted_payload = {
+        "publication_enabled": False,
+        "zero_live_admission_impact": False,
+        "btc_regime": "BTC_NEUTRAL",
+        "saturated": True,
+        "discretionary_tail": {"symbol": "MAVUSDT", "qualified_live": False},
+        "regime_challenger": {"symbol": "MAGMAUSDT", "abs_6h_pct": 35.3},
+        "regime_challenger_cap6": {
+            "symbol": "POPCATUSDT",
+            "abs_6h_pct": 5.75,
+            "replaces_uncapped_pick": True,
+        },
+        "cap6_top_candidates": [
+            {"symbol": "POPCATUSDT", "abs_6h_pct": 5.75},
+            {"symbol": "KGENUSDT", "abs_6h_pct": 5.54},
+        ],
+        "cap6_promoted_live": True,
+        "cap6_promoted_symbol": "POPCATUSDT",
+        "cap6_displaced_tail_symbol": "MAVUSDT",
+        "cap6_qualified_live": True,
+        "cap6_cooldown_skipped_count": 0,
+    }
+    svc.record_scan_observations(
+        scan_id="scan-live-cap6-1",
+        now=NOW,
+        published_radar=[],
+        pre_ignition_coils=[],
+        stage1_candles_1h={},
+        recent_episodes=[],
+        stage2_regime_tail_shadow=promoted_payload,
+    )
+    # Cooldown query MUST return POPCATUSDT for the next 6h!
+    assert "POPCATUSDT" in svc.recent_cap6_tail_symbols(now=NOW + timedelta(hours=1))
+    assert "POPCATUSDT" not in svc.recent_cap6_tail_symbols(now=NOW + timedelta(hours=7))
+    summary = svc.build_summary(days=7, now=NOW + timedelta(minutes=1))
+    tail_stats = summary["stage2_regime_tail_seat_shadow"]
+    assert tail_stats["cap6_promoted_live_count"] == 1
+    assert tail_stats["cap6_qualified_live_count"] == 1
+
+
+def test_dec31_live_momentum_emerging_direct_withhold_routes_to_watchlist() -> None:
+    """Upgrade 2: assess_kinetic_readiness routes ignited MOMENTUM_EMERGING_LONG to WATCHLIST_COIL when enabled."""
+    from dataclasses import replace
+
+    from algotrader.application.crypto_screener import CryptoOpportunityScreener
+    from algotrader.config import Settings
+    from algotrader.domain.crypto_screener_models import (
+        ChecklistVerification,
+        CryptoMarketRegime,
+        CryptoOpportunity,
+        CryptoScreenerScoreBreakdown,
+        SetupLabel,
+    )
+    from algotrader.domain.kinetic_readiness import assess_kinetic_readiness
+    from algotrader.domain.models import (
+        AssetClass,
+        DerivativesSnapshot,
+        Direction,
+        Instrument,
+        MarketKind,
+    )
+    from algotrader.domain.scan_observations import ScanDecisionJournal
+
+    inst_id = InstrumentId(venue=Venue.BINANCE_USDM, symbol="SOMIUSDT")
+    inst = Instrument(
+        id=inst_id,
+        asset_class=AssetClass.CRYPTO,
+        base_asset="SOMI",
+        quote_asset="USDT",
+        market_kind=MarketKind.FUTURES,
+        price_tick=D("0.0001"),
+        quantity_step=D("1"),
+        min_notional=D("5"),
+        min_quantity=D("1"),
+        max_leverage=20,
+        trading=True,
+    )
+    me_opp = CryptoOpportunity(
+        instrument=inst,
+        direction=Direction.LONG,
+        regime=CryptoMarketRegime.EMERGING_TREND_UP,
+        setup_label=SetupLabel.MOMENTUM_EMERGING_LONG,
+        score=D("95.0"),
+        score_breakdown=CryptoScreenerScoreBreakdown(
+            trend_score=D("90"),
+            momentum_score=D("90"),
+            derivatives_score=D("90"),
+            alpha_score=D("90"),
+            volume_score=D("90"),
+            structure_score=D("90"),
+            macro_multiplier=D("1.0"),
+            final_composite_score=D("95.0"),
+        ),
+        current_price=D("10.50"),
+        atr14=D("0.20"),
+        suggested_entry=D("10.50"),
+        suggested_stop=D("9.80"),
+        suggested_targets=(D("11.50"), D("12.50")),
+        risk_reward_ratio=D("2.0"),
+        btc_beta=D("1.0"),
+        residual_return_24h=D("0.04"),
+        funding_rate=D("0.0001"),
+        oi_change_1h=D("0.03"),
+        taker_ratio=D("1.25"),
+        rationale=("active_breakout",),
+        macro_narrative="neutral",
+        breakout_readiness_status="KINETIC_READY",
+        execution_mode="CEILING_BREAKOUT",
+        checklist=tuple((f"Gate {i}", True, "ok") for i in range(1, 6)),
+        checklist_verification=ChecklistVerification(
+            value_acceptance=True,
+            volatility_structure=True,
+            momentum_alignment=True,
+            volume_microstructure=True,
+            derivatives_positioning=True,
+        ),
+        evaluated_at=NOW,
+    )
+    bars_1h = _make_1h_bars(
+        closes=[D("10.0")] * 18 + [D("10.0"), D("10.1"), D("10.2"), D("10.3"), D("10.4"), D("10.5")],
+        quote_vols=[D("1000000")] * 18 + [D("2000000")] * 6,
+    )
+    deriv = DerivativesSnapshot(
+        funding_rate=D("0.0001"),
+        basis_rate=D("0.0002"),
+        open_interest=D("1000000"),
+        open_interest_change_1h=D("0.03"),
+        taker_buy_sell_ratio=D("1.25"),
+        bid_depth_notional=D("500000"),
+        ask_depth_notional=D("500000"),
+        open_interest_change_4h=D("0.05"),
+        open_interest_change_24h=D("0.10"),
+        open_interest_change_7d=D("0.20"),
+        observed_at=NOW,
+    )
+    # With flag OFF: ignited MOMENTUM_EMERGING_LONG goes ON_RADAR
+    kin_off = assess_kinetic_readiness(me_opp, bars_1h, deriv, withhold_momentum_emerging_direct=False)
+    assert kin_off.target_lane == "ON_RADAR"
+    # With flag ON: MOMENTUM_EMERGING_LONG is withheld cleanly to WATCHLIST_COIL
+    kin_on = assess_kinetic_readiness(me_opp, bars_1h, deriv, withhold_momentum_emerging_direct=True)
+    assert kin_on.target_lane == "WATCHLIST_COIL"
+    assert kin_on.is_radar_ignited is False
+    assert kin_on.reason.startswith("momentum_emerging_direct_withheld_to_watchlist(va6=")
+    # Non-ME setups (e.g. BREAKOUT_LONG) are NOT withheld!
+    bo_opp = replace(me_opp, setup_label=SetupLabel.BREAKOUT_LONG)
+    kin_bo = assess_kinetic_readiness(bo_opp, bars_1h, deriv, withhold_momentum_emerging_direct=True)
+    assert kin_bo.target_lane == "ON_RADAR"
+
+    # Also verify CryptoOpportunityScreener stores cooldown & finalizes cap6_qualified_live
+    settings_on = Settings(
+        _env_file=None,
+        kinetic_ignition_v33_enabled=True,
+        stage2_cap6_tail_seat_enabled=True,
+        momentum_emerging_direct_withhold_enabled=True,
+    )
+    screener = CryptoOpportunityScreener(
+        settings_on,
+        evaluated_at=NOW,
+        journal=ScanDecisionJournal(),
+        feature_contract="discovery_v2",
+        stage2_cap6_cooldown_symbols=frozenset({"POPCATUSDT"}),
+    )
+    assert screener._stage2_cap6_cooldown_symbols == frozenset({"POPCATUSDT"})
+    screener.last_stage2_regime_tail_shadow = {
+        "discretionary_tail": {"symbol": "MAVUSDT", "qualified_live": False},
+        "cap6_promoted_live": True,
+        "cap6_promoted_symbol": "SOMIUSDT",
+        "cap6_qualified_live": False,
+    }
+    screener._finalize_stage2_regime_tail_shadow([bo_opp])
+    assert screener.last_stage2_regime_tail_shadow["cap6_qualified_live"] is True
+    assert screener.last_stage2_regime_tail_shadow["discretionary_tail"]["qualified_live"] is False

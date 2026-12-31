@@ -117,6 +117,8 @@ async def replay_scan(record: ScanRecord) -> ReplayReport:
             "bearish_continuation_enabled": False,
             "early_recovery_enabled": False,
             "kinetic_ignition_v33_enabled": False,
+            "stage2_cap6_tail_seat_enabled": False,
+            "momentum_emerging_direct_withhold_enabled": False,
             "t10_direct_admission_enabled": False,
             "kinetic_local_base_enabled": False,
             "kinetic_scout_15m_enabled": False,

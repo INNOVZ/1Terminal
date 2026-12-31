@@ -178,6 +178,7 @@ def assess_kinetic_readiness(
     derivatives: DerivativesSnapshot | None,
     *,
     is_btc_cascade: bool = False,
+    withhold_momentum_emerging_direct: bool = False,
 ) -> KineticAssessment:
     """Classify a verified 5/5 opportunity into `ON_RADAR` (kinetic) vs `WATCHLIST_COIL` (staging)."""
     va6 = compute_va6_ratio(closed_1h)
@@ -186,6 +187,17 @@ def assess_kinetic_readiness(
 
     if not closed_1h:
         return KineticAssessment(False, "WATCHLIST_COIL", va6, "missing_1h_history")
+
+    if (
+        withhold_momentum_emerging_direct
+        and opp.setup_label is SetupLabel.MOMENTUM_EMERGING_LONG
+    ):
+        return KineticAssessment(
+            False,
+            "WATCHLIST_COIL",
+            va6,
+            f"momentum_emerging_direct_withheld_to_watchlist(va6={va6})",
+        )
 
     rat_text = " | ".join(opp.rationale or ())
     is_wait_dip = (

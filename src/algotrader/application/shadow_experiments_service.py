@@ -188,7 +188,7 @@ class ShadowExperimentsService:
                 inserted += 1
         return inserted
 
-    def _recent_cap6_tail_symbols(
+    def recent_cap6_tail_symbols(
         self,
         *,
         now: datetime,
@@ -255,8 +255,11 @@ class ShadowExperimentsService:
         }
         if stage2_regime_tail_shadow:
             counts["stage2_regime_tail_seat"] = 0
-            recent_cap6 = self._recent_cap6_tail_symbols(now=ref_now)
-            tail_payload = apply_cap6_cooldown(stage2_regime_tail_shadow, recent_cap6)
+            if stage2_regime_tail_shadow.get("cap6_promoted_live") is True:
+                tail_payload = dict(stage2_regime_tail_shadow)
+            else:
+                recent_cap6 = self.recent_cap6_tail_symbols(now=ref_now)
+                tail_payload = apply_cap6_cooldown(stage2_regime_tail_shadow, recent_cap6)
             challenger = tail_payload.get("regime_challenger")
             challenger_sym = (
                 str(challenger.get("symbol") or "*")
@@ -790,6 +793,8 @@ class ShadowExperimentsService:
             "cap6_nominated": 0,
             "cap6_replaces_uncapped_count": 0,
             "cap6_cooldown_skipped_sum": 0,
+            "cap6_promoted_live_count": 0,
+            "cap6_qualified_live_count": 0,
             "tail_qualified_live_count": 0,
             "by_regime": {},
         }
@@ -904,6 +909,10 @@ class ShadowExperimentsService:
                 stage2_tail_stats["cap6_cooldown_skipped_sum"] += int(
                     payload.get("cap6_cooldown_skipped_count") or 0
                 )
+                if payload.get("cap6_promoted_live"):
+                    stage2_tail_stats["cap6_promoted_live_count"] += 1
+                if payload.get("cap6_qualified_live"):
+                    stage2_tail_stats["cap6_qualified_live_count"] += 1
                 tail_obj = payload.get("discretionary_tail")
                 if isinstance(tail_obj, dict) and tail_obj.get("qualified_live"):
                     stage2_tail_stats["tail_qualified_live_count"] += 1

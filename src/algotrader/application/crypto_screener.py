@@ -254,12 +254,14 @@ class CryptoOpportunityScreener:
         early_recovery_policy: EarlyRecoveryPolicy | None = None,
         recovery_clock: Callable[[Instrument | None], Awaitable[datetime]] | None = None,
         coil_trigger_context: dict[str, tuple[Sequence[Candle], SpotLeadEvidence | None, Decimal]] | None = None,
+        stage2_cap6_cooldown_symbols: frozenset[str] = frozenset(),
     ) -> None:
         self._continuation_context = continuation_context
         self._continuation_current: dict[str, dict[str, Any]] = {}
         self._early_recovery_policy = early_recovery_policy or DEFAULT_EARLY_RECOVERY_POLICY
         self._recovery_clock = recovery_clock
         self._coil_trigger_context = coil_trigger_context or {}
+        self._stage2_cap6_cooldown_symbols: frozenset[str] = frozenset(stage2_cap6_cooldown_symbols)
         self._recovery_decision_at: dict[str, datetime] = {}
         self._recovery_ready_scores: dict[str, Decimal] = {}
         self._active_top10_gainers: frozenset[str] = frozenset()
@@ -1023,7 +1025,56 @@ class CryptoOpportunityScreener:
                     top10_symbols=effective_top10_gainers,
                     probe_limit=capacity.probe_limit,
                     reference_at=scan_started_at,
+                    cap6_cooldown_symbols=self._stage2_cap6_cooldown_symbols,
                 )
+                shadow_tail = self.last_stage2_regime_tail_shadow
+                if (
+                    self._settings.stage2_cap6_tail_seat_enabled
+                    and shadow_tail is not None
+                    and shadow_tail.get("saturated") is True
+                ):
+                    tail_obj = shadow_tail.get("discretionary_tail")
+                    cap6_obj = shadow_tail.get("regime_challenger_cap6")
+                    tail_sym = tail_obj.get("symbol") if isinstance(tail_obj, dict) else None
+                    cap6_sym = cap6_obj.get("symbol") if isinstance(cap6_obj, dict) else None
+                    selected_by_sym = {inst.id.symbol: inst for inst in selected_instruments}
+                    current_probe_syms = {inst.id.symbol for inst in stage2_probes}
+                    if (
+                        isinstance(tail_sym, str)
+                        and isinstance(cap6_obj, dict)
+                        and isinstance(cap6_sym, str)
+                        and tail_sym in current_probe_syms
+                        and tail_sym not in protected_probe_syms
+                        and cap6_sym in selected_by_sym
+                        and cap6_sym not in current_probe_syms
+                        and cap6_sym not in shortlisted_symbols
+                    ):
+                        cap6_inst = selected_by_sym[cap6_sym]
+                        stage2_probes = [
+                            cap6_inst if inst.id.symbol == tail_sym else inst
+                            for inst in stage2_probes
+                        ]
+                        probe_overflow_symbols = (probe_overflow_symbols - {cap6_sym}) | {tail_sym}
+                        shadow_tail["cap6_promoted_live"] = True
+                        shadow_tail["cap6_promoted_symbol"] = cap6_sym
+                        shadow_tail["cap6_displaced_tail_symbol"] = tail_sym
+                        shadow_tail["cap6_qualified_live"] = False
+                        shadow_tail["zero_live_admission_impact"] = False
+                        self._note(
+                            cap6_sym,
+                            "stage2_cap6_tail_allocation",
+                            "promoted_live_seat",
+                            displaced=tail_sym,
+                            btc_regime=shadow_tail.get("btc_regime"),
+                            rs6_pp=cap6_obj.get("rs6_pp"),
+                            abs_6h_pct=cap6_obj.get("abs_6h_pct"),
+                        )
+                        self._note(
+                            tail_sym,
+                            "stage2_cap6_tail_allocation",
+                            "displaced_by_cap6",
+                            promoted=cap6_sym,
+                        )
         self.scan_counts["stage2_probes"] = len(stage2_probes)
         self.scan_counts["stage2_rollover_admitted"] = (
             max(0, len(stage2_probes) - DISCOVERY_PROBE_LIMIT) if capacity.rollover_slots else 0
@@ -1840,6 +1891,10 @@ class CryptoOpportunityScreener:
         tail = shadow.get("discretionary_tail")
         if isinstance(tail, dict) and isinstance(tail.get("symbol"), str):
             tail["qualified_live"] = tail["symbol"] in published_syms
+        if shadow.get("cap6_promoted_live") is True and isinstance(
+            shadow.get("cap6_promoted_symbol"), str
+        ):
+            shadow["cap6_qualified_live"] = shadow["cap6_promoted_symbol"] in published_syms
         self._note("*", "stage2_regime_tail_shadow", "evaluated", **shadow)
 
     async def evaluate_symbol_inspection(
@@ -2587,8 +2642,19 @@ class CryptoOpportunityScreener:
             and derivatives is not None
         ):
             kin = assess_kinetic_readiness(
-                accum_opp, closed_1h, derivatives, is_btc_cascade=is_btc_cascade
+                accum_opp,
+                closed_1h,
+                derivatives,
+                is_btc_cascade=is_btc_cascade,
+                withhold_momentum_emerging_direct=self._settings.momentum_emerging_direct_withhold_enabled,
             )
+            if kin.reason.startswith("momentum_emerging_direct_withheld_to_watchlist"):
+                self._note(
+                    inst.id.symbol,
+                    "momentum_emerging_direct_withhold",
+                    "routed_to_watchlist",
+                    va6_ratio=str(kin.va6_ratio),
+                )
             accum_opp = replace(
                 accum_opp,
                 publication_lane=kin.target_lane,

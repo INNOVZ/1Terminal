@@ -883,6 +883,16 @@ async def _do_crypto_screen_locked(
         screener_mode = ScreenerMode(mode.lower())
 
         futures = runtime.futures_market
+        cap6_cooldown_syms: frozenset[str] = frozenset()
+        if getattr(settings, "stage2_cap6_tail_seat_enabled", False) is True:
+            with contextlib.suppress(Exception):
+                cap6_cooldown_syms = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _get_shadow_experiments_service(runtime).recent_cap6_tail_symbols,
+                        now=datetime.now(UTC),
+                    ),
+                    timeout=0.5,
+                )
         run = await runtime.run_crypto_scan(
             settings=settings,
             min_score=Decimal(str(min_score)),
@@ -890,6 +900,7 @@ async def _do_crypto_screen_locked(
             mode=screener_mode,
             top_n=None,
             feature_contract="discovery_v2",
+            stage2_cap6_cooldown_symbols=cap6_cooldown_syms,
         )
         opportunities = run.opportunities
         counts = run.counts or {}

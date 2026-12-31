@@ -803,6 +803,9 @@ class AutoWatchEpisode:
             "target_2": float(act["target_2"]) if act.get("target_2") is not None else None,
             "target_3": float(act["target_3"]) if act.get("target_3") is not None else None,
         }
+        if act.get("activation_route") is not None:
+            out["activation_route"] = str(act["activation_route"])
+            out["g2_verified"] = bool(act.get("g2_verified"))
         act_sig = _to_dec(act.get("signal_price"))
         if act_sig is not None and act_sig > 0 and observed_price is not None and observed_price > 0:
             act_ret = directional_return_pct(

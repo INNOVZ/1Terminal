@@ -1820,20 +1820,35 @@ class AutoWatchlistService:
                 return None
             return extract_leadership_flow_score(lf)
 
+        def _is_fresh_lf_laggard(item: dict[str, Any]) -> bool:
+            lf = item.get("leadership_flow")
+            if not isinstance(lf, Mapping):
+                return False
+            if not is_leadership_flow_fresh(lf, ref_now, max_age_hours=6.0):
+                return False
+            tier = str(lf.get("tier") or "").upper().strip()
+            if tier == "LAGGARD":
+                return True
+            score_val = extract_leadership_flow_score(lf)
+            return score_val is not None and score_val < 45.0
+
         def _watchlist_card_sort_key(
             item: dict[str, Any],
-        ) -> tuple[int, int, int, float, float, float, str]:
+        ) -> tuple[int, int, int, int, float, float, float, str]:
             readiness = item["watchlist_readiness"]
             stage_rank = 0 if readiness.get("watch_stage") in ("ARMED_G2_CONFIRMATION", "ON_RADAR") else 1
             att = str(readiness.get("attention") or "AWAITING_FRESH_BOOK")
             att_rank = ATTENTION_RANK.get(att, 9)
+            # Sort low-flow LAGGARD (<45) cards below LEADER/STRONG/NEUTRAL within the same attention tier
+            # without hiding or removing them from Watchlist or Scout eligibility.
+            lf_laggard_rank = 1 if _is_fresh_lf_laggard(item) else 0
             lf_score = _fresh_lf_score(item)
             has_lf = 0 if lf_score is not None else 1
             neg_lf = -lf_score if lf_score is not None else 0.0
             use_ask_dist = att in ("NEAR_VIABLE_TRIGGER", "AWAITING_PULLBACK")
             distance = readiness.get("ask_dist_to_trigger_pct") if use_ask_dist else item.get("dist_to_trigger_pct")
             magnitude = abs(float(distance)) if isinstance(distance, (float, int)) else float("inf")
-            return stage_rank, att_rank, has_lf, neg_lf, magnitude, -float(item.get("score") or 0), item["symbol"]
+            return stage_rank, att_rank, lf_laggard_rank, has_lf, neg_lf, magnitude, -float(item.get("score") or 0), item["symbol"]
 
         watchlist_dicts.sort(key=_watchlist_card_sort_key)
         on_radar_dicts = [
