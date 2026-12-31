@@ -34,6 +34,7 @@ class ScreeningRun:
     stage1_candles_1h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage1_candles_4h: dict[str, tuple[Candle, ...]] = field(default_factory=dict)
     stage2_regime_tail_shadow: dict[str, Any] | None = None
+    leadership_flow_shadow: dict[str, Any] | None = None
     scan_long_gate_audit: dict[str, dict[str, Any]] = field(default_factory=dict)
     capture_started_at: datetime | None = None
     capture_completed_at: datetime | None = None
@@ -109,11 +110,25 @@ class Runtime:
                     elif interval_arg == "4h" and len(bars) > len(stage1_candles_4h.get(sym_arg, ())):
                         stage1_candles_4h[sym_arg] = bars
         stage2_regime_tail_shadow: dict[str, Any] | None = None
+        leadership_flow_shadow: dict[str, Any] | None = None
         for dec in reversed(captured.record.decisions):
-            if dec.get("stage") == "stage2_regime_tail_shadow" and dec.get("reason") == "evaluated":
+            if (
+                stage2_regime_tail_shadow is None
+                and dec.get("stage") == "stage2_regime_tail_shadow"
+                and dec.get("reason") == "evaluated"
+            ):
                 stage2_regime_tail_shadow = {
                     k: v for k, v in dec.items() if k not in ("symbol", "stage", "reason")
                 }
+            elif (
+                leadership_flow_shadow is None
+                and dec.get("stage") == "leadership_flow_shadow"
+                and dec.get("reason") == "evaluated"
+            ):
+                leadership_flow_shadow = {
+                    k: v for k, v in dec.items() if k not in ("symbol", "stage", "reason")
+                }
+            if stage2_regime_tail_shadow is not None and leadership_flow_shadow is not None:
                 break
         scan_long_gate_audit = extract_scan_long_gate_audit(
             captured.record.decisions,
@@ -127,6 +142,7 @@ class Runtime:
             stage1_candles_1h=stage1_candles_1h,
             stage1_candles_4h=stage1_candles_4h,
             stage2_regime_tail_shadow=stage2_regime_tail_shadow,
+            leadership_flow_shadow=leadership_flow_shadow,
             scan_long_gate_audit=scan_long_gate_audit,
             capture_started_at=captured.record.started_at,
             capture_completed_at=captured.record.completed_at,

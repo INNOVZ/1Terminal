@@ -102,6 +102,13 @@ from algotrader.domain.leadership_flow import (
     SmartMoneyPositioning,
     compute_leadership_flow,
     extract_leadership_flow_score,
+    is_leadership_flow_fresh,
+)
+from algotrader.domain.lift_evaluation import (
+    FRICTION_24_BPS,
+    FRICTION_50_BPS,
+    MIN_EARLY_CATCH_NET_RR,
+    compute_ask_net_rr_t1,
 )
 from algotrader.domain.liquidity import SymbolLiquidityMetrics, compute_ili_ranks
 from algotrader.domain.models import (
@@ -285,6 +292,7 @@ class CryptoOpportunityScreener:
         self._emerging_symbols: set[str] = set()
         self.last_stage2_regime_tail_shadow: dict[str, Any] | None = None
         self.last_leadership_flow_shadow: dict[str, Any] | None = None
+        self._stage2_enriched_symbols: frozenset[str] = frozenset()
 
     def _note(self, symbol: str, stage: str, reason: str, **details: object) -> None:
         if self._journal is not None:
@@ -1081,6 +1089,7 @@ class CryptoOpportunityScreener:
         )
         self.scan_counts["stage2_unused_budget"] = capacity.budget - len(stage2_shortlist) - len(stage2_probes)
         admitted = shortlisted_symbols | {inst.id.symbol for inst in stage2_probes}
+        self._stage2_enriched_symbols = frozenset(admitted)
         for cached_symbol in list(candle_cache):
             if cached_symbol not in admitted:
                 candle_cache.pop(cached_symbol, None)
@@ -1796,46 +1805,121 @@ class CryptoOpportunityScreener:
                 selected = d_shorts[:effective_top_n]
             return selected, d_longs, d_shorts, w_longs
 
-        final_opps, deduped_longs, deduped_shorts, _ = _curate_pool(
+        final_opps, deduped_longs, deduped_shorts, final_wl = _curate_pool(
             opportunities, rank_by_flow=use_flow_ranking
         )
         # Always persist a complete, deterministic per-scan shadow comparison on the exact same
-        # qualified pool & desk caps (including displaced/promoted candidates & bracket context).
+        # qualified pool & desk caps (including displaced/promoted candidates, ranks & ask room).
         if opportunities:
-            shadow_opps, _, _, _ = _curate_pool(
+            shadow_opps, sh_longs, sh_shorts, shadow_wl = _curate_pool(
                 opportunities, rank_by_flow=not use_flow_ranking
             )
             legacy_sel = shadow_opps if use_flow_ranking else final_opps
             flow_sel = final_opps if use_flow_ranking else shadow_opps
+            leg_longs = sh_longs if use_flow_ranking else deduped_longs
+            leg_shorts = sh_shorts if use_flow_ranking else deduped_shorts
+            leg_wl = shadow_wl if use_flow_ranking else final_wl
+            fl_longs = deduped_longs if use_flow_ranking else sh_longs
+            fl_shorts = deduped_shorts if use_flow_ranking else sh_shorts
+            fl_wl = final_wl if use_flow_ranking else shadow_wl
+
+            legacy_radar_pool = sorted(
+                [o for o in (*leg_longs, *leg_shorts) if o.publication_lane != "WATCHLIST_COIL"],
+                key=_legacy_conviction,
+                reverse=True,
+            )
+            flow_radar_pool = sorted(
+                [o for o in (*fl_longs, *fl_shorts) if o.publication_lane != "WATCHLIST_COIL"],
+                key=_flow_conviction_key,
+                reverse=True,
+            )
+            legacy_radar_ranks = {
+                o.instrument.id.symbol: idx for idx, o in enumerate(legacy_radar_pool, start=1)
+            }
+            flow_radar_ranks = {
+                o.instrument.id.symbol: idx for idx, o in enumerate(flow_radar_pool, start=1)
+            }
+            legacy_wl_ranks = {
+                o.instrument.id.symbol: idx for idx, o in enumerate(leg_wl, start=1)
+            }
+            flow_wl_ranks = {
+                o.instrument.id.symbol: idx for idx, o in enumerate(fl_wl, start=1)
+            }
+
             legacy_radar = [o.instrument.id.symbol for o in legacy_sel if o.publication_lane != "WATCHLIST_COIL"]
             flow_radar = [o.instrument.id.symbol for o in flow_sel if o.publication_lane != "WATCHLIST_COIL"]
             legacy_wl = [o.instrument.id.symbol for o in legacy_sel if o.publication_lane == "WATCHLIST_COIL"]
             flow_wl = [o.instrument.id.symbol for o in flow_sel if o.publication_lane == "WATCHLIST_COIL"]
-            shadow_candidates = [
-                {
-                    "symbol": o.instrument.id.symbol,
-                    "direction": o.direction.value,
-                    "lane": o.publication_lane,
-                    "setup_label": o.setup_label.value,
-                    "static_score": float(o.score),
-                    "legacy_conviction": round(_legacy_conviction(o), 2),
-                    "flow_score": extract_leadership_flow_score(o.leadership_flow),
-                    "flow_tier": (o.leadership_flow or {}).get("tier"),
-                    "rs6_pp": (o.leadership_flow or {}).get("rs6_pp"),
-                    "va1": (o.leadership_flow or {}).get("va1"),
-                    "va6": (o.leadership_flow or {}).get("va6"),
-                    "sources": list((o.leadership_flow or {}).get("sources") or ()),
-                    "computed_at": (o.leadership_flow or {}).get("computed_at"),
-                    "entry": str(o.suggested_entry),
-                    "stop": str(o.suggested_stop),
-                    "target_1": str(o.suggested_targets[0]) if o.suggested_targets else None,
-                }
-                for o in opportunities
-            ]
+            legacy_sel_syms = {o.instrument.id.symbol for o in legacy_sel}
+            flow_sel_syms = {o.instrument.id.symbol for o in flow_sel}
+
+            shadow_candidates: list[dict[str, Any]] = []
+            for o in opportunities:
+                sym = o.instrument.id.symbol
+                is_wl = o.publication_lane == "WATCHLIST_COIL"
+                route = "WATCHLIST_COIL" if is_wl else "DIRECT_CORE"
+                q_lf = quotes_by_symbol.get(sym)
+                ask_dec = (
+                    q_lf.ask
+                    if (q_lf is not None and q_lf.is_valid_book and q_lf.ask > ZERO)
+                    else None
+                )
+                t1_dec = o.suggested_targets[0] if len(o.suggested_targets) >= 1 else None
+                t2_dec = o.suggested_targets[1] if len(o.suggested_targets) >= 2 else None
+                rr_24 = compute_ask_net_rr_t1(
+                    ask=ask_dec,
+                    stop=o.suggested_stop,
+                    target_1=t1_dec,
+                    direction=o.direction.value,
+                    friction_rate=FRICTION_24_BPS,
+                )
+                rr_50 = compute_ask_net_rr_t1(
+                    ask=ask_dec,
+                    stop=o.suggested_stop,
+                    target_1=t1_dec,
+                    direction=o.direction.value,
+                    friction_rate=FRICTION_50_BPS,
+                )
+                shadow_candidates.append(
+                    {
+                        "symbol": sym,
+                        "direction": o.direction.value,
+                        "lane": o.publication_lane,
+                        "route": route,
+                        "setup_label": o.setup_label.value,
+                        "static_score": float(o.score),
+                        "legacy_conviction": round(_legacy_conviction(o), 2),
+                        "legacy_rank": legacy_wl_ranks.get(sym) if is_wl else legacy_radar_ranks.get(sym),
+                        "flow_rank": flow_wl_ranks.get(sym) if is_wl else flow_radar_ranks.get(sym),
+                        "selected_legacy": sym in legacy_sel_syms,
+                        "selected_flow": sym in flow_sel_syms,
+                        "flow_score": extract_leadership_flow_score(o.leadership_flow),
+                        "flow_tier": (o.leadership_flow or {}).get("tier"),
+                        "flow_fresh": is_leadership_flow_fresh(
+                            o.leadership_flow, lf_reference_at, max_age_hours=6.0
+                        ),
+                        "rs6_pp": (o.leadership_flow or {}).get("rs6_pp"),
+                        "va1": (o.leadership_flow or {}).get("va1"),
+                        "va6": (o.leadership_flow or {}).get("va6"),
+                        "sources": list((o.leadership_flow or {}).get("sources") or ()),
+                        "computed_at": (o.leadership_flow or {}).get("computed_at"),
+                        "ask": str(ask_dec) if ask_dec is not None else None,
+                        "spread_bps": float(q_lf.spread_bps) if (q_lf is not None and q_lf.is_valid_book) else None,
+                        "entry": str(o.suggested_entry),
+                        "stop": str(o.suggested_stop),
+                        "target_1": str(t1_dec) if t1_dec is not None else None,
+                        "target_2": str(t2_dec) if t2_dec is not None else None,
+                        "net_rr_t1_24bps": float(rr_24) if rr_24 is not None else None,
+                        "net_rr_t1_50bps": float(rr_50) if rr_50 is not None else None,
+                        "has_1_25r_t1_room_24bps": bool(rr_24 is not None and rr_24 >= MIN_EARLY_CATCH_NET_RR),
+                    }
+                )
             self.last_leadership_flow_shadow = {
                 "evaluated_at": lf_reference_at.isoformat(),
                 "ranking_mode": "active" if use_flow_ranking else "shadow",
                 "qualified_pool_size": len(opportunities),
+                "radar_cap": effective_top_n,
+                "watchlist_cap": 16,
                 "legacy_radar": legacy_radar,
                 "flow_radar": flow_radar,
                 "would_promote_radar": [s for s in flow_radar if s not in set(legacy_radar)],
@@ -1845,6 +1929,9 @@ class CryptoOpportunityScreener:
                 "would_promote_watchlist": [s for s in flow_wl if s not in set(legacy_wl)],
                 "would_displace_watchlist": [s for s in legacy_wl if s not in set(flow_wl)],
                 "order_changed": (legacy_radar != flow_radar) or (legacy_wl != flow_wl),
+                "membership_changed": (
+                    set(legacy_radar) != set(flow_radar) or set(legacy_wl) != set(flow_wl)
+                ),
                 "candidates": shadow_candidates,
             }
             self._note(
@@ -1882,19 +1969,63 @@ class CryptoOpportunityScreener:
         return final_opps
 
     def _finalize_stage2_regime_tail_shadow(
-        self, final_opps: Sequence[CryptoOpportunity]
+        self,
+        final_opps: Sequence[CryptoOpportunity],
+        *,
+        enriched_symbols: frozenset[str] | None = None,
     ) -> None:
         shadow = self.last_stage2_regime_tail_shadow
         if shadow is None:
             return
         published_syms = frozenset(opp.instrument.id.symbol for opp in final_opps)
+        enriched: set[str] = set(
+            self._stage2_enriched_symbols if enriched_symbols is None else enriched_symbols
+        )
         tail = shadow.get("discretionary_tail")
-        if isinstance(tail, dict) and isinstance(tail.get("symbol"), str):
-            tail["qualified_live"] = tail["symbol"] in published_syms
-        if shadow.get("cap6_promoted_live") is True and isinstance(
-            shadow.get("cap6_promoted_symbol"), str
+        tail_sym = tail.get("symbol") if isinstance(tail, dict) and isinstance(tail.get("symbol"), str) else None
+        cap6_promoted = shadow.get("cap6_promoted_live") is True
+        cap6_sym = (
+            shadow.get("cap6_promoted_symbol")
+            if cap6_promoted and isinstance(shadow.get("cap6_promoted_symbol"), str)
+            else None
+        )
+        if cap6_sym is not None:
+            enriched.add(cap6_sym)
+        elif not enriched and tail_sym is not None:
+            # Standalone unit call without scan() population: live tail was enriched when not displaced.
+            enriched.add(tail_sym)
+
+        for arm_key in (
+            "discretionary_tail",
+            "regime_challenger",
+            "regime_challenger_cap6",
+            "leadership_challenger_cap6",
+            "rotation_control",
+            "rotation_control_cap6",
         ):
-            shadow["cap6_qualified_live"] = shadow["cap6_promoted_symbol"] in published_syms
+            arm_obj = shadow.get(arm_key)
+            if not isinstance(arm_obj, dict) or not isinstance(arm_obj.get("symbol"), str):
+                continue
+            sym = arm_obj["symbol"]
+            if sym in enriched:
+                is_pub = sym in published_syms
+                arm_obj["enriched_in_stage2"] = True
+                arm_obj["qualified_live"] = is_pub
+                arm_obj["qualification_status"] = "qualified" if is_pub else "not_qualified"
+            else:
+                # Never mark an un-enriched/displaced candidate as failed qualification.
+                arm_obj["enriched_in_stage2"] = False
+                arm_obj["qualification_status"] = "unknown"
+                if arm_key == "discretionary_tail":
+                    arm_obj["qualified_live"] = False
+
+        if cap6_sym is not None:
+            cap6_pub = cap6_sym in published_syms
+            shadow["cap6_qualified_live"] = cap6_pub
+            shadow["cap6_qualification_status"] = "qualified" if cap6_pub else "not_qualified"
+            shadow["displaced_tail_qualification_status"] = (
+                tail.get("qualification_status", "unknown") if isinstance(tail, dict) else "unknown"
+            )
         self._note("*", "stage2_regime_tail_shadow", "evaluated", **shadow)
 
     async def evaluate_symbol_inspection(

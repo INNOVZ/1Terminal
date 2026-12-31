@@ -815,6 +815,7 @@ async def _flush_core_shadow_observations(job: dict[str, Any]) -> None:
                 blocked_radar_pairs=job["blocked_radar_pairs"],
                 all_verified_longs=job["all_verified_longs"],
                 stage2_regime_tail_shadow=job.get("stage2_regime_tail_shadow"),
+                leadership_flow_shadow=job.get("leadership_flow_shadow"),
                 dropped_watchlist_coils=job.get("dropped_watchlist_coils") or (),
             ),
             timeout=1.0,
@@ -1511,6 +1512,7 @@ async def _do_crypto_screen_locked(
                         "dropped_watchlist_coils": list(dropped_watchlist_coils),
                         "stage1_candles_1h": dict(getattr(run, "stage1_candles_1h", None) or {}),
                         "stage2_regime_tail_shadow": getattr(run, "stage2_regime_tail_shadow", None),
+                        "leadership_flow_shadow": getattr(run, "leadership_flow_shadow", None),
                         "blocked_radar_pairs": dict(blocked_radar_pairs),
                         "all_verified_longs": [
                             o for o in opps_list

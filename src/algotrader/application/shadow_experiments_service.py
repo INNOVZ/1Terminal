@@ -229,6 +229,7 @@ class ShadowExperimentsService:
         blocked_radar_pairs: Mapping[tuple[str, str], str] | None = None,
         all_verified_longs: Sequence[Mapping[str, Any]] = (),
         stage2_regime_tail_shadow: Mapping[str, Any] | None = None,
+        leadership_flow_shadow: Mapping[str, Any] | None = None,
         dropped_watchlist_coils: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, int]:
         """Record zero-extra-API-call shadow receipts AFTER releasing the live scan lock."""
@@ -277,6 +278,21 @@ class ShadowExperimentsService:
                 recorded_at=ref_now,
             ):
                 counts["stage2_regime_tail_seat"] += 1
+
+        if leadership_flow_shadow:
+            counts["leadership_flow_entry_order"] = 0
+            lf_payload = dict(leadership_flow_shadow)
+            if self.record_receipt(
+                experiment="leadership_flow_entry_order",
+                episode_id=f"lf_entry:{scan_id}",
+                scan_id=scan_id,
+                symbol="*",
+                origin_lane="FINALIST_POOL",
+                setup_label=str(lf_payload.get("ranking_mode") or "shadow"),
+                payload=lf_payload,
+                recorded_at=ref_now,
+            ):
+                counts["leadership_flow_entry_order"] += 1
 
         ep_by_sym_dir: dict[tuple[str, str], AutoWatchEpisode] = {}
         hard_inv_by_sym: dict[str, AutoWatchEpisode] = {}
@@ -796,7 +812,19 @@ class ShadowExperimentsService:
             "cap6_promoted_live_count": 0,
             "cap6_qualified_live_count": 0,
             "tail_qualified_live_count": 0,
+            "tail_unknown_not_enriched_count": 0,
+            "leadership_cap6_nominated": 0,
+            "leadership_replaces_cap6_count": 0,
+            "btc_weak_neg_abs_filtered_sum": 0,
             "by_regime": {},
+        }
+        lf_entry_stats: dict[str, Any] = {
+            "scans": 0,
+            "reordered_scans": 0,
+            "membership_changed_scans": 0,
+            "candidates_total": 0,
+            "candidates_with_1_25r_room_24bps": 0,
+            "by_route": {},
         }
         direct_me_stats: dict[str, int] = {"enrolled": 0, "would_withhold": 0, "would_keep": 0}
         direct_btc_stats: dict[str, int] = {
@@ -914,10 +942,37 @@ class ShadowExperimentsService:
                 if payload.get("cap6_qualified_live"):
                     stage2_tail_stats["cap6_qualified_live_count"] += 1
                 tail_obj = payload.get("discretionary_tail")
-                if isinstance(tail_obj, dict) and tail_obj.get("qualified_live"):
-                    stage2_tail_stats["tail_qualified_live_count"] += 1
+                if isinstance(tail_obj, dict):
+                    if tail_obj.get("qualified_live"):
+                        stage2_tail_stats["tail_qualified_live_count"] += 1
+                    if tail_obj.get("qualification_status") == "unknown":
+                        stage2_tail_stats["tail_unknown_not_enriched_count"] += 1
+                lead_obj = payload.get("leadership_challenger_cap6")
+                if isinstance(lead_obj, dict) and lead_obj.get("symbol"):
+                    stage2_tail_stats["leadership_cap6_nominated"] += 1
+                    if lead_obj.get("replaces_cap6_pick"):
+                        stage2_tail_stats["leadership_replaces_cap6_count"] += 1
+                stage2_tail_stats["btc_weak_neg_abs_filtered_sum"] += int(
+                    payload.get("btc_weak_neg_abs_filtered_count") or 0
+                )
                 reg = str(payload.get("btc_regime") or "UNKNOWN")
                 stage2_tail_stats["by_regime"][reg] = int(stage2_tail_stats["by_regime"].get(reg, 0)) + 1
+            elif exp == "leadership_flow_entry_order":
+                lf_entry_stats["scans"] += 1
+                if payload.get("order_changed"):
+                    lf_entry_stats["reordered_scans"] += 1
+                if payload.get("membership_changed"):
+                    lf_entry_stats["membership_changed_scans"] += 1
+                cands = payload.get("candidates")
+                if isinstance(cands, list):
+                    for cand in cands:
+                        if not isinstance(cand, Mapping):
+                            continue
+                        lf_entry_stats["candidates_total"] += 1
+                        if cand.get("has_1_25r_t1_room_24bps"):
+                            lf_entry_stats["candidates_with_1_25r_room_24bps"] += 1
+                        rt = str(cand.get("route") or cand.get("lane") or "DIRECT_CORE")
+                        lf_entry_stats["by_route"][rt] = int(lf_entry_stats["by_route"].get(rt, 0)) + 1
             elif exp == "direct_me_withhold":
                 direct_me_stats["enrolled"] += 1
                 if payload.get("would_withhold"):
@@ -985,6 +1040,7 @@ class ShadowExperimentsService:
             "post_eviction_requalification_shadow": dict(requal_stats),
             "g2_first_cross_probe_shadow": dict(first_cross_stats),
             "stage2_regime_tail_seat_shadow": stage2_tail_stats,
+            "leadership_flow_entry_order_shadow": lf_entry_stats,
             "direct_me_withhold_shadow": direct_me_stats,
             "direct_btc_weak_withhold_shadow": direct_btc_stats,
             "bel_high_va6_staged_coil_shadow": bel_coil_stats,
