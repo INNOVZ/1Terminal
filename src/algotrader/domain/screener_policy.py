@@ -264,6 +264,8 @@ def publication_rejection_reasons(
             if not high_oi_override and not emerging_override and not staged_coil_override:
                 reasons.append("checklist_consensus_below_5_of_5")
     if opportunity.direction is Direction.SHORT:
+        if opportunity.setup_label is SetupLabel.VCP_DISTRIBUTION_SHORT:
+            reasons.append("vcp_distribution_short_withheld")
         if opportunity.risk_reward_ratio < Decimal("1.50"):
             reasons.append("reward_risk_floor")
     elif has_verified_coil_graduation(opportunity):

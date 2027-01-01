@@ -142,3 +142,45 @@ async def test_invalid_execution_prices_cannot_publish_through_screen(settings, 
     screener = CryptoOpportunityScreener(settings, macro_provider=macro)
     monkeypatch.setattr(screener, "_evaluate_single", AsyncMock(return_value=[opportunity]))
     assert await screener.screen(market, min_score=Decimal("10"), enforce_quality=enforce_quality) == []
+
+
+@pytest.mark.parametrize(
+    ("setup_label", "expected_rejected"),
+    [
+        (SetupLabel.VCP_DISTRIBUTION_SHORT, True),
+        (SetupLabel.UTAD_DIVERGENCE_SHORT, False),
+        (SetupLabel.EXHAUSTION_REVERSAL_SHORT, False),
+        (SetupLabel.DISTRIBUTION_SHORT, False),
+    ],
+)
+async def test_vcp_distribution_short_is_withheld_from_publication_while_other_shorts_pass(
+    settings: Any, monkeypatch: Any, setup_label: SetupLabel, expected_rejected: bool
+) -> None:
+    from algotrader.domain.screener_policy import publication_rejection_reasons
+
+    opportunity = replace(_opportunity(Direction.SHORT), setup_label=setup_label)
+    reasons = publication_rejection_reasons(opportunity)
+    assert ("vcp_distribution_short_withheld" in reasons) is expected_rejected
+
+    market = SimpleNamespace(
+        instruments=AsyncMock(return_value=[opportunity.instrument]),
+        quotes=AsyncMock(
+            return_value=[
+                Quote(
+                    opportunity.instrument.id,
+                    Decimal("99.95"),
+                    Decimal("100.05"),
+                    Decimal("100"),
+                    Decimal("5000000"),
+                )
+            ]
+        ),
+    )
+    macro = SimpleNamespace(
+        get_context=AsyncMock(return_value=SimpleNamespace(narrative=lambda: "neutral", coi_score=None))
+    )
+    screener = CryptoOpportunityScreener(settings, macro_provider=macro)
+    monkeypatch.setattr(screener, "_evaluate_single", AsyncMock(return_value=[opportunity]))
+
+    published = await screener.screen(market, min_score=Decimal("10"), enforce_quality=True)
+    assert (len(published) == 0) is expected_rejected
