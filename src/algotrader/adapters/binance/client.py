@@ -87,7 +87,7 @@ class BinanceHttpClient:
         await self._http.aclose()
 
     async def request(
-        self, method: str, path: str, *, params: Mapping[str, Any] | None = None
+        self, method: str, path: str, *, params: Mapping[str, Any] | None = None, retry: bool = True
     ) -> Any:
         if method != "GET" or path not in PUBLIC_PATHS:
             raise ConfigurationError("Screener permits only allowlisted public GET endpoints")
@@ -100,6 +100,8 @@ class BinanceHttpClient:
                 # ALFA v3.7 (P0-4): Pace at the exact UTC minute rollover under a single lock and reset
                 # `_used_weight_1m` so concurrent coroutines never stall a full 60s and time out retention.
                 if path.startswith("/fapi/") and self._used_weight_1m >= 2150:
+                    if not retry:
+                        raise RateLimitError("Shared Binance weight at ceiling")
                     async with self._fapi_weight_lock:
                         if self._used_weight_1m >= 2150:
                             utc_remaining = 60.5 - (time.time() % 60.0)
@@ -110,10 +112,13 @@ class BinanceHttpClient:
                 if path.startswith("/futures/data/"):
                     await self._acquire_futures_data_slot()
                 response = await self._http.get(path, params=params)
-                return self._parse_response(response)
+                # USD-M bookTicker's weight header is unreliable. An optional
+                # low-priority book request must not reset the shared budget.
+                record_weight = retry or path != "/fapi/v1/ticker/bookTicker"
+                return self._parse_response(response, record_weight=record_weight)
             except RateLimitError as exc:
                 rate_attempt += 1
-                if rate_attempt > self._max_rate_limit_retries:
+                if not retry or rate_attempt > self._max_rate_limit_retries:
                     raise
                 venue_delay = exc.retry_after_seconds
                 if venue_delay is not None and math.isfinite(venue_delay) and venue_delay > 0:
@@ -127,13 +132,13 @@ class BinanceHttpClient:
                 await asyncio.sleep(delay + random.uniform(0.01, 0.05))
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 transport_attempt += 1
-                if transport_attempt > self._max_transport_retries:
+                if not retry or transport_attempt > self._max_transport_retries:
                     raise VenueError("Binance public market-data transport failed") from exc
                 await asyncio.sleep(self._transport_backoff_seconds * 2 ** (transport_attempt - 1))
 
-    def _parse_response(self, response: httpx.Response) -> Any:
+    def _parse_response(self, response: httpx.Response, *, record_weight: bool = True) -> Any:
         weight = response.headers.get("x-mbx-used-weight-1m")
-        if weight:
+        if record_weight and weight:
             try:
                 self._used_weight_1m = int(weight)
                 self._weight_updated_at = time.monotonic()

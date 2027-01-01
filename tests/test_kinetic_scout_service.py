@@ -281,6 +281,7 @@ async def test_scout_stays_within_rate_budget_and_handles_degraded_derivatives_f
             _env_file=None, kinetic_ignition_v33_enabled=True, kinetic_scout_15m_enabled=True,
             scout_h1_evidence_capture_enabled=True,
             st2_v3_shadow_enabled=base_v3_enabled,
+            st2_entry_shadow_enabled=base_v3_enabled,
         ),
         market=mkt,
         derivatives=mkt,

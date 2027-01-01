@@ -30,6 +30,7 @@ from algotrader.application.radar_service import reconcile_radar_cohort
 from algotrader.application.ranked_st2_shadow_service import RankedST2ShadowService
 from algotrader.application.scan_recording import screening_configuration, screening_identity
 from algotrader.application.shadow_experiments_service import ShadowExperimentsService
+from algotrader.application.st2_entry_shadow import check_entry
 from algotrader.application.symbol_insights import (
     InsightsBusy,
     SymbolInsights,
@@ -136,6 +137,7 @@ _pbu_watch_lock = asyncio.Lock()
 _pbu_watch_init_lock = threading.Lock()
 _pbu_watch_service: PostBlowoffUnwindWatchService | None = None
 _kinetic_scout_task: asyncio.Task[None] | None = None
+_st2_entry_task: asyncio.Task[None] | None = None
 _kinetic_scout_service: KineticScoutService | None = None
 _telegram_alert_init_lock = threading.Lock()
 _telegram_alert_service: TelegramAlertService | None = None
@@ -193,6 +195,7 @@ def _get_st2_shadow_service(runtime: Runtime | None = None) -> RankedST2ShadowSe
         db_path = raw_db_path if isinstance(raw_db_path, (str, Path)) else load_settings().state_db_path
         _st2_shadow_service = RankedST2ShadowService(
             db_path, base_v3_enabled=getattr(settings, "st2_v3_shadow_enabled", False) is True,
+            entry_shadow_enabled=getattr(settings, "st2_entry_shadow_enabled", False) is True,
         )
     return _st2_shadow_service
 
@@ -2047,6 +2050,42 @@ async def _kinetic_scout_loop() -> None:
             await asyncio.sleep(30.0)
 
 
+async def _st2_entry_tick(runtime: Runtime) -> None:
+    """A low-priority, single-pick check. Never acquires the publication lock."""
+    def can_request() -> bool:
+        return not _scan_execution_lock.locked() and all(client.used_weight_1m < 1800 for client in runtime.clients)
+
+    if not can_request():
+        return
+    service = await asyncio.to_thread(_get_st2_shadow_service, runtime)
+    def clock() -> datetime:
+        return datetime.now(UTC)
+    candidate = await asyncio.to_thread(service.claim_entry_check, clock())
+    if candidate is None:
+        return
+    result = await check_entry(candidate, runtime.futures_market, clock, can_request)
+    await asyncio.to_thread(
+        service.save_entry_check, candidate,
+        result if result is not None else {"status": "unknown_market_budget", "checked_at": clock().isoformat()},
+    )
+
+
+async def _st2_entry_loop(runtime: Runtime) -> None:
+    while True:
+        try:
+            await _st2_entry_tick(runtime)
+        except Exception:
+            logging.getLogger(__name__).exception("ST2 entry shadow tick failed")
+        await asyncio.sleep(10)
+
+
+def start_st2_entry_shadow(runtime: Runtime) -> None:
+    global _st2_entry_task
+    if (runtime.settings.st2_v3_shadow_enabled and runtime.settings.st2_entry_shadow_enabled
+            and (_st2_entry_task is None or _st2_entry_task.done())):
+        _st2_entry_task = asyncio.create_task(_st2_entry_loop(runtime), name="atlas-st2-entry-shadow")
+
+
 def start_screener_cron(interval_hours: int = 1) -> None:
     """Starts the background screener daemon (and 15m kinetic scout / watchlist trigger loop)."""
     global _cron_task, _kinetic_scout_task
@@ -2075,6 +2114,7 @@ def start_screener_cron(interval_hours: int = 1) -> None:
 async def stop_portal() -> None:
     """Cancel scans before closing their shared public-data clients."""
     global _cron_task, _screener_task, _kinetic_scout_task, _kinetic_scout_service
+    global _st2_entry_task, _st2_shadow_service
     global _telegram_alert_service
     global _shared_runtime, _cached_instruments, _short_watch_service, _pbu_watch_service
     global _auto_watchlist_service, _auto_watchlist_backfilled
@@ -2082,13 +2122,15 @@ async def stop_portal() -> None:
     global _episode_roster, _episode_policy_version, _episode_macro_narrative
     global _last_scan_attempted_at, _last_scan_succeeded_at, _last_scan_error
     global _consecutive_scan_failures, _last_manual_refresh_at
-    tasks = [task for task in (_cron_task, _screener_task, _kinetic_scout_task) if task is not None]
+    tasks = [task for task in (_cron_task, _screener_task, _kinetic_scout_task, _st2_entry_task) if task is not None]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     _cron_task = None
     _screener_task = None
     _kinetic_scout_task = None
+    _st2_entry_task = None
+    _st2_shadow_service = None
     _kinetic_scout_service = None
     _short_watch_service = None
     _pbu_watch_service = None

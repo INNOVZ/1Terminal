@@ -35,8 +35,10 @@ from algotrader.application.ranked_st2_observer import (
     RankedST2Observer,
     _is_non_crypto_pegged,
 )
+from algotrader.application.st2_entry_shadow import summarize_entry_shadow, update_entry_grades
 from algotrader.domain.models import AssetClass, Candle, Instrument, Quote, Venue
 from algotrader.domain.scan_observations import ScanRecord
+from algotrader.domain.st2_entry import BAR, MAX_DELAY, first_check
 from algotrader.domain.st2_outcomes import PathKind, grade_st2_path
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 
@@ -183,8 +185,11 @@ def _compute_ret_pct(entry_price: float, price: float) -> float:
 class RankedST2ShadowService:
     """Thread-safe, restart-durable SQLite service for archive-only ST2 v2 paired observation."""
 
-    def __init__(self, db_path: Path | str, *, base_v3_enabled: bool = False) -> None:
+    def __init__(
+        self, db_path: Path | str, *, base_v3_enabled: bool = False, entry_shadow_enabled: bool = False,
+    ) -> None:
         self._base_v3_enabled = base_v3_enabled
+        self._entry_shadow_enabled = base_v3_enabled and entry_shadow_enabled
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = Lock()
@@ -314,6 +319,16 @@ class RankedST2ShadowService:
                 CREATE TABLE IF NOT EXISTS atlas_st2_receipt_coverage (
                     scan_id TEXT PRIMARY KEY,
                     payload_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS atlas_st2_entry_shadow (
+                    scan_id TEXT PRIMARY KEY, slot INTEGER NOT NULL, symbol TEXT NOT NULL,
+                    decision_at TEXT NOT NULL, entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL,
+                    next_check_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting',
+                    pending INTEGER NOT NULL DEFAULT 1, evidence_json TEXT NOT NULL DEFAULT '{}'
                 )
                 """
             )
@@ -814,10 +829,24 @@ class RankedST2ShadowService:
             if record.status == "complete":
                 for arm, pick in {**alerts, **challenger_alerts, **v3_alerts}.items():
                     if arm in (*ALL_ARMS, *BASE_V3_ARMS) and isinstance(pick, dict):
-                        _enroll_research_path(conn, payload, arm, pick)
+                        enrolled = _enroll_research_path(conn, payload, arm, pick)
+                        if enrolled and self._entry_shadow_enabled and arm == BASE_V3_ARMS[0]:
+                            decision = datetime.fromisoformat(payload["decision_at"])
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO atlas_st2_entry_shadow
+                                    (scan_id, slot, symbol, decision_at, entry, stop, target, next_check_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (record.scan_id, payload["slot"], pick["symbol"], decision.isoformat(),
+                                 pick["ask_at_observation"], pick["structural_stop"], pick["target_1_5r"],
+                                 first_check(decision).isoformat()),
+                            )
                 _update_research_paths(conn, archived_1h, payload["market_plus30"], record.completed_at)
+                update_entry_grades(conn, archived_1h, record.completed_at)
             cutoff = (now_utc - timedelta(days=ST2_SHADOW_RETENTION_DAYS)).isoformat()
             conn.execute("DELETE FROM atlas_st2_research_paths WHERE decision_at < ?", (cutoff,))
+            conn.execute("DELETE FROM atlas_st2_entry_shadow WHERE decision_at < ?", (cutoff,))
             conn.execute(
                 "DELETE FROM atlas_st2_shadow_observations WHERE recorded_at < ?",
                 (cutoff,),
@@ -866,6 +895,64 @@ class RankedST2ShadowService:
         archive = LocalScanArchive(Path(archive_dir))
         record = archive.read_scan(scan_id)
         return self.observe_record(record, recorded_at=recorded_at)
+
+    def claim_entry_check(self, now: datetime) -> dict[str, Any] | None:
+        if not self._entry_shadow_enabled:
+            return None
+        ready = (now - timedelta(seconds=25)).isoformat()
+        expired = (now - MAX_DELAY).isoformat()
+        with self._lock, self._connect() as conn:
+            due = conn.execute(
+                """
+                SELECT 1 FROM atlas_st2_entry_shadow
+                WHERE (status = 'waiting' AND next_check_at <= ?)
+                   OR (status = 'checking' AND next_check_at < ?)
+                LIMIT 1
+                """,
+                (ready, expired),
+            ).fetchone()
+            if due is None:
+                return None
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE atlas_st2_entry_shadow SET status = 'unknown_missed_check', pending = 0
+                WHERE status IN ('checking', 'waiting') AND next_check_at < ?
+                """,
+                (expired,),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM atlas_st2_entry_shadow WHERE status = 'waiting' AND next_check_at <= ?
+                ORDER BY next_check_at LIMIT 1
+                """,
+                (ready,),
+            ).fetchone()
+            if row is not None:
+                conn.execute("UPDATE atlas_st2_entry_shadow SET status = 'checking' WHERE scan_id = ?",
+                             (row["scan_id"],))
+            conn.commit()
+        return dict(row) if row is not None else None
+
+    def save_entry_check(self, candidate: dict[str, Any], result: dict[str, Any]) -> None:
+        with self._lock, self._connect() as conn:
+            due = datetime.fromisoformat(candidate["next_check_at"])
+            status = result["status"]
+            previous = json.loads(candidate["evidence_json"])
+            checks = previous.get("checks", [])
+            evidence = {**result, "checks": [*checks, {
+                k: v for k, v in result.items() if k not in {"grades", "entered_at"}
+            }]}
+            conn.execute(
+                """
+                UPDATE atlas_st2_entry_shadow SET status = ?, next_check_at = ?, pending = ?, evidence_json = ?
+                WHERE scan_id = ? AND next_check_at = ? AND status = 'checking'
+                """,
+                (status, (due + BAR if status == "waiting" else due).isoformat(),
+                 int(status in {"waiting", "filled"}), json.dumps(evidence, separators=(",", ":")),
+                 candidate["scan_id"], candidate["next_check_at"]),
+            )
+            conn.commit()
 
     def read_receipt(self, scan_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
@@ -925,6 +1012,10 @@ class RankedST2ShadowService:
 
             research_rows = conn.execute(
                 "SELECT * FROM atlas_st2_research_paths WHERE decision_at >= ? ORDER BY decision_at DESC, arm",
+                (cutoff,),
+            ).fetchall()
+            entry_rows = conn.execute(
+                "SELECT * FROM atlas_st2_entry_shadow WHERE decision_at >= ? ORDER BY decision_at DESC",
                 (cutoff,),
             ).fetchall()
 
@@ -1070,6 +1161,7 @@ class RankedST2ShadowService:
                 "divergent_slots": base_v3_divergent,
             },
             "research_paths": _summarize_research_paths(research_rows, limit),
+            "entry_shadow": summarize_entry_shadow(entry_rows, research_rows, limit, self._entry_shadow_enabled),
             "state": {
                 "last_decision_at": str(state_row["last_decision_at"]) if state_row and state_row["last_decision_at"] else None,
                 "used_slot": int(state_row["used_slot"]) if state_row and state_row["used_slot"] is not None else None,
@@ -1309,16 +1401,16 @@ def _decision_coverage(
 
 def _enroll_research_path(
     conn: sqlite3.Connection, payload: dict[str, Any], arm: str, pick: dict[str, Any],
-) -> None:
+) -> bool:
     symbol = pick["symbol"]
     book = payload["quote_book_by_arm"].get(arm)
     if book is None:
-        return
+        return False
     is_v3 = arm in BASE_V3_ARMS
     # Freeze the archived ask and its timestamp as a modeled reference at decision time.
     entry, stop = Decimal(pick["ask_at_observation"]), Decimal(pick["structural_stop"])
     if entry != Decimal(book["ask"]) or not Decimal(0) < stop < entry:
-        return
+        return False
     ret_24h = book["price_change_pct_24h"]
     qv_24h = Decimal(book["quote_volume_24h"])
     evidence = {
@@ -1335,7 +1427,7 @@ def _enroll_research_path(
             for kind in (("plus30", "fixed_15r", "split_trail12") if is_v3 else ("plus30",))
         },
     }
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT OR IGNORE INTO atlas_st2_research_paths
             (policy_version, arm, slot, scan_id, symbol, decision_at, entry, stop, evidence_json)
@@ -1348,6 +1440,7 @@ def _enroll_research_path(
         ),
     )
 
+    return cursor.rowcount == 1
 
 def _update_research_paths(
     conn: sqlite3.Connection, archived_1h: dict[str, list[Candle]],

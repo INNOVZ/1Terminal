@@ -217,6 +217,7 @@ async def test_st2_ohlcv_leader_admitted_to_stage2_and_picked_by_observer_withou
         kinetic_ignition_v33_enabled=False,
         early_recovery_enabled=True,
         st2_v3_shadow_enabled=base_v3_enabled,
+        st2_entry_shadow_enabled=base_v3_enabled,
     )
     journal = ScanDecisionJournal()
     screener = _NoCoreSetupScreener(

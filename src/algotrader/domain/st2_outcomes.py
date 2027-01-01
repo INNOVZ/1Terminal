@@ -28,6 +28,8 @@ def grade_st2_path(
     entry: Decimal,
     stop: Decimal,
     kind: PathKind,
+    frozen_target: Decimal | None = None,
+    horizon_from: datetime | None = None,
 ) -> PathGrade:
     """Grade each path independently. Ambiguous ordering never earns +30% credit.
 
@@ -38,9 +40,10 @@ def grade_st2_path(
     risk = entry - stop
     if not D(0) < stop < entry:
         raise ValueError("ST2 requires a positive entry and a lower positive stop")
-    target = entry * D("1.30") if kind == "plus30" else entry + D("1.5") * risk
-    first_horizon = entered_at + 24 * HOUR
-    max_horizon = entered_at + (36 if kind == "split_trail12" else 24) * HOUR
+    target = entry * D("1.30") if kind == "plus30" else (frozen_target or entry + D("1.5") * risk)
+    anchor = horizon_from or entered_at
+    first_horizon = anchor + 24 * HOUR
+    max_horizon = anchor + (36 if kind == "split_trail12" else 24) * HOUR
     current_stop = stop
     partial = False
     last_close: Decimal | None = None
@@ -60,7 +63,7 @@ def grade_st2_path(
             return PathGrade(status, at)
         gross_r = (price - entry) / risk
         if partial:
-            gross_r = D("0.75") + gross_r / 2
+            gross_r = ((target - entry) / risk + gross_r) / 2
         return PathGrade(
             status, at,
             round(gross_r - D("0.0024") * entry / risk, 4),

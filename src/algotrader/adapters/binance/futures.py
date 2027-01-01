@@ -19,8 +19,21 @@ from algotrader.domain.models import (
     Quote,
     Venue,
 )
+from algotrader.domain.st2_entry import EntryBook
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _parse_ms_utc(raw: Any) -> datetime | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        ms = int(raw)
+        if ms <= 0:
+            return None
+        return datetime.fromtimestamp(ms / 1000, UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 class BinanceUsdmAdapter(BinanceMarketDataBase):
@@ -43,6 +56,24 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             if now_ms - latest_closed_ms > interval_ms + 300_000:
                 raise VenueError(f"Binance returned stale {interval} candles for {instrument.id.symbol}")
         return candles
+
+    async def st2_entry_candles(self, symbol: str) -> Sequence[Candle]:
+        payload = await self._client.request(
+            "GET", self.klines_path, params={"symbol": symbol, "interval": "15m", "limit": 8},
+            retry=False,
+        )
+        return self._parse_candle_rows(payload)
+
+    async def st2_entry_book(self, symbol: str) -> EntryBook | None:
+        payload = await self._client.request(
+            "GET", self.book_ticker_path, params={"symbol": symbol}, retry=False,
+        )
+        if not isinstance(payload, dict) or payload.get("symbol") != symbol:
+            return None
+        observed_at = _parse_ms_utc(payload.get("time"))
+        if observed_at is None:
+            return None
+        return EntryBook(_decimal(payload["bidPrice"]), _decimal(payload["askPrice"]), observed_at)
 
     async def _request_with_retry(
         self,
@@ -430,17 +461,6 @@ class BinanceUsdmAdapter(BinanceMarketDataBase):
             for item in premiums_list
             if item.get("symbol") in wanted
         }
-
-        def _parse_ms_utc(raw: Any) -> datetime | None:
-            if raw is None or isinstance(raw, bool):
-                return None
-            try:
-                ms = int(raw)
-                if ms <= 0:
-                    return None
-                return datetime.fromtimestamp(ms / 1000, UTC)
-            except (TypeError, ValueError, OverflowError, OSError):
-                return None
 
         received_at = datetime.now(UTC)
         quotes: list[Quote] = []

@@ -21,6 +21,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         portal.warm_screener_cache()
         application.state.runtime = await portal.get_portal_runtime(app_settings)
         portal.start_telegram_alerts(app_settings)
+        if app_settings.st2_v3_shadow_enabled and app_settings.st2_entry_shadow_enabled:
+            portal.start_st2_entry_shadow(application.state.runtime)
         if app_settings.screener_cron_enabled:
             portal.start_screener_cron(interval_hours=app_settings.screener_interval_hours)
         try:
