@@ -14,11 +14,14 @@ from typing import Any, Protocol
 from algotrader.domain.models import Candle
 from algotrader.domain.st2_entry import (
     BAR,
+    FLOORS_50BPS,
+    LEGACY_POLICY,
     MAX_DELAY,
     POLICY,
     EntryBook,
     confirmation,
     entry_status,
+    remaining_rr_50bps,
 )
 from algotrader.domain.st2_outcomes import PathKind, grade_st2_path
 
@@ -44,7 +47,10 @@ async def check_entry(
     if not can_request():
         return None
     level, stop, target = (Decimal(candidate[key]) for key in ("entry", "stop", "target"))
-    evidence: dict[str, Any] = {"candle_boundary": due.isoformat()}
+    policy = json.loads(candidate["evidence_json"]).get("policy", LEGACY_POLICY)
+    evidence: dict[str, Any] = {
+        "candle_boundary": due.isoformat(), "remaining_rr_floor_50bps": str(FLOORS_50BPS[policy]),
+    }
     try:
         async with asyncio.timeout(4):
             bars = await market.st2_entry_candles(candidate["symbol"])
@@ -56,9 +62,11 @@ async def check_entry(
                 book = await market.st2_entry_book(candidate["symbol"])
                 received_at = clock()
                 status = entry_status(book, after=due, received_at=received_at, deadline=deadline,
-                                      stop=stop, target=target)
+                                      stop=stop, target=target, policy=policy)
                 if book is not None:
                     evidence.update(book_at=book.observed_at.isoformat(), bid=str(book.bid), ask=str(book.ask))
+                    if book.ask.is_finite() and stop < book.ask < target:
+                        evidence["remaining_rr_50bps"] = str(remaining_rr_50bps(book.ask, stop, target))
                 if status == "filled":
                     evidence.update(entered_at=received_at.isoformat(), grades={kind: {"status": "pending"} for kind in PATHS})
     except Exception as exc:
@@ -100,12 +108,12 @@ def update_entry_grades(
 
 
 def summarize_entry_shadow(
-    rows: list[sqlite3.Row], controls: list[sqlite3.Row], limit: int, enabled: bool,
+    rows: list[sqlite3.Row], controls: list[sqlite3.Row], limit: int, enabled: bool, *, policy: str = POLICY,
 ) -> dict[str, Any]:
     by_scan = {r["scan_id"]: json.loads(r["evidence_json"]) for r in controls if r["arm"] == "base_v3_ranked"}
     receipts = [
         {**dict(row), "evidence": json.loads(row["evidence_json"]), "control": by_scan.get(row["scan_id"])}
-        for row in rows
+        for row in rows if row["entry_policy"] == policy
     ]
     results = {}
     for kind in PATHS:
@@ -159,7 +167,8 @@ def summarize_entry_shadow(
     for r in receipts:
         del r["evidence_json"]
     return {
-        "enabled": enabled, "policy": POLICY, "original_alerts": len(rows),
-        "statuses": dict(Counter(r["status"] for r in rows)),
+        "enabled": enabled, "policy": policy, "remaining_rr_floor_50bps": str(FLOORS_50BPS[policy]),
+        "original_alerts": len(receipts),
+        "statuses": dict(Counter(r["status"] for r in receipts)),
         "paired": results, "recent": receipts[:limit],
     }

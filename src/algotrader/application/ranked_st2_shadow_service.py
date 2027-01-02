@@ -38,7 +38,8 @@ from algotrader.application.ranked_st2_observer import (
 from algotrader.application.st2_entry_shadow import summarize_entry_shadow, update_entry_grades
 from algotrader.domain.models import AssetClass, Candle, Instrument, Quote, Venue
 from algotrader.domain.scan_observations import ScanRecord
-from algotrader.domain.st2_entry import BAR, MAX_DELAY, first_check
+from algotrader.domain.st2_entry import BAR, LEGACY_POLICY, MAX_DELAY, first_check
+from algotrader.domain.st2_entry import POLICY as ENTRY_POLICY
 from algotrader.domain.st2_outcomes import PathKind, grade_st2_path
 from algotrader.infrastructure.scan_archive import LocalScanArchive
 
@@ -835,12 +836,12 @@ class RankedST2ShadowService:
                             conn.execute(
                                 """
                                 INSERT OR IGNORE INTO atlas_st2_entry_shadow
-                                    (scan_id, slot, symbol, decision_at, entry, stop, target, next_check_at)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                    (scan_id, slot, symbol, decision_at, entry, stop, target, next_check_at, evidence_json)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (record.scan_id, payload["slot"], pick["symbol"], decision.isoformat(),
                                  pick["ask_at_observation"], pick["structural_stop"], pick["target_1_5r"],
-                                 first_check(decision).isoformat()),
+                                 first_check(decision).isoformat(), json.dumps({"policy": ENTRY_POLICY})),
                             )
                 _update_research_paths(conn, archived_1h, payload["market_plus30"], record.completed_at)
                 update_entry_grades(conn, archived_1h, record.completed_at)
@@ -940,7 +941,7 @@ class RankedST2ShadowService:
             status = result["status"]
             previous = json.loads(candidate["evidence_json"])
             checks = previous.get("checks", [])
-            evidence = {**result, "checks": [*checks, {
+            evidence = {**result, "policy": previous.get("policy", LEGACY_POLICY), "checks": [*checks, {
                 k: v for k, v in result.items() if k not in {"grades", "entered_at"}
             }]}
             conn.execute(
@@ -1015,8 +1016,11 @@ class RankedST2ShadowService:
                 (cutoff,),
             ).fetchall()
             entry_rows = conn.execute(
-                "SELECT * FROM atlas_st2_entry_shadow WHERE decision_at >= ? ORDER BY decision_at DESC",
-                (cutoff,),
+                """
+                SELECT *, COALESCE(json_extract(evidence_json, '$.policy'), ?) AS entry_policy
+                FROM atlas_st2_entry_shadow WHERE decision_at >= ? ORDER BY decision_at DESC
+                """,
+                (LEGACY_POLICY, cutoff),
             ).fetchall()
 
         status_counts: Counter[str] = Counter()
@@ -1133,6 +1137,12 @@ class RankedST2ShadowService:
                 "ex_top1_net_r": round(sum(rs_desc[1:]), 3) if len(rs_desc) > 1 else None,
             }
 
+        entry_summary = summarize_entry_shadow(entry_rows, research_rows, limit, self._entry_shadow_enabled)
+        if any(row["entry_policy"] == LEGACY_POLICY for row in entry_rows):
+            entry_summary["legacy"] = summarize_entry_shadow(
+                entry_rows, research_rows, limit, False, policy=LEGACY_POLICY,
+            )
+
         return {
             "schema_version": ST2_SHADOW_SCHEMA_VERSION,
             "policy": POLICY_VERSION,
@@ -1161,7 +1171,7 @@ class RankedST2ShadowService:
                 "divergent_slots": base_v3_divergent,
             },
             "research_paths": _summarize_research_paths(research_rows, limit),
-            "entry_shadow": summarize_entry_shadow(entry_rows, research_rows, limit, self._entry_shadow_enabled),
+            "entry_shadow": entry_summary,
             "state": {
                 "last_decision_at": str(state_row["last_decision_at"]) if state_row and state_row["last_decision_at"] else None,
                 "used_slot": int(state_row["used_slot"]) if state_row and state_row["used_slot"] is not None else None,

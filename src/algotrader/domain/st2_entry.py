@@ -7,11 +7,13 @@ from decimal import Decimal
 
 from algotrader.domain.models import Candle
 
-POLICY = "st2-base-v3-confirm15-v1"
+LEGACY_POLICY = "st2-base-v3-confirm15-v1"
+POLICY = "st2-base-v3-confirm15-v2"
 BAR = timedelta(minutes=15)
 WINDOW = timedelta(hours=1)
 MAX_DELAY = timedelta(minutes=2)
 D = Decimal
+FLOORS_50BPS = {LEGACY_POLICY: D("1.20"), POLICY: D("1.00")}
 
 
 @dataclass(frozen=True)
@@ -66,9 +68,14 @@ def confirmation(
     return "waiting" if boundary + BAR <= signal_at + WINDOW else "no_fill_no_confirmation"
 
 
+def remaining_rr_50bps(ask: Decimal, stop: Decimal, target: Decimal) -> Decimal:
+    cost = ask * D("0.005")
+    return (target - ask - cost) / (ask - stop + cost)
+
+
 def entry_status(
     book: EntryBook | None, *, after: datetime, received_at: datetime, deadline: datetime,
-    stop: Decimal, target: Decimal,
+    stop: Decimal, target: Decimal, policy: str = POLICY,
 ) -> str:
     if received_at > deadline or book is None:
         return "unknown_book"
@@ -84,7 +91,6 @@ def entry_status(
         return "no_fill_target_already_reached"
     if (book.ask - book.bid) / ((book.ask + book.bid) / 2) > D("0.0025"):
         return "no_fill_spread"
-    cost = book.ask * D("0.005")
-    if (target - book.ask - cost) / (book.ask - stop + cost) < D("1.20"):
+    if remaining_rr_50bps(book.ask, stop, target) < FLOORS_50BPS[policy]:
         return "no_fill_remaining_rr"
     return "filled"

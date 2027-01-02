@@ -173,3 +173,54 @@ async def test_background_tick_yields_to_scan_lock_and_weight(monkeypatch: pytes
     runtime.clients[0].used_weight_1m = 0
     async with lock:
         await portal._st2_entry_tick(runtime)
+
+
+def test_entry_floor_allows_confirmation_between_v1_and_v2_caps() -> None:
+    from algotrader.domain.st2_entry import LEGACY_POLICY, POLICY
+
+    now = AT + timedelta(minutes=31)
+    gates = dict(after=AT + timedelta(minutes=30), received_at=now, deadline=now,
+                 stop=D(100), target=D(115))
+    book = EntryBook(D("106.65"), D("106.70"), now)
+    assert entry_status(book, **gates, policy=LEGACY_POLICY) == "no_fill_remaining_rr"
+    assert entry_status(book, **gates, policy=POLICY) == "filled"
+    # At this ask and stop, 109.04 is exactly 1.00R after the 50 bps assumption.
+    boundary = EntryBook(D("103.95"), D("104"), now)
+    assert entry_status(boundary, **{**gates, "target": D("109.04")}, policy=POLICY) == "filled"
+    assert entry_status(boundary, **{**gates, "target": D("109.0399")}, policy=POLICY) == "no_fill_remaining_rr"
+
+
+async def test_legacy_pending_receipt_keeps_v1_floor_and_separate_summary(tmp_path: Path) -> None:
+    import sqlite3
+
+    from algotrader.domain.st2_entry import LEGACY_POLICY, POLICY
+
+    db = tmp_path / "state.db"
+    svc = RankedST2ShadowService(db, base_v3_enabled=True, entry_shadow_enabled=True)
+    old = _record(AT)
+    svc.observe_record(old, recorded_at=old.completed_at)
+    # A receipt written by v1 had no explicit policy.
+    conn = sqlite3.connect(db)
+    try:
+        with conn:
+            conn.execute("UPDATE atlas_st2_entry_shadow SET evidence_json = '{}' WHERE scan_id = ?", (old.scan_id,))
+    finally:
+        conn.close()
+
+    at = AT + timedelta(minutes=31)
+    receipt = svc.claim_entry_check(at)
+    assert receipt is not None
+    legacy_result = await check_entry(receipt, Market(at, "106.3"), lambda: at, lambda: True)
+    assert legacy_result is not None and legacy_result["status"] == "no_fill_remaining_rr"
+    svc.save_entry_check(receipt, legacy_result)
+
+    new = _record(AT + timedelta(hours=8), "BBBUSDT")
+    svc.observe_record(new, recorded_at=new.completed_at)
+    summary = svc.build_summary(now=new.completed_at)["entry_shadow"]
+    assert summary["policy"] == POLICY
+    assert summary["remaining_rr_floor_50bps"] == "1.00"
+    assert summary["original_alerts"] == 1
+    assert summary["statuses"] == {"waiting": 1}
+    assert summary["legacy"]["policy"] == LEGACY_POLICY
+    assert summary["legacy"]["statuses"] == {"no_fill_remaining_rr": 1}
+    assert summary["legacy"]["recent"][0]["evidence"]["remaining_rr_floor_50bps"] == "1.20"
